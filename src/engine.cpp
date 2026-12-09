@@ -3300,7 +3300,8 @@ bool Engine::init_lora(int max_adapters, int max_rank, std::string* err) {
     if (max_adapters > LORA_MAX_ADAPTERS) { *err = "--max-loras is at most 8"; return false; }
     if (max_rank <= 0 || max_rank > 64 || (max_rank % 8) != 0) { *err = "--max-lora-rank must be 8..64 and a multiple of 8"; return false; }
     if (model->mw.mode != QuantMode::NVFP4) { *err = "LoRA adapters need --mode nvfp4"; return false; }
-    const int R = max_rank;
+    // The kernels are specialised for power-of-two ranks; smaller adapters are zero-padded to R.
+    const int R = max_rank <= 8 ? 8 : max_rank <= 16 ? 16 : max_rank <= 32 ? 32 : 64;
     for (int l = 0; l < NUM_LAYERS; ++l) {
         LoraLayerModules& lm = lora_layers[l];
         lora_set_dims(lm.attn[0], HIDDEN, QRGS_OUT_DIM, {Q_DIM, Q_DIM + R_DIM, 2 * Q_DIM + R_DIM, QRGS_OUT_DIM});

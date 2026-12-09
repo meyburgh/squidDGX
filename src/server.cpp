@@ -2917,6 +2917,7 @@ std::mutex g_tok_mutex;
 std::atomic<bool> g_engine_busy{false};
 std::atomic<int> g_engine_active{0};
 std::atomic<int> g_engine_waiting{0};
+std::atomic<int> g_sched_waiting{0};
 
 struct BatchJob {
     static constexpr uint32_t kRingCap = 1024;
@@ -3040,7 +3041,7 @@ struct ContinuousScheduler {
         {
             std::lock_guard<std::mutex> lk(mu);
             pending.push_back(&job);
-            g_engine_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
+            g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
             cv.notify_one();
         }
 
@@ -3103,6 +3104,7 @@ struct ContinuousScheduler {
             slot0_cfg_uploaded = false;
         };
 
+        bool prefer_pending = false;
         for (;;) {
             int active_cnt = 0;
             for (uint32_t s = 0; s < max_slots; ++s) {
@@ -3113,11 +3115,16 @@ struct ContinuousScheduler {
                 std::unique_lock<std::mutex> lk(mu);
                 g_engine_active.store(active_cnt, std::memory_order_relaxed);
                 g_engine_busy.store(active_cnt > 0 || exclusive_active, std::memory_order_relaxed);
-                g_engine_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
+                g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
 
                 if (stop_flag && active_cnt == 0 && pending.empty()) break;
 
-                if (exclusive_waiters > 0 && active_cnt == 0) {
+                // Fairness: after an exclusive turn finishes while batched requests are queued,
+                // admit one batch before granting the next exclusive waiter so back-to-back
+                // exclusive requests cannot starve batched requests (and vice versa).
+                const bool yield_to_pending = (prefer_pending && active_cnt == 0 && !pending.empty());
+
+                if (exclusive_waiters > 0 && active_cnt == 0 && !yield_to_pending) {
                     lk.unlock();
                     drop_slot0_adaptive();
                     lk.lock();
@@ -3125,10 +3132,12 @@ struct ContinuousScheduler {
                     g_engine_busy.store(true, std::memory_order_relaxed);
                     excl_cv.notify_all();
                     cv.wait(lk, [&] { return !exclusive_active || stop_flag; });
+                    prefer_pending = !pending.empty();
                     continue;
                 }
 
                 if (active_cnt == 0 && pending.empty() && exclusive_waiters == 0) {
+                    prefer_pending = false;
                     lk.unlock();
                     drop_slot0_adaptive();
                     lk.lock();
@@ -3137,14 +3146,16 @@ struct ContinuousScheduler {
                 }
 
                 // Brief 1.5ms burst coalesce when idle so concurrent arriving requests pack into ONE prefill
-                if (active_cnt == 0 && !pending.empty() && pending.size() < max_slots && exclusive_waiters == 0) {
+                if (active_cnt == 0 && !pending.empty() && pending.size() < max_slots &&
+                    (exclusive_waiters == 0 || yield_to_pending)) {
                     cv.wait_for(lk, std::chrono::microseconds(1500), [&] {
-                        return pending.size() >= max_slots || stop_flag || exclusive_waiters > 0;
+                        return pending.size() >= max_slots || stop_flag || (!yield_to_pending && exclusive_waiters > 0);
                     });
                 }
 
-                // Admit queued requests into free slots (when no exclusive waiter is draining)
-                if (exclusive_waiters == 0) {
+                // Admit queued requests into free slots (when no exclusive waiter is draining, or once on fairness yield)
+                if (exclusive_waiters == 0 || yield_to_pending) {
+                    if (yield_to_pending) prefer_pending = false;
                     while (!pending.empty()) {
                         int free_s = -1;
                         for (uint32_t s = 0; s < max_slots; ++s) {
@@ -3158,12 +3169,13 @@ struct ContinuousScheduler {
                             if (active_cnt > 0) break;
                             if (!engine->kv_pool.can_fit(free_s, p_len + 16u)) {
                                 pending.erase(pending.begin());
+                                g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
                                 next_job->mark_done();
                                 continue;
                             }
                         }
                         pending.erase(pending.begin());
-                        g_engine_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
+                        g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
                         lk.unlock();
 
                         if (free_s == 0 || active_cnt > 0) drop_slot0_adaptive();
@@ -3689,6 +3701,9 @@ void handle_chat_completions_batched(
             send_error_json(fd, 500, "Response exceeded buffer", "server_error", slot.small_buf, kSmallBufBytes);
             return;
         }
+        printf("[http] POST /v1/chat/completions (batched) prompt=%u gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
+               stats.prompt_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
+        std::fflush(stdout);
         send_json_response(fd, 200, bw.slice());
         return;
     }
@@ -3777,6 +3792,13 @@ void handle_chat_completions_batched(
                               : (sctx.hit_stop || hit_eos)   ? "stop" : "length";
     (void)send_chat_sse_delta(fd, frame_prefix, DeltaKind::Empty, "", finish_reason, include_usage ? &stats : nullptr);
     (void)send_all(fd, "data: [DONE]\n\n");
+
+    const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
+    const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
+    const double dl = (stats.spec_steps > 0) ? (dec_toks / stats.spec_steps) : 1.0;
+    printf("[http] POST /v1/chat/completions (batched, stream) prompt=%u gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
+           stats.prompt_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
+    std::fflush(stdout);
 }
 
 // --- LoRA adapter selection and management ---------------------------------------------------
@@ -3982,7 +4004,7 @@ void handle_connection(
                       config.context_tokens_max, config.max_output_tokens, config.default_mtp, config.max_batch_slots,
                       g_engine_busy.load(std::memory_order_relaxed) ? "true" : "false",
                       g_engine_active.load(std::memory_order_relaxed),
-                      g_engine_waiting.load(std::memory_order_relaxed));
+                      g_engine_waiting.load(std::memory_order_relaxed) + g_sched_waiting.load(std::memory_order_relaxed));
         bw.append_fmt(",\"max_loras\":%d,\"max_lora_rank\":%d,\"loras\":", engine.lora_max, engine.lora_rank);
         // /health needs no key; adapter names are only shown to callers that could use them.
         if (request_authorized(req, config)) append_lora_list(bw, engine);

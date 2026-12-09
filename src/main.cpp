@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -28,8 +29,8 @@ void print_usage() {
     static constexpr std::string_view kUsage =
         "squidDGX — C++20 + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n"
         "Usage:\n"
-        "  squidDGX serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4] [--ctx 262144] [--max-tokens 65536] [--mtp 7] [--max-batch 8] [--mtp-ramp 7,1,1,1,0,0,0,0] [--prefill-chunk 1024] [--no-batch-dspark-commit] [--spec-threshold 0.75] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--prefix-sessions 3] [--no-tool-constraint] [--max-reasoning-tokens 8192] [--no-loop-guard] [--model-name inkling-2-mini] [--effort none] [--api-key KEY]\n"
-        "  squidDGX generate <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV | --tokens-file PATH) [--image PATH]... [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 65536] [--ctx 262144]\n"
+        "  squidDGX serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4] [--ctx 262144] [--max-tokens 65536] [--mtp 7] [--max-batch 8] [--mtp-ramp 7,1,1,1,0,0,0,0] [--prefill-chunk 1024] [--no-batch-dspark-commit] [--spec-threshold 0.75] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--prefix-sessions 3] [--no-tool-constraint] [--max-reasoning-tokens 8192] [--no-loop-guard] [--model-name inkling-2-mini] [--effort none] [--api-key KEY | --api-key-file PATH] [--lora NAME=DIR]... [--max-loras 4] [--max-lora-rank 32] [--lora-root DIR]\n"
+        "  squidDGX generate <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV | --tokens-file PATH) [--image PATH]... [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 65536] [--ctx 262144] [--lora NAME=DIR --use-lora NAME]\n"
         "  squidDGX bench    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--ablation PATH] [--max-tokens 128] [--runs 6] [--ctx 262144]\n"
         "  squidDGX longctx  <model_dir> [--mode nvfp4|fp8|exact] [--kv bf16|fp8|q4] [--ctx 262144]\n"
         "  squidDGX logits   <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens-file PATH) --out FILE [--mode nvfp4] [--kv bf16] [--ctx 262144]\n"
@@ -112,6 +113,22 @@ void print_decoded(const squid::Tokenizer& tok, const int32_t* tokens, size_t co
 
 } // namespace
 
+// Reads a bearer key from a file (first line, surrounding whitespace trimmed). Empty or unreadable fails.
+static bool read_api_key_file(const char* path, std::string* out) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    std::string s(buf, n);
+    const size_t nl = s.find_first_of("\r\n");
+    if (nl != std::string::npos) s.resize(nl);
+    const size_t b = s.find_first_not_of(" \t");
+    const size_t e = s.find_last_not_of(" \t");
+    *out = (b == std::string::npos) ? std::string() : s.substr(b, e - b + 1);
+    return !out->empty();
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         print_usage();
@@ -136,6 +153,8 @@ int main(int argc, char** argv) {
     std::string_view effort = "none";
     std::string_view api_key;
     if (const char* env_key = std::getenv("SQUID_API_KEY")) api_key = env_key;
+    static std::string api_key_storage;
+    const char* api_key_file = std::getenv("SQUID_API_KEY_FILE");
 
     uint16_t port = 8000;
     uint16_t semif_port = 8897;
@@ -165,6 +184,12 @@ int main(int argc, char** argv) {
     bool has_tokens_arg = false;
     std::string_view image_paths[16];
     size_t image_count = 0;
+    std::string_view lora_specs[squid::LORA_MAX_ADAPTERS];
+    size_t lora_spec_count = 0;
+    int max_loras = -1;
+    int max_lora_rank = 32;
+    std::string_view lora_root;
+    std::string_view use_lora;
 
     for (int arg_i = 3; arg_i < argc; ++arg_i) {
         const std::string_view arg(argv[arg_i]);
@@ -185,6 +210,14 @@ int main(int argc, char** argv) {
         else if (arg == "--no-tool-constraint") { constrain_tool_calls = false; }
         else if (arg == "--no-loop-guard") { loop_guard = false; }
         else if (arg == "--max-reasoning-tokens" && has_val()) { max_reasoning_tokens = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
+        else if (arg == "--lora" && has_val()) {
+            if (lora_spec_count < squid::LORA_MAX_ADAPTERS) lora_specs[lora_spec_count++] = argv[++arg_i];
+            else { fprintf(stderr, "At most %d --lora adapters\n", squid::LORA_MAX_ADAPTERS); return 1; }
+        }
+        else if (arg == "--max-loras" && has_val()) { max_loras = static_cast<int>(std::strtol(argv[++arg_i], nullptr, 10)); }
+        else if (arg == "--max-lora-rank" && has_val()) { max_lora_rank = static_cast<int>(std::strtol(argv[++arg_i], nullptr, 10)); }
+        else if (arg == "--lora-root" && has_val()) { lora_root = argv[++arg_i]; }
+        else if (arg == "--use-lora" && has_val()) { use_lora = argv[++arg_i]; }
         else if (arg == "--prefix-sessions" && has_val()) { prefix_sessions = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
         else if (arg == "--max-batch" && has_val()) {
             max_batch_slots = std::clamp<uint32_t>(
@@ -213,6 +246,7 @@ int main(int argc, char** argv) {
         else if (arg == "--ref" && has_val()) { ref_path = argv[++arg_i]; }
         else if (arg == "--effort" && has_val()) { effort = argv[++arg_i]; }
         else if (arg == "--api-key" && has_val()) { api_key = argv[++arg_i]; }
+        else if (arg == "--api-key-file" && has_val()) { api_key_file = argv[++arg_i]; }
         else if (arg == "--mtp" && has_val()) { mtp = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
         else if (arg == "--spec-threshold" && has_val()) {
             float v = std::strtof(argv[++arg_i], nullptr);
@@ -239,6 +273,13 @@ int main(int argc, char** argv) {
         else if (arg == "--raw") { raw_prompt = true; }
         else if (arg == "--raw-thinking") { raw_thinking = true; }
         else if (arg == "--keep-history-thinking") { keep_history_thinking = true; }
+    }
+    if (api_key_file && *api_key_file) {
+        if (!read_api_key_file(api_key_file, &api_key_storage)) {
+            std::fprintf(stderr, "error: --api-key-file %s is missing, unreadable or empty\n", api_key_file);
+            return 2;
+        }
+        api_key = api_key_storage;
     }
 
     char* prompt_file_buf = nullptr;
@@ -440,6 +481,39 @@ int main(int argc, char** argv) {
     }
     engine.spec_threshold = spec_threshold;
     engine.use_prompt_lookup = use_prompt_lookup;
+
+    if (max_loras < 0) max_loras = (lora_spec_count > 0) ? std::max<int>(4, static_cast<int>(lora_spec_count)) : 0;
+    if (max_loras > 0) {
+        std::string err;
+        bool ok = engine.init_lora(max_loras, max_lora_rank, &err);
+        for (size_t i = 0; ok && i < lora_spec_count; ++i) {
+            const std::string_view spec = lora_specs[i];
+            const size_t eq = spec.find('=');
+            if (eq == std::string_view::npos || eq == 0 || eq + 1 >= spec.size()) {
+                err = "--lora expects NAME=PATH";
+                ok = false;
+                break;
+            }
+            ok = engine.lora_load(std::string(spec.substr(0, eq)), std::string(spec.substr(eq + 1)), &err) >= 0;
+        }
+        if (ok && !use_lora.empty()) {
+            const int a = engine.lora_acquire(std::string(use_lora));
+            if (a < 0) { err = "--use-lora: no adapter named " + std::string(use_lora); ok = false; }
+            else engine.set_slot_adapter(0, a);
+        }
+        if (!ok) {
+            fprintf(stderr, "[lora] %s\n", err.c_str());
+            engine.deinit();
+            model.deinit();
+            squid::free_host(prompt_ids_buf);
+            if (need_tokenizer) tokenizer.deinit();
+            squid::free_host(prompt_file_buf);
+            return 1;
+        }
+    } else if (!use_lora.empty()) {
+        fprintf(stderr, "--use-lora needs --lora NAME=PATH\n");
+        return 1;
+    }
     engine.sample_params = {temperature, top_p, top_k, seed != 0 ? seed : squid::clock_monotonic_ns()};
 
     int exit_code = 0;
@@ -467,6 +541,7 @@ int main(int argc, char** argv) {
         scfg.mtp_ramp = mtp_ramp;
         scfg.raw_thinking = raw_thinking;
         scfg.keep_history_thinking = keep_history_thinking;
+        scfg.lora_root = lora_root;
         static char weights_id_buf[256];
         {
             const uint64_t t0 = squid::clock_monotonic_ns();

@@ -33,6 +33,7 @@ struct ServerConfig {
     MtpRampPolicy mtp_ramp{};
     bool raw_thinking = false;
     bool keep_history_thinking = false;
+    std::string_view lora_root = "";     // when set, runtime-loaded adapters must live under this directory
 };
 
 // Builds a weights identity that changes iff the served weights change:

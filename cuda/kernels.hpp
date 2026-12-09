@@ -19,6 +19,59 @@ struct ExpertGroups {
     float route_w[MAX_VERIFY_B * TOP_K][MAX_VERIFY_B];
 };
 
+// --- Runtime LoRA adapters (kernels_lora.cu) ---
+// One LoraModule covers one or more PEFT LoRA modules that read the same input and write
+// contiguous output ranges (e.g. q/rel/gate/sink -> the fused QRGS output). Segment s owns
+// output columns [seg_end[s-1], seg_end[s]) and rank rows [s*R, (s+1)*R) of A.
+constexpr int LORA_MAX_ADAPTERS = 8;
+constexpr int LORA_MAX_SEGS = 4;
+constexpr int LORA_MAX_JOBS = 6;
+constexpr int LORA_MAX_K = 2 * HIDDEN;
+
+struct LoraModule {
+    int K = 0;
+    int N = 0;
+    int nseg = 0;
+    int seg_end[LORA_MAX_SEGS]{};
+    __nv_bfloat16* A = nullptr; // [LORA_MAX_ADAPTERS][nseg * R][K] (zero rows = absent)
+    __nv_bfloat16* B = nullptr; // [LORA_MAX_ADAPTERS][N][R]
+};
+
+// Maps a row of a LoRA input to the adapter selected for its batch slot.
+struct LoraRowMap {
+    const int32_t* slot_adapter = nullptr;      // [MAX_BATCH_SLOTS] adapter index, -1 = base model
+    const float* scale = nullptr;               // [LORA_MAX_ADAPTERS] lora_alpha / r
+    const BatchTokenMeta* tok_meta = nullptr;   // row -> slot (batched decode)
+    const int32_t* row_slot = nullptr;          // row -> slot (multi-slot prefill)
+    int fixed_slot = 0;                         // used when both maps are null
+    int R = 0;                                  // padded rank shared by all adapters
+    float* tmp = nullptr;                       // [LORA_MAX_JOBS][rows][LORA_MAX_SEGS * R] scratch
+    bool active = false;                        // false: every launch_lora call is a no-op
+};
+
+struct LoraJob {
+    const LoraModule* mod = nullptr;
+    const void* x = nullptr; // [M, x_stride] float or __half
+    int x_stride = 0;
+    void* y = nullptr;       // [M, y_stride] float or __half
+    int y_stride = 0;
+    bool store = false;      // true: y = delta (0 for base rows); false: y += delta
+};
+
+// y_j += scale[a] * B_a (A_a x_j) for every job j and row m whose slot selects adapter a.
+void launch_lora(const LoraRowMap& rm, const LoraJob* jobs, int njobs, bool x_half, bool y_half,
+                 int M, cudaStream_t stream);
+
+// LoRA on the cross-pass controllers (message gates) of one controller launch, per stream.
+struct LoraCtrlHook {
+    const LoraRowMap* rm = nullptr;
+    const LoraModule* down[3]{};
+    const LoraModule* forget[3]{};
+    const LoraModule* gain[3]{};
+    float* f_delta = nullptr; // [n_streams, B, HIDDEN] scratch (decode only)
+    float* g_delta = nullptr; // [n_streams, B, HIDDEN] scratch (decode only)
+};
+
 // --- GEMV / Small-Batch Linear & MoE Kernels (kernels_gemv.cu) ---
 
 // Y[B, N] = X[B, K] @ W^T  (B = 1..MAX_VERIFY_B, or general B via chunking)
@@ -315,7 +368,8 @@ void launch_controller_nvfp4_batched(
     __half* scratch_cat_h,
     __half* scratch_d_h,
     int B,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const LoraCtrlHook* lora = nullptr);
 
 // MEGA-FUSION 1: Single-kernel NVFP4 cross-pass controller (replaces 4 kernels!)
 void launch_controller_mega_nvfp4(
@@ -355,7 +409,8 @@ void launch_mega_global_sconv_prep_store(
     int B, const int32_t* d_pos,
     cudaStream_t stream,
     const BatchTokenMeta* tok_meta = nullptr,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const float* dyn_delta = nullptr);
 
 // MEGA-FUSION 5: Fuses mlp_post_res(vi-1) [with optional deterministic 8-slot reduction!] + pre_tap + next attn_in_depth_norm(vi) (+ post_tap)!
 void launch_mega_mlp_post_next_depth_norm(
@@ -637,7 +692,10 @@ void launch_prefill_global_sconv_prep_store(
     int B,
     const int32_t* d_pos,
     cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const LoraRowMap* lora_rm = nullptr,
+    const LoraModule* lora_kw = nullptr,
+    const LoraModule* lora_vw = nullptr);
 
 void launch_prefill_flash_attn_tc(
     const float* qrgs,
@@ -672,7 +730,8 @@ void launch_prefill_controller_one(
     float* scratch_g,
     __half* w_f16_scratch,
     int B,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const LoraCtrlHook* lora = nullptr);
 
 void launch_prefill_route_and_sort(
     const float* router_logits,

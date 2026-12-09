@@ -1638,7 +1638,8 @@ void launch_prefill_global_sconv_prep_store(
     void* k_cache, void* v_cache, __half* k_scale, __half* v_scale,
     KVFormat kv_fmt, int kv_cap,
     float* scratch_taps, __half* w_f16_scratch,
-    int B, const int32_t* d_pos, cudaStream_t stream, const int32_t* page_table) {
+    int B, const int32_t* d_pos, cudaStream_t stream, const int32_t* page_table,
+    const LoraRowMap* lora_rm, const LoraModule* lora_kw, const LoraModule* lora_vw) {
     // 1. Batched cuBLAS FP16 TC dynamic tap projections ([32, 2304] x [B, 2304])
     float* k_taps = scratch_taps;
     float* v_taps = scratch_taps + (size_t)B * 32;
@@ -1646,6 +1647,13 @@ void launch_prefill_global_sconv_prep_store(
     LinearWeight vw = {WeightKind::BF16, 32, HIDDEN, const_cast<__nv_bfloat16*>(v_sconv_proj), nullptr, nullptr, 1.0f};
     launch_prefill_gemm_h(kw, in_k_h, k_taps, w_f16_scratch, B, stream);
     launch_prefill_gemm_h(vw, in_v_h, v_taps, w_f16_scratch, B, stream);
+    if (lora_rm != nullptr && lora_rm->active) {
+        const LoraJob jobs[2] = {
+            {lora_kw, in_k_h, HIDDEN, k_taps, 32, false},
+            {lora_vw, in_v_h, HIDDEN, v_taps, 32, false},
+        };
+        launch_lora(*lora_rm, jobs, 2, true, false, B, stream);
+    }
 
     // 2. 1-launch 2D-parallel fused dynamic sconv + Q/R/K clip (log-pos tau) + V RMSNorm + quantized KV store!
     dim3 grid(64, B);
@@ -1700,7 +1708,8 @@ void launch_prefill_controller_one(
     float* out, __half* out_h,
     float* scratch_msg, __half* scratch_cat_h, float* scratch_d, __half* scratch_d_h,
     float* scratch_f, float* scratch_g, __half* w_f16_scratch,
-    int B, cudaStream_t stream) {
+    int B, cudaStream_t stream, const LoraCtrlHook* lora) {
+    const bool use_lora = (lora != nullptr && lora->rm != nullptr && lora->rm->active);
     p_ctrl_prep_h_kernel<<<B, 576, 0, stream>>>(x, saved, prior_last, cp_q, scratch_msg, scratch_cat_h);
 
     LinearWeight down_w = cw.down_nvfp4;
@@ -1713,9 +1722,20 @@ void launch_prefill_controller_one(
     }
 
     launch_prefill_gemm_h(down_w, scratch_cat_h, scratch_d, w_f16_scratch, B, stream);
+    if (use_lora) {
+        const LoraJob job = {lora->down[0], scratch_cat_h, 2 * HIDDEN, scratch_d, GATE_RANK, false};
+        launch_lora(*lora->rm, &job, 1, true, false, B, stream);
+    }
     launch_prefill_f32_to_f16(scratch_d, scratch_d_h, B * GATE_RANK, stream);
     launch_prefill_gemm_h(forget_w, scratch_d_h, scratch_f, w_f16_scratch, B, stream);
     launch_prefill_gemm_h(gain_w, scratch_d_h, scratch_g, w_f16_scratch, B, stream);
+    if (use_lora) {
+        const LoraJob jobs[2] = {
+            {lora->forget[0], scratch_d_h, GATE_RANK, scratch_f, HIDDEN, false},
+            {lora->gain[0], scratch_d_h, GATE_RANK, scratch_g, HIDDEN, false},
+        };
+        launch_lora(*lora->rm, jobs, 2, true, false, B, stream);
+    }
 
     p_ctrl_finish_kernel<<<B, 576, 0, stream>>>(x, scratch_msg, scratch_f, scratch_g, post_norm, out, out_h);
 }

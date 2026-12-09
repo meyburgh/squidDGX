@@ -1,7 +1,12 @@
 #include "engine.hpp"
 
 #include "tiger.hpp"
+#include "lora.hpp"
 #include <algorithm>
+#include <initializer_list>
+#include <mutex>
+#include <string>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -539,6 +544,7 @@ void Engine::deinit() {
     if (h_lookup_draft) CUDA_CHECK(cudaFreeHost(h_lookup_draft));
     if (h_batch_io) CUDA_CHECK(cudaFreeHost(h_batch_io));
     deinit_prefix_cache();
+    deinit_lora();
     arena.deinit();
     if (done_event) CUDA_CHECK(cudaEventDestroy(done_event));
     if (fork_event) CUDA_CHECK(cudaEventDestroy(fork_event));
@@ -903,6 +909,7 @@ void Engine::park_live_session(int32_t exclude_slot) {
     }
     ps.len = len;
     ps.use_mtp = pc.session_use_mtp;
+    ps.adapter_uid = pc.session_adapter_uid;
     ps.valid = true;
     ps.last_used = ++pc.use_clock;
     printf("[cache] parked conversation (%u tokens) in slot %d in %.1f ms\n", len, slot,
@@ -927,6 +934,7 @@ void Engine::restore_parked_session(uint32_t slot) {
     }
     pc.session_len = ps.len;
     pc.session_use_mtp = ps.use_mtp;
+    pc.session_adapter_uid = ps.adapter_uid;
     pc.gpu_live_at_pos = -1;
     ps.valid = false;
     printf("[cache] restored parked conversation (%u tokens) from slot %u in %.1f ms\n", ps.len, slot,
@@ -940,7 +948,8 @@ void Engine::select_session_for_prompt(const int32_t* prompt, uint32_t prompt_le
     PrefixCache& pc = prefix_cache;
     if (!pc.enabled || pc.parked_count == 0) return;
     const uint32_t limit = prompt_len > 1 ? prompt_len - 1 : 0;
-    const uint32_t live_common = (pc.session_len > 0)
+    const uint64_t uid = active_adapter_uid(0);
+    const uint32_t live_common = (pc.session_len > 0 && pc.session_adapter_uid == uid)
         ? common_prefix_len(pc.session_tokens, pc.session_len, prompt, limit) : 0;
 
     if (!prefix_cache_usable) {
@@ -952,7 +961,7 @@ void Engine::select_session_for_prompt(const int32_t* prompt, uint32_t prompt_le
     uint32_t best_common = 0;
     for (uint32_t i = 0; i < pc.parked_count; ++i) {
         const ParkedSession& ps = pc.parked[i];
-        if (!ps.valid || (use_mtp && !ps.use_mtp)) continue;
+        if (!ps.valid || (use_mtp && !ps.use_mtp) || ps.adapter_uid != uid) continue;
         const uint32_t c = common_prefix_len(ps.tokens, ps.len, prompt, limit);
         if (c > best_common) { best_common = c; best = static_cast<int32_t>(i); }
     }
@@ -1042,6 +1051,7 @@ GenerateStats Engine::generate_with_hint(
     TokenCallbackFn on_token, void* cb_ctx,
     VisionInput vision,
     float* out_first_logits) {
+    select_graph_variant(slot_uses_lora(0));
     SQUID_ASSERT(model != nullptr);
     GenerateStats stats{};
     stats.prompt_tokens = static_cast<uint32_t>(prompt_len_in);
@@ -1091,7 +1101,9 @@ GenerateStats Engine::generate_with_hint(
     if (prefix_cache.enabled) select_session_for_prompt(prompt, prompt_len, max_new_tokens, use_mtp, use_prefix_cache);
 
     if (use_prefix_cache) {
-        const uint32_t max_match = std::min(prefix_cache.session_len, prompt_len > 1 ? prompt_len - 1 : 0u);
+        // KV computed under another adapter (or the base model) never serves this request.
+        const uint32_t max_match = (prefix_cache.session_adapter_uid != active_adapter_uid(0)) ? 0u
+            : std::min(prefix_cache.session_len, prompt_len > 1 ? prompt_len - 1 : 0u);
         uint32_t common = 0;
         while (common < max_match && prefix_cache.session_tokens[common] == prompt[common]) ++common;
 
@@ -1216,6 +1228,7 @@ GenerateStats Engine::generate_with_hint(
         std::memcpy(prefix_cache.session_tokens + start_pos, prompt + start_pos, (prompt_len - start_pos) * sizeof(int32_t));
         prefix_cache.session_len = prompt_len;
         prefix_cache.session_use_mtp = use_mtp;
+        prefix_cache.session_adapter_uid = active_adapter_uid(0);
         prefix_cache.gpu_live_at_pos = static_cast<int32_t>(prompt_len);
         for (size_t s = 0; s < PREFIX_CHECKPOINT_COUNT; ++s) {
             if (prefix_cache.checkpoints[s].valid && prefix_cache.checkpoints[s].pos > prompt_len) {
@@ -1517,6 +1530,7 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
     CUDA_CHECK(cudaMemcpyAsync(p_pos_vec, h_pos_vec, n_sub * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(p_tokens, prompt_chunk, b_usize * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
+    const LoraRowMap lrm = lora_row_map(nullptr, nullptr, slot_id, lora_max > 0 && h_slot_adapter[slot_id] >= 0);
     launch_embed_norm(mw.embed, mw.embed_norm, p_tokens, p_hidden, b_i32, stream);
     scatter_chunk_vision(prompt_chunk, b_i32, p_hidden);
 
@@ -1612,10 +1626,11 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
             };
             for (int cs = 0; cs < 3; ++cs) {
                 const float* x_in = v.is_global ? p_attn_in[cs] : p_mlp_in;
+                const LoraCtrlHook ch = lora_ctrl_hook(&lrm, l, cs, 1);
                 launch_prefill_controller_one(
                     x_in, p_saved, p_prior_last, cp_q[cs], lw.ctrl[cs], pnorms[cs],
                     nullptr, p_attn_in_h[cs], p_ctrl_msg, p_ctrl_cat_h, p_ctrl_d, p_ctrl_d_h,
-                    p_ctrl_f, p_ctrl_g, p_ctrl_w_f16, b_i32, stream);
+                    p_ctrl_f, p_ctrl_g, p_ctrl_w_f16, b_i32, stream, lrm.active ? &ch : nullptr);
             }
         }
         if (prof_on) {
@@ -1630,6 +1645,7 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
         launch_prefill_gemm_h(lw.w_qrgs, in_qh, p_qrgs, p_w_f16, b_i32, stream);
         launch_prefill_gemm_h(lw.w_k, in_kh, p_k_proj, p_w_f16, b_i32, stream);
         launch_prefill_gemm_h(lw.w_v, in_vh, p_v_proj, p_w_f16, b_i32, stream);
+        lora_attn_in(lrm, l, v.is_global, in_qh, in_kh, in_vh, true, p_qrgs, p_k_proj, p_v_proj, nullptr, b_i32);
         if (prof_on) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             uint64_t now = clock_monotonic_ns();
@@ -1642,7 +1658,8 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
                 lw.k_sconv_w, lw.v_sconv_w, lw.k_sconv_proj, lw.v_sconv_proj,
                 k_ring[vi] + kv_ring_off, v_ring[vi] + kv_ring_off, lw.q_clip_scale, lw.rel_clip_scale,
                 k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
-                kv_format, kv_cap[vi], p_ctrl_d, p_w_f16, b_i32, &p_pos_vec[0], stream, slot_pt);
+                kv_format, kv_cap[vi], p_ctrl_d, p_w_f16, b_i32, &p_pos_vec[0], stream, slot_pt,
+                &lrm, &lora_layers[l].attn[3], &lora_layers[l].attn[4]);
             launch_prefill_flash_attn_tc(
                 p_qrgs, lw.rel_logits_proj, k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
                 kv_format, p_attn_gated_h, kv_cap[vi], 0, b_i32, &p_pos_vec[0], stream, slot_pt);
@@ -1675,6 +1692,7 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
         }
 
         launch_prefill_gemm_h(lw.w_o, p_attn_gated_h, p_o_proj, p_w_f16, b_i32, stream);
+        lora_o(lrm, l, p_attn_gated_h, true, p_o_proj, b_i32);
         if (prof_on) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             uint64_t now = clock_monotonic_ns();
@@ -1698,11 +1716,12 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
 
         if (use_prior) {
             const size_t loc = static_cast<size_t>(l - LOOP_START);
+            const LoraCtrlHook ch3 = lora_ctrl_hook(&lrm, l, 3, 1);
             launch_prefill_controller_one(
                 p_mlp_in, p_saved, p_prior_last, mw.cross_pass_queries + (2 * loc + 1) * HIDDEN,
                 lw.ctrl[3], lw.mlp_norm, nullptr, p_mlp_normed_h,
                 p_ctrl_msg, p_ctrl_cat_h, p_ctrl_d, p_ctrl_d_h, p_ctrl_f, p_ctrl_g, p_ctrl_w_f16,
-                b_i32, stream);
+                b_i32, stream, lrm.active ? &ch3 : nullptr);
         }
         if (prof_on) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1785,6 +1804,7 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
 }
 
 double Engine::bench_step_at_pos(int32_t sim_pos_in, uint32_t num_drafts, uint32_t iterations) {
+    select_graph_variant(slot_uses_lora(0));
     SQUID_ASSERT(iterations > 0 && iterations <= 256);
     const ModelWeights& mw = model->mw;
     const bool use_mtp = (num_drafts > 0 && mw.dspark.loaded);
@@ -1851,6 +1871,7 @@ bool Engine::eval_logits_streaming(
     const int32_t* tokens, size_t count,
     float* chunk_buf, size_t chunk_buf_len,
     LogitsChunkCallbackFn on_chunk, void* cb_ctx) {
+    select_graph_variant(slot_uses_lora(0));
     constexpr size_t kVocab = VOCAB_UNPADDED;
     SQUID_ASSERT(count > 0 && count < context_tokens_max);
     SQUID_ASSERT(chunk_buf_len >= static_cast<size_t>(MTP_BLOCK_SIZE) * kVocab);
@@ -1888,6 +1909,7 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
     const ModelWeights& mw = lm.mw;
     const size_t b_usize = static_cast<size_t>(batch_size);
 
+    const LoraRowMap lrm = lora_row_map(nullptr, nullptr, 0, graph_lora);
     launch_embed_norm(mw.embed, mw.embed_norm, d_tokens, hidden, batch_size, stream);
     if (host_tokens != nullptr && active_vision.count > 0) {
         scatter_chunk_vision(host_tokens, batch_size, hidden);
@@ -1984,10 +2006,11 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
                 v.is_global ? lw.v_in_norm : lw.attn_norm,
             };
             if (cws[0]->down_nvfp4.data != nullptr) {
+                const LoraCtrlHook ch = lora_ctrl_hook(&lrm, l, 0, 3);
                 launch_controller_nvfp4_batched(
                     xs, saved, prior_last, cp_q, cws, pnorms, outs, use_half_dense ? outs_h : nullptr,
                     3, ctrl_msg, reinterpret_cast<__half*>(ctrl_cat), reinterpret_cast<__half*>(ctrl_d),
-                    batch_size, stream);
+                    batch_size, stream, lrm.active ? &ch : nullptr);
             } else {
                 launch_controller_merge_batched(
                     xs, saved, prior_last, cp_q, cws, pnorms, outs, use_half_dense ? outs_h : nullptr,
@@ -2009,6 +2032,7 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
             launch_linear(lw.w_k, in_k, k_proj, batch_size, false, stream);
             launch_linear(lw.w_v, in_v, v_proj, batch_size, false, stream);
         }
+        lora_attn_in(lrm, l, v.is_global, in_q, in_k, in_v, false, qrgs, k_proj, v_proj, d_lora_dyn, batch_size);
 
         const int32_t* slot0_pt = (kv_pool.total_pages > 0) ? d_page_table : nullptr;
         if (v.is_global) {
@@ -2017,7 +2041,7 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
                 lw.k_sconv_w, lw.v_sconv_w, lw.k_sconv_proj, lw.v_sconv_proj,
                 k_ring[vi], v_ring[vi], lw.q_clip_scale, lw.rel_clip_scale,
                 k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
-                kv_format, kv_cap[vi], batch_size, d_pos, stream, nullptr, slot0_pt);
+                kv_format, kv_cap[vi], batch_size, d_pos, stream, nullptr, slot0_pt, lrm.active ? d_lora_dyn : nullptr);
         } else {
             launch_mega_local_sconv_prep_store(
                 qrgs, k_proj, v_proj, lw.k_sconv_w, lw.v_sconv_w,
@@ -2040,6 +2064,8 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
         } else {
             launch_linear(lw.w_o, attn_gated, o_proj, batch_size, false, stream);
         }
+        lora_o(lrm, l, use_half_dense ? static_cast<const void*>(attn_gated_h) : static_cast<const void*>(attn_gated),
+               use_half_dense, o_proj, batch_size);
 
         const bool is_boundary = (l % BLOCK_LAYERS == 0);
         const AblationSlice attn_abl = ablation_slice(lm, false, vi);
@@ -2061,10 +2087,11 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
             const ControllerWeights* cws1[3] = {&lw.ctrl[3], nullptr, nullptr};
             const __nv_bfloat16* pnorms1[3] = {lw.mlp_norm, nullptr, nullptr};
             if (lw.ctrl[3].down_nvfp4.data != nullptr) {
+                const LoraCtrlHook ch = lora_ctrl_hook(&lrm, l, 3, 1);
                 launch_controller_nvfp4_batched(
                     xs1, saved, prior_last, cp_q1, cws1, pnorms1, outs1, outs_h1,
                     1, ctrl_msg, reinterpret_cast<__half*>(ctrl_cat), reinterpret_cast<__half*>(ctrl_d),
-                    batch_size, stream);
+                    batch_size, stream, lrm.active ? &ch : nullptr);
             } else {
                 launch_controller_merge_batched(
                     xs1, saved, prior_last, cp_q1, cws1, pnorms1, outs1, outs_h1,
@@ -2227,6 +2254,7 @@ void Engine::record_batched_target_forward(
     const size_t b_usize = static_cast<size_t>(batch_size);
     const int32_t* pt_all = (kv_pool.total_pages > 0) ? d_page_table : nullptr;
 
+    const LoraRowMap lrm = lora_row_map(d_tok_meta, nullptr, 0, graph_lora);
     launch_embed_norm(mw.embed, mw.embed_norm, d_tokens, hidden, batch_size, stream);
 
     int block_count = 0;
@@ -2320,10 +2348,11 @@ void Engine::record_batched_target_forward(
                 v.is_global ? lw.v_in_norm : lw.attn_norm,
             };
             if (cws[0]->down_nvfp4.data != nullptr) {
+                const LoraCtrlHook ch = lora_ctrl_hook(&lrm, l, 0, 3);
                 launch_controller_nvfp4_batched(
                     xs, saved, prior_last, cp_q, cws, pnorms, outs, use_half_dense ? outs_h : nullptr,
                     3, ctrl_msg, reinterpret_cast<__half*>(ctrl_cat), reinterpret_cast<__half*>(ctrl_d),
-                    batch_size, stream);
+                    batch_size, stream, lrm.active ? &ch : nullptr);
             } else {
                 launch_controller_merge_batched(
                     xs, saved, prior_last, cp_q, cws, pnorms, outs, use_half_dense ? outs_h : nullptr,
@@ -2345,6 +2374,7 @@ void Engine::record_batched_target_forward(
             launch_linear(lw.w_k, in_k, k_proj, batch_size, false, stream);
             launch_linear(lw.w_v, in_v, v_proj, batch_size, false, stream);
         }
+        lora_attn_in(lrm, l, v.is_global, in_q, in_k, in_v, false, qrgs, k_proj, v_proj, d_lora_dyn, batch_size);
 
         if (v.is_global) {
             launch_mega_global_sconv_prep_store(
@@ -2352,7 +2382,7 @@ void Engine::record_batched_target_forward(
                 lw.k_sconv_w, lw.v_sconv_w, lw.k_sconv_proj, lw.v_sconv_proj,
                 k_ring[vi], v_ring[vi], lw.q_clip_scale, lw.rel_clip_scale,
                 k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
-                kv_format, kv_cap[vi], batch_size, d_pos, stream, d_tok_meta, pt_all);
+                kv_format, kv_cap[vi], batch_size, d_pos, stream, d_tok_meta, pt_all, lrm.active ? d_lora_dyn : nullptr);
         } else {
             launch_mega_local_sconv_prep_store(
                 qrgs, k_proj, v_proj, lw.k_sconv_w, lw.v_sconv_w,
@@ -2376,6 +2406,8 @@ void Engine::record_batched_target_forward(
         } else {
             launch_linear(lw.w_o, attn_gated, o_proj, batch_size, false, stream);
         }
+        lora_o(lrm, l, use_half_dense ? static_cast<const void*>(attn_gated_h) : static_cast<const void*>(attn_gated),
+               use_half_dense, o_proj, batch_size);
 
         const bool is_boundary = (l % BLOCK_LAYERS == 0);
         const AblationSlice attn_abl = ablation_slice(lm, false, vi);
@@ -2397,10 +2429,11 @@ void Engine::record_batched_target_forward(
             const ControllerWeights* cws1[3] = {&lw.ctrl[3], nullptr, nullptr};
             const __nv_bfloat16* pnorms1[3] = {lw.mlp_norm, nullptr, nullptr};
             if (lw.ctrl[3].down_nvfp4.data != nullptr) {
+                const LoraCtrlHook ch = lora_ctrl_hook(&lrm, l, 3, 1);
                 launch_controller_nvfp4_batched(
                     xs1, saved, prior_last, cp_q1, cws1, pnorms1, outs1, outs_h1,
                     1, ctrl_msg, reinterpret_cast<__half*>(ctrl_cat), reinterpret_cast<__half*>(ctrl_d),
-                    batch_size, stream);
+                    batch_size, stream, lrm.active ? &ch : nullptr);
             } else {
                 launch_controller_merge_batched(
                     xs1, saved, prior_last, cp_q1, cws1, pnorms1, outs1, outs_h1,
@@ -2553,6 +2586,7 @@ cudaGraphExec_t Engine::get_or_capture_batch_graph(
 int32_t Engine::prefill_slot_chunk(
     int slot_id, const int32_t* prompt_tokens, uint32_t start_pos, uint32_t chunk_len,
     bool is_final, bool use_mtp, const SampleParams& sp, float* out_first_logits) {
+    select_graph_variant(slot_uses_lora(slot_id));
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
     SQUID_ASSERT(chunk_len > 0);
     const bool ok_kv = ensure_slot_kv(slot_id, start_pos + chunk_len + 16u);
@@ -2671,6 +2705,20 @@ void Engine::prefill_multi_slot_chunk(
     CUDA_CHECK(cudaMemcpyAsync(p_pos_vec, h_pos_vec, static_cast<size_t>(pos_cnt) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(p_tokens, h_tokens, b_usize * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
+    bool any_lora = false;
+    bool chunk_lora[MAX_BATCH_SLOTS]{};
+    if (lora_max > 0) {
+        int32_t h_row_slot[PREFILL_BATCH_MAX];
+        for (int ci = 0; ci < num_chunks; ++ci) {
+            chunk_lora[ci] = h_slot_adapter[chunks[ci].slot_id] >= 0;
+            any_lora = any_lora || chunk_lora[ci];
+            for (uint32_t r = 0; r < chunks[ci].chunk_len; ++r) h_row_slot[offsets[ci] + r] = chunks[ci].slot_id;
+        }
+        if (any_lora) {
+            CUDA_CHECK(cudaMemcpyAsync(d_lora_row_slot, h_row_slot, b_usize * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
+    }
+    const LoraRowMap lrm = lora_row_map(nullptr, d_lora_row_slot, 0, any_lora);
     launch_embed_norm(mw.embed, mw.embed_norm, p_tokens, p_hidden, b_i32, stream);
 
     int block_count = 0;
@@ -2757,10 +2805,11 @@ void Engine::prefill_multi_slot_chunk(
             };
             for (int cs = 0; cs < 3; ++cs) {
                 const float* x_in = v.is_global ? p_attn_in[cs] : p_mlp_in;
+                const LoraCtrlHook ch = lora_ctrl_hook(&lrm, l, cs, 1);
                 launch_prefill_controller_one(
                     x_in, p_saved, p_prior_last, cp_q[cs], lw.ctrl[cs], pnorms[cs],
                     nullptr, p_attn_in_h[cs], p_ctrl_msg, p_ctrl_cat_h, p_ctrl_d, p_ctrl_d_h,
-                    p_ctrl_f, p_ctrl_g, p_ctrl_w_f16, b_i32, stream);
+                    p_ctrl_f, p_ctrl_g, p_ctrl_w_f16, b_i32, stream, lrm.active ? &ch : nullptr);
             }
         }
 
@@ -2770,6 +2819,7 @@ void Engine::prefill_multi_slot_chunk(
         launch_prefill_gemm_h(lw.w_qrgs, in_qh, p_qrgs, p_w_f16, b_i32, stream);
         launch_prefill_gemm_h(lw.w_k, in_kh, p_k_proj, p_w_f16, b_i32, stream);
         launch_prefill_gemm_h(lw.w_v, in_vh, p_v_proj, p_w_f16, b_i32, stream);
+        lora_attn_in(lrm, l, v.is_global, in_qh, in_kh, in_vh, true, p_qrgs, p_k_proj, p_v_proj, nullptr, b_i32);
 
         if (v.is_global) {
             for (int ci = 0; ci < num_chunks; ++ci) {
@@ -2779,13 +2829,15 @@ void Engine::prefill_multi_slot_chunk(
                 const size_t kv_ring_off = static_cast<size_t>(sid) * SCONV_RING_SLOTS * KV_DIM;
                 const int32_t* slot_pt = (kv_pool.total_pages > 0)
                     ? (d_page_table + static_cast<size_t>(sid) * MAX_KV_PAGES) : nullptr;
+                const LoraRowMap crm = lora_row_map(nullptr, nullptr, sid, chunk_lora[ci]);
                 launch_prefill_global_sconv_prep_store(
                     p_qrgs + off * QRGS_OUT_DIM, p_k_proj + off * KV_DIM, p_v_proj + off * KV_DIM,
                     in_kh + off * HIDDEN, in_vh + off * HIDDEN,
                     lw.k_sconv_w, lw.v_sconv_w, lw.k_sconv_proj, lw.v_sconv_proj,
                     k_ring[vi] + kv_ring_off, v_ring[vi] + kv_ring_off, lw.q_clip_scale, lw.rel_clip_scale,
                     k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
-                    kv_format, kv_cap[vi], p_ctrl_d, p_w_f16, len, &p_pos_vec[pos_base[ci]], stream, slot_pt);
+                    kv_format, kv_cap[vi], p_ctrl_d, p_w_f16, len, &p_pos_vec[pos_base[ci]], stream, slot_pt,
+                    &crm, &lora_layers[l].attn[3], &lora_layers[l].attn[4]);
                 launch_prefill_flash_attn_tc(
                     p_qrgs + off * QRGS_OUT_DIM, lw.rel_logits_proj, k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
                     kv_format, p_attn_gated_h + off * Q_DIM, kv_cap[vi], 0, len, &p_pos_vec[pos_base[ci]], stream, slot_pt);
@@ -2820,6 +2872,7 @@ void Engine::prefill_multi_slot_chunk(
         }
 
         launch_prefill_gemm_h(lw.w_o, p_attn_gated_h, p_o_proj, p_w_f16, b_i32, stream);
+        lora_o(lrm, l, p_attn_gated_h, true, p_o_proj, b_i32);
 
         const bool is_boundary = (l % BLOCK_LAYERS == 0);
         const AblationSlice attn_abl = ablation_slice(lm, false, vi);
@@ -2845,11 +2898,12 @@ void Engine::prefill_multi_slot_chunk(
 
         if (use_prior) {
             const size_t loc = static_cast<size_t>(l - LOOP_START);
+            const LoraCtrlHook ch3 = lora_ctrl_hook(&lrm, l, 3, 1);
             launch_prefill_controller_one(
                 p_mlp_in, p_saved, p_prior_last, mw.cross_pass_queries + (2 * loc + 1) * HIDDEN,
                 lw.ctrl[3], lw.mlp_norm, nullptr, p_mlp_normed_h,
                 p_ctrl_msg, p_ctrl_cat_h, p_ctrl_d, p_ctrl_d_h, p_ctrl_f, p_ctrl_g, p_ctrl_w_f16,
-                b_i32, stream);
+                b_i32, stream, lrm.active ? &ch3 : nullptr);
         }
 
         LinearWeight router_lw{};
@@ -2972,6 +3026,7 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
     int32_t pos, int32_t anchor, uint32_t max_rem,
     const SampleParams& sp, PromptLookupIndex* lookup,
     bool* draft_in_flight, bool* sample_cfg_uploaded) {
+    select_graph_variant(slot_uses_lora(0));
     SingleAdaptiveStepOut out{};
     const bool ok_kv = ensure_slot_kv(0, static_cast<uint32_t>(pos) + MTP_BLOCK_SIZE + 8u);
     SQUID_ASSERT(ok_kv);
@@ -3028,6 +3083,11 @@ void Engine::sync_stream_for_batch() {
 
 void Engine::step_batch_decode(
     const BatchSlotStepIn* slots, int num_seqs, bool commit_dspark_when_k0, BatchSlotStepOut* out) {
+    {
+        bool any = false;
+        for (int i = 0; i < num_seqs; ++i) any = any || slot_uses_lora(slots[i].slot_id);
+        select_graph_variant(any);
+    }
     SQUID_ASSERT(num_seqs >= 1 && num_seqs <= static_cast<int>(max_batch_slots));
     const ModelWeights& mw = model->mw;
 
@@ -3197,6 +3257,323 @@ void Engine::step_batch_decode(
         out[si].drafts = 0;
         out[si].accepted = 0;
     }
+}
+
+
+// --- Runtime LoRA adapters -------------------------------------------------------------------
+
+std::mutex& lora_slots_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+namespace {
+
+void lora_set_dims(LoraModule& m, int K, int N, std::initializer_list<int> seg_ends) {
+    m.K = K;
+    m.N = N;
+    m.nseg = static_cast<int>(seg_ends.size());
+    int i = 0;
+    for (int e : seg_ends) m.seg_end[i++] = e;
+}
+
+template <class Fn>
+void for_each_lora_module(LoraLayerModules (&layers)[NUM_LAYERS], Fn&& fn) {
+    for (int l = 0; l < NUM_LAYERS; ++l) {
+        LoraLayerModules& lm = layers[l];
+        for (auto& m : lm.attn) fn(l, m);
+        fn(l, lm.o);
+        for (int s = 0; s < 4; ++s) {
+            fn(l, lm.ctrl_down[s]);
+            fn(l, lm.ctrl_forget[s]);
+            fn(l, lm.ctrl_gain[s]);
+        }
+    }
+}
+
+size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
+} // namespace
+
+bool Engine::init_lora(int max_adapters, int max_rank, std::string* err) {
+    SQUID_ASSERT(model != nullptr && lora_max == 0);
+    if (max_adapters <= 0) return true;
+    if (max_adapters > LORA_MAX_ADAPTERS) { *err = "--max-loras is at most 8"; return false; }
+    if (max_rank <= 0 || max_rank > 64 || (max_rank % 8) != 0) { *err = "--max-lora-rank must be 8..64 and a multiple of 8"; return false; }
+    if (model->mw.mode != QuantMode::NVFP4) { *err = "LoRA adapters need --mode nvfp4"; return false; }
+    const int R = max_rank;
+    for (int l = 0; l < NUM_LAYERS; ++l) {
+        LoraLayerModules& lm = lora_layers[l];
+        lora_set_dims(lm.attn[0], HIDDEN, QRGS_OUT_DIM, {Q_DIM, Q_DIM + R_DIM, 2 * Q_DIM + R_DIM, QRGS_OUT_DIM});
+        lora_set_dims(lm.attn[1], HIDDEN, KV_DIM, {KV_DIM});
+        lora_set_dims(lm.attn[2], HIDDEN, KV_DIM, {KV_DIM});
+        if (is_global_layer(l)) {
+            lora_set_dims(lm.attn[3], HIDDEN, NUM_KV_HEADS * CONV_TAPS, {NUM_KV_HEADS * CONV_TAPS});
+            lora_set_dims(lm.attn[4], HIDDEN, NUM_KV_HEADS * CONV_TAPS, {NUM_KV_HEADS * CONV_TAPS});
+        }
+        lora_set_dims(lm.o, Q_DIM, HIDDEN, {HIDDEN});
+        if (l >= LOOP_START && l < LOOP_END) {
+            for (int s = 0; s < 4; ++s) {
+                if (model->mw.layers[l].ctrl[s].down_nvfp4.data == nullptr) { *err = "LoRA needs NVFP4 controllers"; return false; }
+                lora_set_dims(lm.ctrl_down[s], 2 * HIDDEN, GATE_RANK, {GATE_RANK});
+                lora_set_dims(lm.ctrl_forget[s], GATE_RANK, HIDDEN, {HIDDEN});
+                lora_set_dims(lm.ctrl_gain[s], GATE_RANK, HIDDEN, {HIDDEN});
+            }
+        }
+    }
+    size_t total = 0;
+    for_each_lora_module(lora_layers, [&](int, LoraModule& m) {
+        if (m.K == 0) return;
+        total += align256(static_cast<size_t>(max_adapters) * m.nseg * R * m.K * 2);
+        total += align256(static_cast<size_t>(max_adapters) * m.N * R * 2);
+    });
+    const size_t tmp_floats = static_cast<size_t>(LORA_MAX_JOBS) * PREFILL_BATCH_MAX * LORA_MAX_SEGS * R;
+    const size_t extra = align256(tmp_floats * 4) + align256(PREFILL_BATCH_MAX * 4) + align256(MAX_BATCH_SLOTS * 4) +
+                         align256(LORA_MAX_ADAPTERS * 4) + align256(MTP_BLOCK_SIZE * 64 * 4) +
+                         2 * align256(3 * MTP_BLOCK_SIZE * HIDDEN * 4);
+    if (cudaMalloc(&lora_arena, total + extra) != cudaSuccess) {
+        (void)cudaGetLastError();
+        *err = "not enough GPU memory for LoRA adapters";
+        return false;
+    }
+    lora_arena_bytes = total + extra;
+    CUDA_CHECK(cudaMemset(lora_arena, 0, lora_arena_bytes));
+    uint8_t* p = static_cast<uint8_t*>(lora_arena);
+    for_each_lora_module(lora_layers, [&](int, LoraModule& m) {
+        if (m.K == 0) return;
+        m.A = reinterpret_cast<__nv_bfloat16*>(p);
+        p += align256(static_cast<size_t>(max_adapters) * m.nseg * R * m.K * 2);
+        m.B = reinterpret_cast<__nv_bfloat16*>(p);
+        p += align256(static_cast<size_t>(max_adapters) * m.N * R * 2);
+    });
+    d_lora_tmp = reinterpret_cast<float*>(p); p += align256(tmp_floats * 4);
+    d_lora_row_slot = reinterpret_cast<int32_t*>(p); p += align256(PREFILL_BATCH_MAX * 4);
+    d_slot_adapter = reinterpret_cast<int32_t*>(p); p += align256(MAX_BATCH_SLOTS * 4);
+    d_lora_scale = reinterpret_cast<float*>(p); p += align256(LORA_MAX_ADAPTERS * 4);
+    d_lora_dyn = reinterpret_cast<float*>(p); p += align256(MTP_BLOCK_SIZE * 64 * 4);
+    d_lora_f = reinterpret_cast<float*>(p); p += align256(3 * MTP_BLOCK_SIZE * HIDDEN * 4);
+    d_lora_g = reinterpret_cast<float*>(p); p += align256(3 * MTP_BLOCK_SIZE * HIDDEN * 4);
+    CUDA_CHECK(cudaMallocHost(&h_slot_adapter, MAX_BATCH_SLOTS * sizeof(int32_t)));
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) h_slot_adapter[s] = -1;
+    CUDA_CHECK(cudaMemcpy(d_slot_adapter, h_slot_adapter, MAX_BATCH_SLOTS * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&lora_stream, cudaStreamNonBlocking));
+    lora_max = max_adapters;
+    lora_rank = R;
+    printf("[lora] %d adapter slots, rank <= %d, %.1f MiB\n", max_adapters, R, static_cast<double>(lora_arena_bytes) / (1 << 20));
+    return true;
+}
+
+void Engine::deinit_lora() {
+    auto destroy_set = [](TargetGraphSet& g) {
+        if (g.b1) CUDA_CHECK(cudaGraphExecDestroy(g.b1));
+        for (auto& e : g.spec) if (e) CUDA_CHECK(cudaGraphExecDestroy(e));
+        if (g.verify_b8) CUDA_CHECK(cudaGraphExecDestroy(g.verify_b8));
+        if (g.adaptive) adaptive_graph_destroy(g.adaptive);
+        for (auto& e : g.prefill_b8) if (e) CUDA_CHECK(cudaGraphExecDestroy(e));
+        for (auto& e : g.batch) if (e.exec) CUDA_CHECK(cudaGraphExecDestroy(e.exec));
+        g = TargetGraphSet{};
+    };
+    destroy_set(other_graphs);
+    if (lora_stream) CUDA_CHECK(cudaStreamDestroy(lora_stream));
+    if (h_slot_adapter) CUDA_CHECK(cudaFreeHost(h_slot_adapter));
+    if (lora_arena) CUDA_CHECK(cudaFree(lora_arena));
+    lora_stream = nullptr;
+    h_slot_adapter = nullptr;
+    lora_arena = nullptr;
+    lora_max = 0;
+}
+
+int Engine::lora_load(const std::string& name, const std::string& dir, std::string* err) {
+    if (lora_max == 0) { *err = "LoRA is disabled (start the server with --max-loras N or --lora)"; return -1; }
+    if (name.empty() || name.size() > 128) { *err = "lora_name must be 1..128 characters"; return -1; }
+    LoraAdapterData data;
+    if (!lora_read_adapter(dir, &data, err)) return -1;
+    if (data.rank > lora_rank) {
+        *err = "adapter rank " + std::to_string(data.rank) + " exceeds --max-lora-rank " + std::to_string(lora_rank);
+        return -1;
+    }
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lk(lora_slots_mutex());
+        for (int a = 0; a < lora_max; ++a) {
+            if (lora_slots[a].loaded && lora_slots[a].name == name) { *err = "an adapter named '" + name + "' is already loaded"; return -1; }
+        }
+        for (int a = 0; a < lora_max; ++a) {
+            if (!lora_slots[a].loaded && lora_slots[a].name.empty()) { slot = a; break; }
+        }
+        if (slot < 0) { *err = "all " + std::to_string(lora_max) + " adapter slots are in use"; return -1; }
+        lora_slots[slot].name = name; // reserves the slot; not selectable until loaded
+    }
+    // No request maps to this slot, so its weights can be rewritten while others run. The
+    // scheduler may be capturing a graph (global capture mode) on another thread: relaxed mode
+    // lets this thread's async copies on its own stream proceed.
+    cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeRelaxed;
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&capture_mode));
+    const int R = lora_rank;
+    const int r = data.rank;
+    for_each_lora_module(lora_layers, [&](int, LoraModule& m) {
+        if (m.K == 0) return;
+        CUDA_CHECK(cudaMemsetAsync(m.A + static_cast<size_t>(slot) * m.nseg * R * m.K, 0, static_cast<size_t>(m.nseg) * R * m.K * 2, lora_stream));
+        CUDA_CHECK(cudaMemsetAsync(m.B + static_cast<size_t>(slot) * m.N * R, 0, static_cast<size_t>(m.N) * R * 2, lora_stream));
+    });
+    std::vector<uint16_t> bpad;
+    for (const LoraTensorPair& pr : data.pairs) {
+        LoraLayerModules& lm = lora_layers[pr.layer];
+        LoraModule* m = nullptr;
+        switch (pr.target) {
+            case LoraTarget::Qrgs: m = &lm.attn[0]; break;
+            case LoraTarget::K: m = &lm.attn[1]; break;
+            case LoraTarget::V: m = &lm.attn[2]; break;
+            case LoraTarget::KTaps: m = &lm.attn[3]; break;
+            case LoraTarget::VTaps: m = &lm.attn[4]; break;
+            case LoraTarget::O: m = &lm.o; break;
+            case LoraTarget::CtrlDown: m = &lm.ctrl_down[pr.seg]; break;
+            case LoraTarget::CtrlForget: m = &lm.ctrl_forget[pr.seg]; break;
+            case LoraTarget::CtrlGain: m = &lm.ctrl_gain[pr.seg]; break;
+        }
+        SQUID_ASSERT(m != nullptr && m->K == pr.in_dim);
+        const int seg = (pr.target == LoraTarget::Qrgs) ? pr.seg : 0;
+        const int seg_start = seg > 0 ? m->seg_end[seg - 1] : 0;
+        SQUID_ASSERT(m->seg_end[seg] - seg_start == pr.out_dim);
+        // A rows [seg*R, seg*R + r) <- lora_A [r, K]
+        __nv_bfloat16* a_dst = m->A + (static_cast<size_t>(slot) * m->nseg * R + static_cast<size_t>(seg) * R) * m->K;
+        CUDA_CHECK(cudaMemcpyAsync(a_dst, pr.a, static_cast<size_t>(r) * m->K * 2, cudaMemcpyHostToDevice, lora_stream));
+        // B rows [seg_start, seg_end) <- lora_B [out, r], padded to R columns
+        bpad.assign(static_cast<size_t>(pr.out_dim) * R, 0);
+        for (int n = 0; n < pr.out_dim; ++n) {
+            std::memcpy(&bpad[static_cast<size_t>(n) * R], pr.b + static_cast<size_t>(n) * r, static_cast<size_t>(r) * 2);
+        }
+        __nv_bfloat16* b_dst = m->B + (static_cast<size_t>(slot) * m->N + seg_start) * R;
+        CUDA_CHECK(cudaMemcpyAsync(b_dst, bpad.data(), bpad.size() * 2, cudaMemcpyHostToDevice, lora_stream));
+        CUDA_CHECK(cudaStreamSynchronize(lora_stream)); // bpad is reused
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_lora_scale + slot, &data.scale, sizeof(float), cudaMemcpyHostToDevice, lora_stream));
+    CUDA_CHECK(cudaStreamSynchronize(lora_stream));
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&capture_mode));
+    {
+        std::lock_guard<std::mutex> lk(lora_slots_mutex());
+        LoraAdapterSlot& s = lora_slots[slot];
+        s.path = dir;
+        s.rank = data.rank;
+        s.alpha = data.alpha;
+        s.scale = data.scale;
+        s.uid = lora_next_uid++;
+        s.refs = 0;
+        s.loaded = true;
+    }
+    printf("[lora] loaded '%s' from %s into slot %d (r=%d, alpha=%g, %zu modules)\n",
+           name.c_str(), dir.c_str(), slot, data.rank, static_cast<double>(data.alpha), data.pairs.size());
+    std::fflush(stdout);
+    return slot;
+}
+
+bool Engine::lora_unload(const std::string& name, std::string* err) {
+    std::lock_guard<std::mutex> lk(lora_slots_mutex());
+    for (int a = 0; a < lora_max; ++a) {
+        LoraAdapterSlot& s = lora_slots[a];
+        if (!s.loaded || s.name != name) continue;
+        if (s.refs > 0) { *err = "adapter '" + name + "' is in use by " + std::to_string(s.refs) + " request(s)"; return false; }
+        s = LoraAdapterSlot{};
+        printf("[lora] unloaded '%s' from slot %d\n", name.c_str(), a);
+        std::fflush(stdout);
+        return true;
+    }
+    *err = "no adapter named '" + name + "' is loaded";
+    return false;
+}
+
+int Engine::lora_acquire(const std::string& name) {
+    std::lock_guard<std::mutex> lk(lora_slots_mutex());
+    for (int a = 0; a < lora_max; ++a) {
+        if (lora_slots[a].loaded && lora_slots[a].name == name) {
+            ++lora_slots[a].refs;
+            return a;
+        }
+    }
+    return -1;
+}
+
+void Engine::lora_release(int adapter) {
+    if (adapter < 0) return;
+    std::lock_guard<std::mutex> lk(lora_slots_mutex());
+    if (lora_slots[adapter].refs > 0) --lora_slots[adapter].refs;
+}
+
+void Engine::set_slot_adapter(int slot, int adapter) {
+    SQUID_ASSERT(slot >= 0 && slot < MAX_BATCH_SLOTS);
+    if (lora_max == 0) { SQUID_ASSERT(adapter < 0); return; }
+    if (h_slot_adapter[slot] == adapter) return;
+    h_slot_adapter[slot] = adapter;
+    const int32_t v = adapter; // pageable source: staged before the call returns
+    CUDA_CHECK(cudaMemcpyAsync(d_slot_adapter + slot, &v, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+}
+
+uint64_t Engine::active_adapter_uid(int slot) const {
+    if (lora_max == 0 || h_slot_adapter == nullptr) return 0;
+    const int a = h_slot_adapter[slot];
+    return a < 0 ? 0 : lora_slots[a].uid;
+}
+
+void Engine::select_graph_variant(bool lora) {
+    if (lora == graph_lora) return;
+    SQUID_ASSERT(!lora || lora_max > 0);
+    TargetGraphSet& o = other_graphs;
+    std::swap(b1_graph_exec, o.b1);
+    for (int i = 0; i <= MTP_MAX_DRAFTS; ++i) std::swap(spec_graph_exec[i], o.spec[i]);
+    std::swap(verify_b8_graph_exec, o.verify_b8);
+    std::swap(adaptive_graph, o.adaptive);
+    std::swap(adaptive_graph_threshold, o.adaptive_threshold);
+    for (int i = 0; i < 2; ++i) std::swap(prefill_b8_graph_exec[i], o.prefill_b8[i]);
+    for (size_t i = 0; i < BATCH_GRAPH_CACHE_MAX; ++i) std::swap(batch_graphs[i], o.batch[i]);
+    graph_lora = lora;
+}
+
+LoraRowMap Engine::lora_row_map(const BatchTokenMeta* tok_meta, const int32_t* row_slot, int fixed_slot, bool active) const {
+    LoraRowMap rm;
+    rm.active = active && lora_max > 0;
+    rm.slot_adapter = d_slot_adapter;
+    rm.scale = d_lora_scale;
+    rm.tok_meta = tok_meta;
+    rm.row_slot = row_slot;
+    rm.fixed_slot = fixed_slot;
+    rm.R = lora_rank;
+    rm.tmp = d_lora_tmp;
+    return rm;
+}
+
+void Engine::lora_attn_in(const LoraRowMap& rm, int layer, bool is_global, const void* xq, const void* xk, const void* xv,
+                          bool x_half, float* q_out, float* k_out, float* v_out, float* taps_out, int M) {
+    if (!rm.active) return;
+    const LoraLayerModules& lm = lora_layers[layer];
+    LoraJob jobs[5];
+    int nj = 0;
+    jobs[nj++] = {&lm.attn[0], xq, HIDDEN, q_out, QRGS_OUT_DIM, false};
+    jobs[nj++] = {&lm.attn[1], xk, HIDDEN, k_out, KV_DIM, false};
+    jobs[nj++] = {&lm.attn[2], xv, HIDDEN, v_out, KV_DIM, false};
+    if (is_global && taps_out != nullptr) {
+        jobs[nj++] = {&lm.attn[3], xk, HIDDEN, taps_out, 64, true};
+        jobs[nj++] = {&lm.attn[4], xv, HIDDEN, taps_out + 32, 64, true};
+    }
+    launch_lora(rm, jobs, nj, x_half, false, M, stream);
+}
+
+void Engine::lora_o(const LoraRowMap& rm, int layer, const void* x, bool x_half, float* y, int M) {
+    if (!rm.active) return;
+    const LoraJob job{&lora_layers[layer].o, x, Q_DIM, y, HIDDEN, false};
+    launch_lora(rm, &job, 1, x_half, false, M, stream);
+}
+
+LoraCtrlHook Engine::lora_ctrl_hook(const LoraRowMap* rm, int layer, int first_stream, int n_streams) const {
+    LoraCtrlHook h;
+    h.rm = rm;
+    const LoraLayerModules& lm = lora_layers[layer];
+    for (int s = 0; s < n_streams; ++s) {
+        h.down[s] = &lm.ctrl_down[first_stream + s];
+        h.forget[s] = &lm.ctrl_forget[first_stream + s];
+        h.gain[s] = &lm.ctrl_gain[first_stream + s];
+    }
+    h.f_delta = d_lora_f;
+    h.g_delta = d_lora_g;
+    return h;
 }
 
 } // namespace squid

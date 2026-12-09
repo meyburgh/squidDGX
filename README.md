@@ -44,6 +44,17 @@ docker run --rm --gpus all --memory=96000000000 --memory-swap=96000000000 \
   The Docker flags above enforce a 96 GB cgroup limit with zero swap, and the
   engine verifies available memory before allocating its single-arena CUDA
   weight and runtime buffers (reserving 4 GiB for CUDA/host overhead).
+- **Authentication**: `--api-key KEY` or `--api-key-file PATH` (first line of the
+  file; keeps the key out of `ps` and `docker inspect`) requires
+  `Authorization: Bearer KEY` on every route except `/health`, on both the
+  OpenAI port and the SemIf `/score` port.
+- **LoRA adapters** (NVFP4 mode): `--lora NAME=DIR` (repeatable) serves a PEFT
+  LoRA adapter as model id `NAME`, applied at runtime as a BF16 delta over the
+  shared base weights; base and adapter requests share batches and never share
+  prefix KV. `--max-loras 4` and `--max-lora-rank 32` size the adapter slots.
+  With `--lora-root DIR`, `POST /v1/load_lora_adapter {"lora_name","lora_path"}`
+  and `POST /v1/unload_lora_adapter {"lora_name"}` manage adapters under `DIR`
+  at runtime; without it they are refused.
 
 ### Supported GPUs
 

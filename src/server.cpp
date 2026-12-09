@@ -14,6 +14,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cctype>
+#include <climits>
+#include <string>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1010,6 +1013,14 @@ struct ParsedHttp {
     std::string_view auth_header;
     std::string_view body;
 };
+
+// Without a configured key every request is accepted (an Authorization header is ignored).
+bool request_authorized(const ParsedHttp& req, const ServerConfig& config) {
+    if (config.api_key.empty()) return true;
+    static constexpr std::string_view kPrefix = "Bearer ";
+    return req.auth_header.size() >= kPrefix.size() && req.auth_header.substr(0, kPrefix.size()) == kPrefix &&
+           constant_time_eql(req.auth_header.substr(kPrefix.size()), config.api_key);
+}
 
 enum class HttpReadStatus { Ok, BadRequest, PayloadTooLarge, NotImplemented, Closed };
 
@@ -2875,6 +2886,9 @@ struct ConnSlot {
 
 std::mutex g_engine_mutex;
 std::mutex g_tok_mutex;
+Engine* g_engine_ptr = nullptr;
+// LoRA adapter selected by the request this connection thread is serving (-1 = base model).
+thread_local int t_req_adapter = -1;
 std::atomic<bool> g_engine_busy{false};
 std::atomic<int> g_engine_active{0};
 std::atomic<int> g_engine_waiting{0};
@@ -2886,6 +2900,7 @@ struct BatchJob {
     std::vector<int32_t> prompt;
     uint32_t max_new_tokens = 1;
     uint32_t req_mtp = 0;
+    int adapter = -1;
     SampleParams sample{};
     GenerateStats stats{};
     uint64_t t_prefill_start = 0;
@@ -2993,6 +3008,7 @@ struct ContinuousScheduler {
         job.prompt.assign(prompt_ptr, prompt_ptr + prompt_len);
         job.max_new_tokens = max_new_tokens;
         job.req_mtp = req_mtp;
+        job.adapter = t_req_adapter;
         job.sample = sp;
         job.stats.prompt_tokens = static_cast<uint32_t>(prompt_len);
 
@@ -3042,6 +3058,7 @@ struct ContinuousScheduler {
             job->stats.decode_ms = static_cast<double>(clock_monotonic_ns() - job->t_decode_start) / 1e6;
         }
         engine->release_slot_kv(s);
+        engine->set_slot_adapter(s, -1);
         sl.in_use = false;
         sl.prefilling = false;
         sl.job = nullptr;
@@ -3126,6 +3143,7 @@ struct ContinuousScheduler {
 
                         if (free_s == 0 || active_cnt > 0) drop_slot0_adaptive();
                         engine->reset_slot(free_s);
+                        engine->set_slot_adapter(free_s, next_job->adapter);
                         ActiveSlot& sl = slots[free_s];
                         sl.in_use = true;
                         sl.prefilling = true;
@@ -3370,8 +3388,10 @@ struct EngineLock {
         g_scheduler.acquire_exclusive();
         g_engine_waiting.fetch_sub(1, std::memory_order_relaxed);
         g_engine_busy.store(true, std::memory_order_relaxed);
+        if (g_engine_ptr) g_engine_ptr->set_slot_adapter(0, t_req_adapter);
     }
     ~EngineLock() {
+        if (g_engine_ptr) g_engine_ptr->set_slot_adapter(0, -1);
         g_scheduler.release_exclusive();
         g_engine_busy.store(false, std::memory_order_relaxed);
     }
@@ -3735,6 +3755,146 @@ void handle_chat_completions_batched(
     (void)send_all(fd, "data: [DONE]\n\n");
 }
 
+// --- LoRA adapter selection and management ---------------------------------------------------
+
+// Holds the adapter a request selected via "model" for the request's lifetime.
+struct AdapterScope {
+    Engine& engine;
+    int adapter = -1;
+    explicit AdapterScope(Engine& e) : engine(e) {}
+    ~AdapterScope() {
+        t_req_adapter = -1;
+        engine.lora_release(adapter);
+    }
+};
+
+bool contains_ci(std::string_view hay, std::string_view needle) {
+    if (needle.size() > hay.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        size_t j = 0;
+        while (j < needle.size() && std::tolower(static_cast<unsigned char>(hay[i + j])) == needle[j]) ++j;
+        if (j == needle.size()) return true;
+    }
+    return false;
+}
+
+// Resolves the request's "model": a loaded adapter name selects that adapter; the base name or
+// any other id serves the base model, except ids that look like adapters ("lora") but are not
+// loaded, which fail so an A/B arm never silently falls back to the base model.
+bool resolve_request_adapter(int fd, std::string_view body, Engine& engine, const ServerConfig& config,
+                             AdapterScope& scope, char* small_buf) {
+    char mbuf[160];
+    std::string_view model;
+    if (!extract_string_field(body, "model", mbuf, sizeof(mbuf), &model) || model.empty() || model == config.model_name) {
+        return true;
+    }
+    if (engine.lora_max > 0) {
+        scope.adapter = engine.lora_acquire(std::string(model));
+        if (scope.adapter >= 0) {
+            t_req_adapter = scope.adapter;
+            return true;
+        }
+    }
+    if (contains_ci(model, "lora")) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "The model '%.*s' does not exist (LoRA adapter not loaded)",
+                      static_cast<int>(std::min<size_t>(model.size(), 160)), model.data());
+        send_error_json(fd, 404, msg, "invalid_request_error", small_buf, kSmallBufBytes);
+        return false;
+    }
+    return true;
+}
+
+void append_lora_list(ByteWriter& bw, Engine& engine) {
+    bw.append_slice("[");
+    bool first = true;
+    std::lock_guard<std::mutex> lk(lora_slots_mutex());
+    for (int a = 0; a < engine.lora_max; ++a) {
+        const LoraAdapterSlot& sl = engine.lora_slots[a];
+        if (!sl.loaded) continue;
+        if (!first) bw.append_slice(",");
+        first = false;
+        bw.append_slice("{\"name\":");
+        bw.append_json_escaped(sl.name);
+        bw.append_slice(",\"path\":");
+        bw.append_json_escaped(sl.path);
+        bw.append_fmt(",\"rank\":%d,\"alpha\":%g,\"active_requests\":%d}", sl.rank, static_cast<double>(sl.alpha), sl.refs);
+    }
+    bw.append_slice("]");
+}
+
+bool path_under_root(const std::string& path, std::string_view root) {
+    if (root.empty()) return true;
+    char rp[PATH_MAX], rr[PATH_MAX];
+    const std::string root_s(root);
+    if (!::realpath(path.c_str(), rp) || !::realpath(root_s.c_str(), rr)) return false;
+    const size_t n = std::strlen(rr);
+    return std::strncmp(rp, rr, n) == 0 && (rp[n] == '/' || rp[n] == '\0' || (n == 1 && rr[0] == '/'));
+}
+
+void handle_lora_load(int fd, std::string_view body, Engine& engine, const ServerConfig& config, char* small_buf) {
+    char nbuf[160], pbuf[1024];
+    std::string_view name, path;
+    if (!extract_string_field(body, "lora_name", nbuf, sizeof(nbuf), &name) || name.empty() ||
+        !extract_string_field(body, "lora_path", pbuf, sizeof(pbuf), &path) || path.empty()) {
+        send_error_json(fd, 400, "lora_name and lora_path are required", "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    if (engine.lora_max == 0) {
+        send_error_json(fd, 400, "LoRA is disabled on this server (start it with --max-loras N)", "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    if (name == config.model_name) {
+        send_error_json(fd, 400, "lora_name must differ from the base model name", "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    if (config.lora_root.empty()) {
+        send_error_json(fd, 403, "runtime adapter loading is disabled (start the server with --lora-root DIR)", "permission_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    std::string dir(path);
+    if (dir[0] != '/') dir = std::string(config.lora_root) + "/" + dir;
+    if (!path_under_root(dir, config.lora_root)) {
+        send_error_json(fd, 400, "lora_path must be an existing directory under the server's --lora-root", "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    std::string err;
+    if (engine.lora_load(std::string(name), dir, &err) < 0) {
+        const int code = (err.find("already loaded") != std::string::npos) ? 409 : 400;
+        send_error_json(fd, code, err.c_str(), "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    ByteWriter bw(small_buf, kSmallBufBytes);
+    bw.append_slice("{\"status\":\"ok\",\"lora_name\":");
+    bw.append_json_escaped(name);
+    bw.append_slice("}");
+    send_json_response(fd, 200, bw.slice());
+}
+
+void handle_lora_unload(int fd, std::string_view body, Engine& engine, const ServerConfig& config, char* small_buf) {
+    if (config.lora_root.empty()) {
+        send_error_json(fd, 403, "runtime adapter management is disabled (start the server with --lora-root DIR)", "permission_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    char nbuf[160];
+    std::string_view name;
+    if (!extract_string_field(body, "lora_name", nbuf, sizeof(nbuf), &name) || name.empty()) {
+        send_error_json(fd, 400, "lora_name is required", "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    std::string err;
+    if (!engine.lora_unload(std::string(name), &err)) {
+        const int code = (err.find("in use") != std::string::npos) ? 409 : 404;
+        send_error_json(fd, code, err.c_str(), "invalid_request_error", small_buf, kSmallBufBytes);
+        return;
+    }
+    ByteWriter bw(small_buf, kSmallBufBytes);
+    bw.append_slice("{\"status\":\"ok\",\"lora_name\":");
+    bw.append_json_escaped(name);
+    bw.append_slice("}");
+    send_json_response(fd, 200, bw.slice());
+}
+
 void handle_connection(
     int fd, Engine& engine, const Tokenizer& tokenizer,
     const ServerConfig& config, ServerBuffers& buffers, ConnSlot& slot, uint64_t& prng_state, bool is_semif_port) {
@@ -3774,9 +3934,13 @@ void handle_connection(
             send_json_response(fd, 200, bw.slice());
             return;
         }
+        if (!request_authorized(req, config)) {
+            send_error_json(fd, 401, "Invalid API key", "authentication_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
         if (req.method == "POST" && req.path == "/score") {
             EngineLock engine_lock;
-        handle_semif_score(fd, req.body, engine, tokenizer, config, buffers);
+            handle_semif_score(fd, req.body, engine, tokenizer, config, buffers);
             return;
         }
         ByteWriter bw(slot.small_buf, kSmallBufBytes);
@@ -3789,33 +3953,64 @@ void handle_connection(
         ByteWriter bw(slot.small_buf, kSmallBufBytes);
         bw.append_slice("{\"status\":\"ok\",\"model\":");
         bw.append_json_escaped(config.model_name);
-        bw.append_fmt(",\"max_context\":%u,\"max_output_tokens\":%u,\"mtp\":%u,\"max_batch\":%u,\"engine\":\"squidDGX\",\"busy\":%s,\"active\":%d,\"queued\":%d}",
+        bw.append_fmt(",\"max_context\":%u,\"max_output_tokens\":%u,\"mtp\":%u,\"max_batch\":%u,\"engine\":\"squidDGX\",\"busy\":%s,\"active\":%d,\"queued\":%d",
                       config.context_tokens_max, config.max_output_tokens, config.default_mtp, config.max_batch_slots,
                       g_engine_busy.load(std::memory_order_relaxed) ? "true" : "false",
                       g_engine_active.load(std::memory_order_relaxed),
                       g_engine_waiting.load(std::memory_order_relaxed));
+        bw.append_fmt(",\"max_loras\":%d,\"max_lora_rank\":%d,\"loras\":", engine.lora_max, engine.lora_rank);
+        // /health needs no key; adapter names are only shown to callers that could use them.
+        if (request_authorized(req, config)) append_lora_list(bw, engine);
+        else bw.append_slice("[]");
+        bw.append_slice("}");
         send_json_response(fd, 200, bw.slice());
         return;
     }
 
-    if (!config.api_key.empty()) {
-        static constexpr std::string_view kPrefix = "Bearer ";
-        const bool authorized = req.auth_header.size() >= kPrefix.size() &&
-                                req.auth_header.substr(0, kPrefix.size()) == kPrefix &&
-                                constant_time_eql(req.auth_header.substr(kPrefix.size()), config.api_key);
-        if (!authorized) {
-            send_error_json(fd, 401, "Invalid API key", "authentication_error", slot.small_buf, kSmallBufBytes);
-            return;
-        }
+    if (!request_authorized(req, config)) {
+        send_error_json(fd, 401, "Invalid API key", "authentication_error", slot.small_buf, kSmallBufBytes);
+        return;
     }
 
     if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
         ByteWriter bw(slot.small_buf, kSmallBufBytes);
         bw.append_slice("{\"object\":\"list\",\"data\":[{\"id\":");
         bw.append_json_escaped(config.model_name);
-        bw.append_fmt(",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"squidDGX\",\"max_model_len\":%u,\"max_output_tokens\":%u}]}",
+        bw.append_fmt(",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"squidDGX\",\"max_model_len\":%u,\"max_output_tokens\":%u}",
                       static_cast<long long>(epoch_seconds()), config.context_tokens_max, config.max_output_tokens);
+        {
+            std::lock_guard<std::mutex> lk(lora_slots_mutex());
+            for (int a = 0; a < engine.lora_max; ++a) {
+                const LoraAdapterSlot& sl = engine.lora_slots[a];
+                if (!sl.loaded) continue;
+                bw.append_slice(",{\"id\":");
+                bw.append_json_escaped(sl.name);
+                bw.append_fmt(",\"object\":\"model\",\"created\":%lld,\"owned_by\":\"squidDGX\",\"root\":",
+                              static_cast<long long>(epoch_seconds()));
+                bw.append_json_escaped(sl.path);
+                bw.append_slice(",\"parent\":");
+                bw.append_json_escaped(config.model_name);
+                bw.append_fmt(",\"max_model_len\":%u,\"max_output_tokens\":%u,\"lora_rank\":%d}",
+                              config.context_tokens_max, config.max_output_tokens, sl.rank);
+            }
+        }
+        bw.append_slice("]}");
         send_json_response(fd, 200, bw.slice());
+        return;
+    }
+
+    if (req.method == "POST" && (req.path == "/v1/load_lora_adapter" || req.path == "/load_lora_adapter")) {
+        handle_lora_load(fd, req.body, engine, config, slot.small_buf);
+        return;
+    }
+
+    if (req.method == "POST" && (req.path == "/v1/unload_lora_adapter" || req.path == "/unload_lora_adapter")) {
+        handle_lora_unload(fd, req.body, engine, config, slot.small_buf);
+        return;
+    }
+
+    AdapterScope adapter_scope(engine);
+    if (req.method == "POST" && !resolve_request_adapter(fd, req.body, engine, config, adapter_scope, slot.small_buf)) {
         return;
     }
 
@@ -3992,6 +4187,7 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
 
     ServerBuffers buffers{};
     buffers.init();
+    g_engine_ptr = &engine;
     g_scheduler.start(engine, config);
 
     uint64_t prng_state = clock_monotonic_ns() ^ 0x9e3779b97f4a7c15ULL;

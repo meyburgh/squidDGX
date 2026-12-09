@@ -2149,7 +2149,8 @@ mega_global_sconv_prep_store_kernel(
     __half* __restrict__ v_scale,
     int kv_cap, const int32_t* __restrict__ d_pos,
     const BatchTokenMeta* __restrict__ tok_meta,
-    const int32_t* __restrict__ page_table) {
+    const int32_t* __restrict__ page_table,
+    const float* __restrict__ dyn_delta) { // [B, 64] LoRA delta of k (0..31) and v (32..63) taps, or nullptr
     int kind_id = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x;
@@ -2210,7 +2211,7 @@ mega_global_sconv_prep_store_kernel(
             dacc = fmaf(wf3.x, x1.z, dacc); dacc = fmaf(wf3.y, x1.w, dacc);
         }
         dacc = warp_sum(dacc);
-        if (lane == 0) s_dt[warp] = dacc;
+        if (lane == 0) s_dt[warp] = dacc + (dyn_delta ? dyn_delta[(size_t)b * 64 + h * 4 + warp] : 0.0f);
         __syncthreads();
 
         int c = h * HEAD_DIM + tid;
@@ -2250,7 +2251,7 @@ mega_global_sconv_prep_store_kernel(
             dacc = fmaf(wf3.x, x1.z, dacc); dacc = fmaf(wf3.y, x1.w, dacc);
         }
         dacc = warp_sum(dacc);
-        if (lane == 0) s_dt[warp] = dacc;
+        if (lane == 0) s_dt[warp] = dacc + (dyn_delta ? dyn_delta[(size_t)b * 64 + 32 + h * 4 + warp] : 0.0f);
         __syncthreads();
 
         int c = h * HEAD_DIM + tid;
@@ -2728,7 +2729,9 @@ ctrl_up_merge_nvfp4_batched_kernel(
     const float* __restrict__ msg,
     const __half* __restrict__ d_h,
     MutPtr3 outs,
-    uint32_t zero) {
+    uint32_t zero,
+    const float* __restrict__ f_delta,  // [n_streams, B, HIDDEN] LoRA delta of forget logits, or nullptr
+    const float* __restrict__ g_delta) { // [n_streams, B, HIDDEN] LoRA delta of gain logits, or nullptr
     int s = blockIdx.y;
     int tid = threadIdx.x;
     int row_in_blk = tid >> 2; // 0..47
@@ -2784,6 +2787,10 @@ ctrl_up_merge_nvfp4_batched_kernel(
         if (sub == 0) {
             float xv = ld_dep_f32(xs.p[s] + (size_t)b * HIDDEN + row);
             float mv = ld_dep_f32(msg + ((size_t)s * B_CONST + b) * HIDDEN + row);
+            if (f_delta) {
+                af += f_delta[((size_t)s * B_CONST + b) * HIDDEN + row];
+                ag += g_delta[((size_t)s * B_CONST + b) * HIDDEN + row];
+            }
             outs.p[s][(size_t)b * HIDDEN + row] = (1.0f - fast_tanh(af)) * xv + fast_tanh(ag) * mv;
         }
     }
@@ -3227,22 +3234,46 @@ void launch_route_topk_nvfp4(
     }
 }
 
+// LoRA deltas of the controller projections: down into d_h (before the up/merge reads it),
+// forget/gain into f_delta/g_delta (added to the pre-tanh logits by the up/merge kernel).
+static void ctrl_lora_apply(const LoraCtrlHook& h, const __half* scratch_cat_h, __half* scratch_d_h,
+                            int n_streams, int B, cudaStream_t stream) {
+    LoraJob jobs[LORA_MAX_JOBS];
+    for (int s = 0; s < n_streams; ++s) {
+        jobs[s] = {h.down[s], scratch_cat_h + (size_t)s * B * 2 * HIDDEN, 2 * HIDDEN,
+                   scratch_d_h + (size_t)s * B * GATE_RANK, GATE_RANK, false};
+    }
+    launch_lora(*h.rm, jobs, n_streams, true, true, B, stream);
+    int nj = 0;
+    for (int s = 0; s < n_streams; ++s) {
+        const __half* d = scratch_d_h + (size_t)s * B * GATE_RANK;
+        jobs[nj++] = {h.forget[s], d, GATE_RANK, h.f_delta + (size_t)s * B * HIDDEN, HIDDEN, true};
+        jobs[nj++] = {h.gain[s], d, GATE_RANK, h.g_delta + (size_t)s * B * HIDDEN, HIDDEN, true};
+    }
+    launch_lora(*h.rm, jobs, nj, true, false, B, stream);
+}
+
 template <int B_CONST>
 static void dispatch_ctrl_nvfp4_b(
     const CtrlNVFP4Ptr3& cp, const MutPtr3& xp, const MutPtr3& op,
     const float* scratch_msg, const __half* scratch_cat_h, __half* scratch_d_h,
-    int n_streams, cudaStream_t stream) {
+    int n_streams, cudaStream_t stream, const LoraCtrlHook* lora) {
     launch_pdl(ctrl_down_nvfp4_batched_kernel<B_CONST>, dim3(64, n_streams), 32, stream,
         cp, scratch_cat_h, scratch_d_h, 0u);
+    const bool use_lora = (lora != nullptr && lora->rm != nullptr && lora->rm->active);
+    if (use_lora) ctrl_lora_apply(*lora, scratch_cat_h, scratch_d_h, n_streams, B_CONST, stream);
     launch_pdl(ctrl_up_merge_nvfp4_batched_kernel<B_CONST>, dim3(48, n_streams), 192, stream,
-        cp, xp, scratch_msg, scratch_d_h, op, 0u);
+        cp, xp, scratch_msg, scratch_d_h, op, 0u,
+        use_lora ? static_cast<const float*>(lora->f_delta) : nullptr,
+        use_lora ? static_cast<const float*>(lora->g_delta) : nullptr);
 }
 
 void launch_controller_nvfp4_batched(
     float* const* xs, const float* saved, const float* prior_last,
     const float* cp_queries[3], const ControllerWeights* cws[3], const __nv_bfloat16* post_norms[3],
     float* const* outs, __half* const* outs_h, int n_streams,
-    float* scratch_msg, __half* scratch_cat_h, __half* scratch_d_h, int B, cudaStream_t stream) {
+    float* scratch_msg, __half* scratch_cat_h, __half* scratch_d_h, int B, cudaStream_t stream,
+    const LoraCtrlHook* lora) {
     MutPtr3 xp{{xs[0], n_streams > 1 ? xs[1] : xs[0], n_streams > 2 ? xs[2] : xs[0]}};
     MutPtr3 op{{outs[0], n_streams > 1 ? outs[1] : outs[0], n_streams > 2 ? outs[2] : outs[0]}};
     HalfPtr3 ohp{{
@@ -3269,14 +3300,14 @@ void launch_controller_nvfp4_batched(
     launch_pdl(ctrl_prep_cat_h_batched_kernel, dim3(B, n_streams), 576, stream,
         xp, saved, prior_last, qp, scratch_msg, scratch_cat_h, B);
     switch (B) {
-        case 1: dispatch_ctrl_nvfp4_b<1>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 2: dispatch_ctrl_nvfp4_b<2>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 3: dispatch_ctrl_nvfp4_b<3>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 4: dispatch_ctrl_nvfp4_b<4>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 5: dispatch_ctrl_nvfp4_b<5>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 6: dispatch_ctrl_nvfp4_b<6>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 7: dispatch_ctrl_nvfp4_b<7>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
-        case 8: dispatch_ctrl_nvfp4_b<8>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream); break;
+        case 1: dispatch_ctrl_nvfp4_b<1>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 2: dispatch_ctrl_nvfp4_b<2>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 3: dispatch_ctrl_nvfp4_b<3>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 4: dispatch_ctrl_nvfp4_b<4>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 5: dispatch_ctrl_nvfp4_b<5>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 6: dispatch_ctrl_nvfp4_b<6>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 7: dispatch_ctrl_nvfp4_b<7>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        case 8: dispatch_ctrl_nvfp4_b<8>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
     }
     launch_pdl(batched_rmsnorm_kernel, dim3(B, n_streams), 576, stream, op, ohp, np);
 }
@@ -3320,19 +3351,19 @@ void launch_mega_global_sconv_prep_store(
     const __nv_bfloat16* q_clip_scale, const __nv_bfloat16* rel_clip_scale,
     void* k_cache, void* v_cache, __half* k_scale, __half* v_scale, KVFormat kv_fmt,
     int kv_cap, int B, const int32_t* d_pos, cudaStream_t stream,
-    const BatchTokenMeta* tok_meta, const int32_t* page_table) {
+    const BatchTokenMeta* tok_meta, const int32_t* page_table, const float* dyn_delta) {
     if (kv_fmt == KVFormat::FP8) {
         launch_pdl(mega_global_sconv_prep_store_kernel<1>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
     } else if (kv_fmt == KVFormat::Q4) {
         launch_pdl(mega_global_sconv_prep_store_kernel<2>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
     } else {
         launch_pdl(mega_global_sconv_prep_store_kernel<0>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
     }
 }
 

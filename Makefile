@@ -32,13 +32,14 @@ LDFLAGS   := -L$(CUDA_PATH)/lib64 -lcudart -lcublas -lwebp -lcurl -lpthread -lm
 
 CUDA_HDRS := cuda/config.hpp cuda/weights.hpp cuda/kernels.hpp cuda/kernels_common.cuh
 CUDA_SRCS := cuda/kernels_gemv.cu cuda/kernels_inkling.cu cuda/kernels_dspark.cu \
-             cuda/kernels_prefill.cu cuda/kernels_vision.cu cuda/kernels_utils.cu
+             cuda/kernels_prefill.cu cuda/kernels_vision.cu cuda/kernels_utils.cu \
+             cuda/kernels_lora.cu
 CUDA_OBJS := $(patsubst cuda/%.cu,$(BUILD_DIR)/cu_%.o,$(CUDA_SRCS))
 
 CPP_HDRS  := src/tiger.hpp src/vram_arena.hpp src/safetensors.hpp src/weights.hpp src/json_constraint.hpp \
-             src/tokenizer.hpp src/vision.hpp src/engine.hpp src/server.hpp
+             src/tokenizer.hpp src/vision.hpp src/engine.hpp src/server.hpp src/lora.hpp
 CPP_SRCS  := src/safetensors.cpp src/weights.cpp src/tokenizer.cpp src/json_constraint.cpp \
-             src/vision.cpp src/engine.cpp src/server.cpp src/main.cpp
+             src/vision.cpp src/lora.cpp src/engine.cpp src/server.cpp src/main.cpp
 CPP_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/cpp_%.o,$(CPP_SRCS))
 
 .PHONY: all test clean

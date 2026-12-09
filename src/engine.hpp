@@ -11,6 +11,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 namespace squid {
 
@@ -263,6 +265,7 @@ struct LocalStateCheckpoint {
 struct ParkedSession {
     bool valid = false;
     bool use_mtp = false;
+    uint64_t adapter_uid = 0;   // LoRA adapter the KV was computed under (0 = base model)
     uint64_t last_used = 0;
     uint32_t len = 0;
     int32_t* tokens = nullptr;
@@ -283,10 +286,45 @@ struct PrefixCache {
     int32_t* session_tokens = nullptr;
     uint32_t session_len = 0;
     bool session_use_mtp = false;
+    uint64_t session_adapter_uid = 0; // LoRA adapter the live session's KV was computed under
     int32_t gpu_live_at_pos = -1;
     LocalStateCheckpoint checkpoints[PREFIX_CHECKPOINT_COUNT]{};
     uint8_t* side_shield_buf = nullptr;
     size_t side_shield_bytes = 0;
+};
+
+// Guards Engine::lora_slots (name, loaded, refs) against concurrent load/unload/acquire.
+std::mutex& lora_slots_mutex();
+
+// LoRA modules of one decoder layer (device arenas hold LORA_MAX_ADAPTERS adapters each).
+struct LoraLayerModules {
+    LoraModule attn[5]; // 0 QRGS, 1 K, 2 V, 3 K conv taps, 4 V conv taps (taps: global layers only)
+    LoraModule o;
+    LoraModule ctrl_down[4];   // loop layers only; streams 0 q, 1 k, 2 v, 3 mlp
+    LoraModule ctrl_forget[4];
+    LoraModule ctrl_gain[4];
+};
+
+struct LoraAdapterSlot {
+    bool loaded = false;
+    std::string name;
+    std::string path;
+    uint64_t uid = 0;     // unique per load, keys KV reuse
+    int rank = 0;
+    float alpha = 0.0f;
+    float scale = 0.0f;
+    int refs = 0;         // requests currently using the adapter
+};
+
+// Captured graphs whose target forwards include (or not) the LoRA launches.
+struct TargetGraphSet {
+    cudaGraphExec_t b1 = nullptr;
+    cudaGraphExec_t spec[MTP_MAX_DRAFTS + 1]{};
+    cudaGraphExec_t verify_b8 = nullptr;
+    AdaptiveGraph* adaptive = nullptr;
+    float adaptive_threshold = -1.0f;
+    cudaGraphExec_t prefill_b8[2]{};
+    BatchGraphEntry batch[BATCH_GRAPH_CACHE_MAX]{};
 };
 
 struct Engine {
@@ -453,6 +491,49 @@ struct Engine {
     size_t active_vision_cursor = 0;
     int32_t* d_vis_dst = nullptr;
     int32_t* d_vis_src = nullptr;
+
+    // Runtime LoRA adapters. Adapter index -1 = base model.
+    int lora_max = 0;                 // adapter slots (0 = LoRA disabled)
+    int lora_rank = 0;                // padded rank R of every slot
+    LoraLayerModules lora_layers[NUM_LAYERS]{};
+    LoraAdapterSlot lora_slots[LORA_MAX_ADAPTERS]{};
+    uint64_t lora_next_uid = 1;
+    void* lora_arena = nullptr;
+    size_t lora_arena_bytes = 0;
+    int32_t* h_slot_adapter = nullptr; // pinned [MAX_BATCH_SLOTS]
+    int32_t* d_slot_adapter = nullptr; // [MAX_BATCH_SLOTS]
+    float* d_lora_scale = nullptr;     // [LORA_MAX_ADAPTERS]
+    float* d_lora_tmp = nullptr;       // [LORA_MAX_JOBS][PREFILL_BATCH_MAX][LORA_MAX_SEGS * R]
+    int32_t* d_lora_row_slot = nullptr;// [PREFILL_BATCH_MAX]
+    float* d_lora_dyn = nullptr;       // [MTP_BLOCK_SIZE][64] decode conv-tap deltas
+    float* d_lora_f = nullptr;         // [3][MTP_BLOCK_SIZE][HIDDEN] decode controller forget deltas
+    float* d_lora_g = nullptr;         // [3][MTP_BLOCK_SIZE][HIDDEN]
+    cudaStream_t lora_stream = nullptr;
+    bool graph_lora = false;           // target forwards recorded now include LoRA launches
+    TargetGraphSet other_graphs{};     // the graph set of the other variant
+
+    // Allocates LoRA arenas for max_adapters adapters of rank <= max_rank. Call after init().
+    bool init_lora(int max_adapters, int max_rank, std::string* err);
+    // Loads a PEFT adapter directory under `name`; returns its index or -1 (err set).
+    int lora_load(const std::string& name, const std::string& dir, std::string* err);
+    // Unloads `name`; fails if a request is using it.
+    bool lora_unload(const std::string& name, std::string* err);
+    // Looks up `name` and takes a reference: returns its index, or -1 when not loaded.
+    int lora_acquire(const std::string& name);
+    void lora_release(int adapter);
+    // Selects the adapter for a batch slot (stream-ordered H2D before the next forward).
+    void set_slot_adapter(int slot, int adapter);
+    uint64_t active_adapter_uid(int slot) const;
+    bool slot_uses_lora(int slot) const { return lora_max > 0 && h_slot_adapter[slot] >= 0; }
+    // Swaps in the graph set whose target forwards include LoRA (true) or not (false).
+    void select_graph_variant(bool lora);
+    LoraRowMap lora_row_map(const BatchTokenMeta* tok_meta, const int32_t* row_slot, int fixed_slot, bool active) const;
+    void deinit_lora();
+    // LoRA launches of one visit (no-ops unless rm.active).
+    void lora_attn_in(const LoraRowMap& rm, int layer, bool is_global, const void* xq, const void* xk, const void* xv,
+                      bool x_half, float* q_out, float* k_out, float* v_out, float* taps_out, int M);
+    void lora_o(const LoraRowMap& rm, int layer, const void* x, bool x_half, float* y, int M);
+    LoraCtrlHook lora_ctrl_hook(const LoraRowMap* rm, int layer, int first_stream, int n_streams) const;
 
     bool init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots = 1);
     // Runtime arena bytes init() would allocate for this context/KV/slot configuration.

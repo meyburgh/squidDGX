@@ -73,6 +73,16 @@ void fill_random_hex(uint64_t& state, char* out, size_t len) {
     }
 }
 
+Engine* g_engine_ptr = nullptr;
+// LoRA adapter selected by the request this connection thread is serving (-1 = base model).
+thread_local int t_req_adapter = -1;
+
+// " lora=NAME" for request log lines served by an adapter, "" for the base model.
+std::string adapter_log_tag() {
+    if (t_req_adapter < 0 || g_engine_ptr == nullptr) return {};
+    return " lora=" + g_engine_ptr->lora_slots[t_req_adapter].name;
+}
+
 bool constant_time_eql(std::string_view a, std::string_view b) {
     uint8_t diff = (a.size() == b.size()) ? 0 : 1;
     const size_t n = std::min(a.size(), b.size());
@@ -1835,8 +1845,8 @@ void handle_chat_completions(
             send_error_json(fd, 500, "Response exceeded 16 MiB static response buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
             return;
         }
-        printf("[http] POST /v1/chat/completions prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)\n",
-               stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl);
+        printf("[http] POST /v1/chat/completions prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
+               stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
         std::fflush(stdout);
         send_json_response(fd, 200, bw.slice());
         return;
@@ -1940,8 +1950,8 @@ void handle_chat_completions(
     const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
     const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
     const double dl = (stats.spec_steps > 0) ? (dec_toks / stats.spec_steps) : 1.0;
-    printf("[http] POST /v1/chat/completions (stream) prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)\n",
-           stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl);
+    printf("[http] POST /v1/chat/completions (stream) prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
+           stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
     std::fflush(stdout);
 }
 
@@ -2201,8 +2211,8 @@ void handle_text_completions(
             send_error_json(fd, 500, "Response exceeded 16 MiB static response buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
             return;
         }
-        printf("[http] POST /v1/completions (logprobs=%d, bias=%zu) prompt=%u (cached=%u) prefill=%.1fms\n",
-               req_logprobs, logit_bias_count, stats.prompt_tokens, stats.cached_tokens, stats.prefill_ms);
+        printf("[http] POST /v1/completions (logprobs=%d, bias=%zu) prompt=%u (cached=%u) prefill=%.1fms%s\n",
+               req_logprobs, logit_bias_count, stats.prompt_tokens, stats.cached_tokens, stats.prefill_ms, adapter_log_tag().c_str());
         std::fflush(stdout);
         send_json_response(fd, 200, bw.slice());
         return;
@@ -2886,9 +2896,6 @@ struct ConnSlot {
 
 std::mutex g_engine_mutex;
 std::mutex g_tok_mutex;
-Engine* g_engine_ptr = nullptr;
-// LoRA adapter selected by the request this connection thread is serving (-1 = base model).
-thread_local int t_req_adapter = -1;
 std::atomic<bool> g_engine_busy{false};
 std::atomic<int> g_engine_active{0};
 std::atomic<int> g_engine_waiting{0};

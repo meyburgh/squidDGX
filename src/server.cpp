@@ -394,6 +394,13 @@ struct ServerBuffers {
         tok_scratch.init();
     }
 
+    void init_tokenize_only() {
+        render_buf = alloc_host_zeroed<char>(kPromptRenderBytes);
+        scratch_str_buf = alloc_host_zeroed<char>(kScratchStringBytes);
+        prompt_tokens = alloc_host_zeroed<int32_t>(kPromptTokensMax);
+        tok_scratch.init();
+    }
+
     void deinit() {
         free_host(render_buf);
         free_host(response_buf);
@@ -1469,9 +1476,18 @@ bool parse_response_format(std::string_view raw, JsonSchema* schema, bool* activ
     return false;
 }
 
+uint64_t next_prng_seed(std::atomic<uint64_t>& prng_state) {
+    uint64_t cur = prng_state.load(std::memory_order_relaxed);
+    uint64_t nxt = 0;
+    do {
+        nxt = cur * 6364136223846793005ULL + 1;
+    } while (!prng_state.compare_exchange_weak(cur, nxt, std::memory_order_relaxed));
+    return nxt ^ clock_monotonic_ns();
+}
+
 void handle_chat_completions(
     int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& buffers, uint64_t& prng_state) {
+    const ServerConfig& config, ServerBuffers& buffers, std::atomic<uint64_t>& prng_state) {
     size_t pos = 0;
     skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != '{') {
@@ -1650,19 +1666,20 @@ void handle_chat_completions(
     const uint32_t gen_limit = std::min<uint32_t>(static_cast<uint32_t>(max_tokens),
                                                   config.context_tokens_max - static_cast<uint32_t>(enc.prompt_len));
 
+    uint64_t local_prng = next_prng_seed(prng_state);
     char req_id_buf[33];
     std::memcpy(req_id_buf, "chatcmpl-", 9);
-    fill_random_hex(prng_state, req_id_buf + 9, 24);
+    fill_random_hex(local_prng, req_id_buf + 9, 24);
     const std::string_view req_id(req_id_buf, 33);
     const int64_t created = epoch_seconds();
 
     InklingStreamParser parser{};
-    parser.init(&tokenizer, config.raw_thinking, buffers, prng_state);
+    parser.init(&tokenizer, config.raw_thinking, buffers, local_prng);
     if (!enable_thinking) parser.section = InklingSection::Text;
-    prng_state = prng_state * 6364136223846793005ULL + 1;
+    local_prng = local_prng * 6364136223846793005ULL + 1;
     if (!has_seed) {
-        req_seed = prng_state ^ clock_monotonic_ns();
-        prng_state = prng_state * 6364136223846793005ULL + 1;
+        req_seed = local_prng ^ clock_monotonic_ns();
+        local_prng = local_prng * 6364136223846793005ULL + 1;
     }
     engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
 
@@ -1704,7 +1721,7 @@ void handle_chat_completions(
         std::memcpy(buffers.prompt_tokens + enc.prompt_len, buffers.gen_tokens, static_cast<size_t>(keep) * sizeof(int32_t));
         tool_ctx.init(&tokenizer, &tool_schemas, engine.sample_params, buffers.order_buf);
         for (uint32_t i = 0; i < keep; ++i) tool_ctx.accept(buffers.gen_tokens[i]);
-        parser.init(&tokenizer, config.raw_thinking, buffers, prng_state);
+        parser.init(&tokenizer, config.raw_thinking, buffers, local_prng);
         if (!enable_thinking) parser.section = InklingSection::Text;
         for (uint32_t i = 0; i < keep; ++i) (void)parser.feed(buffers.gen_tokens[i]);
         reset_ctx();
@@ -1741,7 +1758,7 @@ void handle_chat_completions(
             }
             buffers.gen_tokens[keep] = tokenizer.id_end_message;
             std::memcpy(buffers.prompt_tokens + enc.prompt_len, buffers.gen_tokens, static_cast<size_t>(keep + 1) * sizeof(int32_t));
-            parser.init(&tokenizer, config.raw_thinking, buffers, prng_state);
+            parser.init(&tokenizer, config.raw_thinking, buffers, local_prng);
             if (!enable_thinking) parser.section = InklingSection::Text;
             for (uint32_t i = 0; i <= keep; ++i) (void)parser.feed(buffers.gen_tokens[i]);
             reset_ctx();
@@ -1957,7 +1974,7 @@ void handle_chat_completions(
 
 void handle_text_completions(
     int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& buffers, uint64_t& prng_state) {
+    const ServerConfig& config, ServerBuffers& buffers, std::atomic<uint64_t>& prng_state) {
     size_t pos = 0;
     skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != '{') {
@@ -2114,17 +2131,18 @@ void handle_text_completions(
     const uint32_t gen_limit = std::min<uint32_t>(static_cast<uint32_t>(max_tokens),
                                                   config.context_tokens_max - static_cast<uint32_t>(prompt_len));
 
+    uint64_t local_prng = next_prng_seed(prng_state);
     char req_id_buf[29];
     std::memcpy(req_id_buf, "cmpl-", 5);
-    fill_random_hex(prng_state, req_id_buf + 5, 24);
+    fill_random_hex(local_prng, req_id_buf + 5, 24);
     const std::string_view req_id(req_id_buf, 29);
     const int64_t created = epoch_seconds();
 
     InklingStreamParser parser{};
-    parser.init(&tokenizer, true, buffers, prng_state);
+    parser.init(&tokenizer, true, buffers, local_prng);
     if (!has_seed) {
-        req_seed = prng_state ^ clock_monotonic_ns();
-        prng_state = prng_state * 6364136223846793005ULL + 1;
+        req_seed = local_prng ^ clock_monotonic_ns();
+        local_prng = local_prng * 6364136223846793005ULL + 1;
     }
     engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
 
@@ -3406,7 +3424,8 @@ struct EngineLock {
 
 void handle_chat_completions_batched(
     int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& shared_buffers, ConnSlot& slot, uint64_t& prng_state) {
+    const ServerConfig& config, ServerBuffers& shared_buffers, ServerBuffers& batched_tok_buffers,
+    ConnSlot& slot, std::atomic<uint64_t>& prng_state) {
     size_t pos = 0;
     skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != '{') {
@@ -3549,12 +3568,13 @@ void handle_chat_completions_batched(
     req_mtp = std::clamp(req_mtp, 0, MTP_MAX_DRAFTS);
 
     std::vector<int32_t> local_prompt;
-    uint64_t local_prng = 0;
+    uint64_t local_prng = next_prng_seed(prng_state);
+    if (!has_seed) req_seed = local_prng;
     {
         std::lock_guard<std::mutex> tlk(g_tok_mutex);
         RequestImages req_images{};
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, shared_buffers, req_images);
+            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, batched_tok_buffers, req_images);
         if (enc.image_error) {
             send_error_json(fd, 400, "Failed to fetch or decode image input", "invalid_request_error", slot.small_buf, kSmallBufBytes);
             return;
@@ -3567,10 +3587,7 @@ void handle_chat_completions_batched(
             send_error_json(fd, 400, "Prompt empty or exceeds max_context", "invalid_request_error", slot.small_buf, kSmallBufBytes);
             return;
         }
-        local_prompt.assign(shared_buffers.prompt_tokens, shared_buffers.prompt_tokens + enc.prompt_len);
-        prng_state = prng_state * 6364136223846793005ULL + 1;
-        local_prng = prng_state ^ clock_monotonic_ns();
-        if (!has_seed) req_seed = local_prng;
+        local_prompt.assign(batched_tok_buffers.prompt_tokens, batched_tok_buffers.prompt_tokens + enc.prompt_len);
     }
 
     const uint32_t gen_limit = std::min<uint32_t>(
@@ -3904,7 +3921,8 @@ void handle_lora_unload(int fd, std::string_view body, Engine& engine, const Ser
 
 void handle_connection(
     int fd, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& buffers, ConnSlot& slot, uint64_t& prng_state, bool is_semif_port) {
+    const ServerConfig& config, ServerBuffers& buffers, ServerBuffers& batched_tok_buffers,
+    ConnSlot& slot, std::atomic<uint64_t>& prng_state, bool is_semif_port) {
     const HttpReadResult rr = read_http_request(fd, slot.request_buf, kRequestBufferBytes);
     if (rr.status == HttpReadStatus::BadRequest) {
         send_error_json(fd, 400, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
@@ -4023,7 +4041,7 @@ void handle_connection(
 
     if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
         if (g_scheduler.enabled) {
-            handle_chat_completions_batched(fd, req.body, engine, tokenizer, config, buffers, slot, prng_state);
+            handle_chat_completions_batched(fd, req.body, engine, tokenizer, config, buffers, batched_tok_buffers, slot, prng_state);
         } else {
             EngineLock engine_lock;
             handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
@@ -4194,11 +4212,14 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
 
     ServerBuffers buffers{};
     buffers.init();
+    ServerBuffers batched_tok_buffers{};
+    batched_tok_buffers.init_tokenize_only();
     g_engine_ptr = &engine;
     g_scheduler.start(engine, config);
 
-    uint64_t prng_state = clock_monotonic_ns() ^ 0x9e3779b97f4a7c15ULL;
-    if (prng_state == 0) prng_state = 0x9e3779b97f4a7c15ULL;
+    uint64_t init_prng = clock_monotonic_ns() ^ 0x9e3779b97f4a7c15ULL;
+    if (init_prng == 0) init_prng = 0x9e3779b97f4a7c15ULL;
+    std::atomic<uint64_t> prng_state{init_prng};
 
     printf("[server] squidDGX C++20 OpenAI API listening on http://%.*s:%u/v1 (model=%.*s, ctx=%u, max_out=%u, mtp=%u, max_batch=%u, ramp=%u,%u,%u,%u,%u,%u,%u,%u, chunk=%u, ds_commit=%s)\n",
            static_cast<int>(config.host.size()), config.host.data(), config.port,
@@ -4263,7 +4284,7 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
             const bool on_semif = (pfds[i].fd == semif_fd);
             active_conns.fetch_add(1, std::memory_order_acq_rel);
             std::thread([&, client_fd, slot, on_semif] {
-                handle_connection(client_fd, engine, tokenizer, config, buffers, *slot, prng_state, on_semif);
+                handle_connection(client_fd, engine, tokenizer, config, buffers, batched_tok_buffers, *slot, prng_state, on_semif);
                 ::close(client_fd);
                 {
                     std::lock_guard<std::mutex> g(slots_mu);
@@ -4281,6 +4302,7 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
     g_scheduler.stop();
     if (active_conns.load(std::memory_order_acquire) == 0) {
         buffers.deinit();
+        batched_tok_buffers.deinit();
         for (auto& sl : slots) sl.deinit();
     }
     int rem_fd = g_listen_fd.exchange(-1, std::memory_order_acq_rel);

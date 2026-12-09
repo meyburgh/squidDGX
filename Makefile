@@ -58,7 +58,7 @@ $(BUILD_DIR)/cpp_%.o: src/%.cpp $(CPP_HDRS) $(CUDA_HDRS) | $(BUILD_DIR)
 $(TARGET): $(CUDA_OBJS) $(CPP_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
-$(TEST_BIN): tests/test_unit.cpp src/tokenizer.cpp src/json_constraint.cpp src/json_constraint.hpp src/tiger.hpp src/tokenizer.hpp src/vram_arena.hpp | $(BUILD_DIR)
+$(TEST_BIN): tests/test_unit.cpp src/tokenizer.cpp src/json_constraint.cpp src/json_constraint.hpp src/tiger.hpp src/tokenizer.hpp src/vram_arena.hpp src/engine.hpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) tests/test_unit.cpp src/tokenizer.cpp src/json_constraint.cpp -o $@ -lpthread -lm
 
 test: $(TEST_BIN)

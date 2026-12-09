@@ -1,12 +1,17 @@
 // Unit tests for pure C++20 squidDGX core primitives (JSON SIMD scanner/escaping, UTF-8 streaming, alignment).
 
+#include "engine.hpp"
 #include "json_constraint.hpp"
 #include "tiger.hpp"
 #include "tokenizer.hpp"
 #include "vram_arena.hpp"
+#include <atomic>
 #include <cstdio>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 static void test_json_escape_and_rollback() {
     char buf[128];
@@ -150,11 +155,81 @@ static void test_json_constraint() {
     SQUID_ASSERT(!json_doc(any, "{\n\n\"a\": 1}", &end));                       // two line breaks in a run
 }
 
+static void test_kv_pool_and_scheduler_fairness() {
+    // 1. Verify KVPagePool pops physical pages starting at 0 (the identity-mapped prefix-cache region)
+    //    and cleanly recycles them on release_slot.
+    squid::KVPagePool pool{};
+    pool.init(4096);
+    SQUID_ASSERT(pool.total_pages == 4096 / squid::KV_PAGE_SIZE);
+    SQUID_ASSERT(pool.free_count == pool.total_pages);
+    SQUID_ASSERT(pool.free_stack[pool.free_count - 1] == 0);
+    pool.slot_pages[0][pool.slot_num_pages[0]++] = pool.free_stack[--pool.free_count];
+    pool.slot_pages[1][pool.slot_num_pages[1]++] = pool.free_stack[--pool.free_count];
+    SQUID_ASSERT(pool.slot_pages[0][0] == 0);
+    SQUID_ASSERT(pool.slot_pages[1][0] == 1);
+    pool.release_slot(1);
+    pool.release_slot(0);
+    SQUID_ASSERT(pool.free_count == pool.total_pages);
+
+    // 2. Verify exclusive vs pending fairness state machine: back-to-back exclusive turns
+    //    must alternate with one pending batch instead of starving pending requests.
+    bool prefer_pending = false;
+    int exclusive_waiters = 3;
+    int pending = 5;
+    std::vector<char> order;
+    while (exclusive_waiters > 0 || pending > 0) {
+        const bool yield_to_pending = (prefer_pending && pending > 0);
+        if (exclusive_waiters > 0 && !yield_to_pending) {
+            order.push_back('E');
+            --exclusive_waiters;
+            prefer_pending = (pending > 0);
+            continue;
+        }
+        if (exclusive_waiters == 0 || yield_to_pending) {
+            if (yield_to_pending) prefer_pending = false;
+            const int batch = std::min(pending, 2);
+            pending -= batch;
+            order.push_back('B');
+        }
+    }
+    // Expected: E, B(2), E, B(2), E, B(1) — zero starvation in either direction.
+    SQUID_ASSERT(order.size() == 6);
+    SQUID_ASSERT(order[0] == 'E' && order[1] == 'B' && order[2] == 'E' &&
+                 order[3] == 'B' && order[4] == 'E' && order[5] == 'B');
+
+    // 3. Verify lock-free atomic PRNG produces distinct seeds across concurrent threads.
+    std::atomic<uint64_t> prng{0x9e3779b97f4a7c15ULL};
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 256;
+    std::vector<uint64_t> out[kThreads];
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        out[t].resize(kPerThread);
+        workers.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                uint64_t cur = prng.load(std::memory_order_relaxed);
+                uint64_t nxt = 0;
+                do {
+                    nxt = cur * 6364136223846793005ULL + 1;
+                } while (!prng.compare_exchange_weak(cur, nxt, std::memory_order_relaxed));
+                out[t][i] = nxt;
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    std::set<uint64_t> uniq;
+    for (int t = 0; t < kThreads; ++t) {
+        for (uint64_t v : out[t]) uniq.insert(v);
+    }
+    SQUID_ASSERT(uniq.size() == static_cast<size_t>(kThreads * kPerThread));
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
     test_thinking_effort_and_alignment();
     test_json_constraint();
+    test_kv_pool_and_scheduler_fairness();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

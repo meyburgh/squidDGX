@@ -547,6 +547,7 @@ struct Engine {
 
     // Continuous batching & Paged KV API
     void ensure_identity_page_table_slot0();
+    void release_live_prefix_cache(bool park_first = true);
     void reset_slot(int slot_id);
     bool ensure_slot_kv(int slot_id, uint32_t needed_tokens);
     void release_slot_kv(int slot_id);

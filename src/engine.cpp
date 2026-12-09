@@ -579,8 +579,33 @@ void Engine::reset() {
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+void Engine::release_live_prefix_cache(bool park_first) {
+    PrefixCache& pc = prefix_cache;
+    if (!pc.enabled) return;
+    bool has_ckpt = false;
+    for (size_t s = 0; s < PREFIX_CHECKPOINT_COUNT; ++s) {
+        if (pc.checkpoints[s].valid) { has_ckpt = true; break; }
+    }
+    if (pc.session_len == 0 && pc.gpu_live_at_pos < 0 && !has_ckpt) return;
+    // Batched paged KV allocates physical pages starting at 0 and zeroes slot 0 rings,
+    // which overwrites the live identity-mapped prefix-cache session. Park the intact
+    // session while identity_page_table_ready is still true, then invalidate live state
+    // unconditionally so a later exclusive turn can never reuse overwritten KV pages.
+    if (park_first && identity_page_table_ready && pc.session_len >= PARK_MIN_TOKENS) {
+        park_live_session(-1);
+    }
+    pc.session_len = 0;
+    pc.session_use_mtp = false;
+    pc.session_adapter_uid = 0;
+    pc.gpu_live_at_pos = -1;
+    for (size_t s = 0; s < PREFIX_CHECKPOINT_COUNT; ++s) {
+        pc.checkpoints[s].valid = false;
+    }
+}
+
 void Engine::reset_slot(int slot_id) {
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
+    release_live_prefix_cache(true);
     identity_page_table_ready = false;
     kv_pool.release_slot(slot_id);
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
@@ -601,6 +626,7 @@ bool Engine::ensure_slot_kv(int slot_id, uint32_t needed_tokens) {
     if (need_n > static_cast<uint32_t>(MAX_KV_PAGES)) return false;
     if (need_n <= old_n) return true;
     if ((need_n - old_n) > kv_pool.free_count) return false;
+    release_live_prefix_cache(true);
     identity_page_table_ready = false;
     while (kv_pool.slot_num_pages[slot_id] < need_n) {
         kv_pool.slot_pages[slot_id][kv_pool.slot_num_pages[slot_id]++] = kv_pool.free_stack[--kv_pool.free_count];

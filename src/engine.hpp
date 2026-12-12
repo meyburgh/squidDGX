@@ -616,7 +616,7 @@ private:
     void copy_global_kv_shield(uint32_t token_count, bool save_d2h);
     void copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h);
     void park_live_session(int32_t exclude_slot);
-    void restore_parked_session(uint32_t slot);
+    void restore_parked_session(uint32_t slot, bool keep_parked = false);
     void select_session_for_prompt(const int32_t* prompt, uint32_t prompt_len, uint32_t max_new_tokens, bool use_mtp, bool prefix_cache_usable);
     void scatter_chunk_vision(const int32_t* host_tokens, int batch_size, float* target_hidden);
 

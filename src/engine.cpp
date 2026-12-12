@@ -944,7 +944,9 @@ void Engine::park_live_session(int32_t exclude_slot) {
 
 // Makes a parked conversation the live one. The GPU's local state is not valid for it, so the
 // prefill restores the best checkpoint at or below the common prefix.
-void Engine::restore_parked_session(uint32_t slot) {
+// With keep_parked the slot stays valid: the request only shares an early prefix (e.g. the system
+// prompt) and will overwrite the live copy past it, so the parked conversation must survive.
+void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
     PrefixCache& pc = prefix_cache;
     ParkedSession& ps = pc.parked[slot];
     SQUID_ASSERT(ps.valid && ps.len > 0);
@@ -962,10 +964,22 @@ void Engine::restore_parked_session(uint32_t slot) {
     pc.session_use_mtp = ps.use_mtp;
     pc.session_adapter_uid = ps.adapter_uid;
     pc.gpu_live_at_pos = -1;
-    ps.valid = false;
+    ps.valid = keep_parked;
     printf("[cache] restored parked conversation (%u tokens) from slot %u in %.1f ms\n", ps.len, slot,
            static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
 }
+
+namespace {
+// Deepest prompt checkpoint of a conversation (the 2k boundary or the end of its last prompt):
+// a request that matches at least this far continues that conversation.
+uint32_t prompt_anchor(const LocalStateCheckpoint* ckpts) {
+    uint32_t a = 0;
+    for (size_t c = 1; c <= 2; ++c) {
+        if (ckpts[c].valid && ckpts[c].pos > a) a = ckpts[c].pos;
+    }
+    return a;
+}
+} // namespace
 
 // Before a request: if it continues a parked conversation better than the live one, swap that
 // conversation in; if it starts a different conversation that would wipe the live one, park the
@@ -993,13 +1007,17 @@ void Engine::select_session_for_prompt(const int32_t* prompt, uint32_t prompt_le
     }
     if (best >= 0 && best_common >= PARK_MIN_TOKENS && best_common > live_common + 256) {
         park_live_session(best);
-        restore_parked_session(static_cast<uint32_t>(best));
+        const bool continues = best_common >= prompt_anchor(pc.parked[best].checkpoints);
+        restore_parked_session(static_cast<uint32_t>(best), !continues);
         pc.parked[best].last_used = ++pc.use_clock;
         return;
     }
     const uint32_t side_need = prompt_len + max_new_tokens + 16;
     const bool shielded = (pc.session_len >= 1024 && live_common < 512 && side_need <= SIDE_SHIELD_MAX_TOKENS);
-    if (!shielded && live_common < 512) park_live_session(-1);
+    // Conversations that share a long system prompt have a large common prefix but are still
+    // different conversations: park the live one unless the request continues its last prompt.
+    const bool continues_live = live_common >= 512 && live_common >= prompt_anchor(pc.checkpoints);
+    if (!shielded && !continues_live) park_live_session(-1);
 }
 
 float* Engine::encode_images(const PreprocessedImage* images, size_t n_images, size_t* out_total_tokens) {
@@ -1356,6 +1374,10 @@ GenerateStats Engine::generate_with_hint(
 
             const int32_t n_acc_i32 = h_decode_result->accepted_count;
             const int32_t chosen_w = lookup_hit ? MTP_BLOCK_SIZE : h_decode_result->verify_width;
+            if (n_acc_i32 < 1 || n_acc_i32 > chosen_w) {
+                fprintf(stderr, "[spec] bad verify result: accepted=%d width=%d lookup=%d pos=%d gen=%u lora=%d\n",
+                        n_acc_i32, chosen_w, lookup_hit ? 1 : 0, current_position, stats.generated_tokens, graph_lora ? 1 : 0);
+            }
             SQUID_ASSERT(chosen_w == 1 || chosen_w == 2 || chosen_w == 3 || chosen_w == 4 || chosen_w == 5 || chosen_w == 8);
             SQUID_ASSERT(n_acc_i32 >= 1 && n_acc_i32 <= chosen_w);
             const uint32_t n_acc = static_cast<uint32_t>(n_acc_i32);

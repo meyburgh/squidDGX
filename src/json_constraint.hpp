@@ -104,7 +104,6 @@ public:
     bool advance(std::string_view bytes);              // false => rejected (state unchanged)
     bool accepts(std::string_view bytes) const;
     bool can_end() const;                              // the bytes so far form a complete document
-    bool started() const { return started_; }
 
 private:
     const JsonSchema* schema_ = nullptr;

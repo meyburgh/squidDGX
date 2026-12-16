@@ -8,22 +8,6 @@ namespace squid {
 namespace {
 
 // ============================================================================
-// Fast F32 -> F16 conversion (vectorized float4 -> half2x2)
-// ============================================================================
-__global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, int n) {
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (i + 3 < n) {
-        float4 v = *reinterpret_cast<const float4*>(src + i);
-        __half2 h0 = __floats2half2_rn(v.x, v.y);
-        __half2 h1 = __floats2half2_rn(v.z, v.w);
-        *reinterpret_cast<__half2*>(dst + i) = h0;
-        *reinterpret_cast<__half2*>(dst + i + 2) = h1;
-    } else {
-        for (int k = i; k < n && k < i + 4; ++k) dst[k] = __float2half(src[k]);
-    }
-}
-
-// ============================================================================
 // ZERO-SMEM L1-CACHED NVFP4 / FP8 / BF16 Linear Kernels (B = 1..8)
 // Uses Blackwell sm_121a hardware PTX cvt.rn.f16x2.e2m1x2, 0 bytes SMEM, 0 spills,
 // 48 warps/SM max occupancy, and reads small activations directly from L1 cache!
@@ -2019,34 +2003,6 @@ __global__ void lm_head_stage2_argmax_kernel(
 // ZERO-SMEM, ZERO-SPILL MoE Expert Kernels (B=1 AND B=2..8 Specialized Grouped!)
 // ============================================================================
 
-__global__ void build_expert_groups_kernel(
-    const int32_t* __restrict__ route_ids,
-    const float* __restrict__ route_w,
-    ExpertGroups* __restrict__ g,
-    int B) {
-    if (threadIdx.x != 0) return;
-    int n_uniq = 0;
-    int exp_to_u[NUM_EXPERTS];
-    for (int e = 0; e < NUM_EXPERTS; ++e) exp_to_u[e] = -1;
-    for (int b = 0; b < B; ++b) {
-        for (int s = 0; s < TOP_K; ++s) {
-            int e = route_ids[b * TOP_K + s];
-            float rw = route_w[b * TOP_K + s];
-            int u = exp_to_u[e];
-            if (u < 0) {
-                u = n_uniq++;
-                exp_to_u[e] = u;
-                g->expert_id[u] = e;
-                g->token_mask[u] = 0;
-            }
-            g->token_mask[u] |= uint8_t(1u << b);
-            g->slot_idx[u][b] = uint8_t(s);
-            g->route_w[u][b] = rw;
-        }
-    }
-    g->num_unique = n_uniq;
-}
-
 // ============================================================================
 // Blackwell Tensor Core (mma.m16n8k16) Decode MoE Kernels (M = 1..8)
 // Register-permuted K loads + PDL overlap + 144-CTA fused multi-expert moe_down!
@@ -2352,12 +2308,6 @@ moe_down_tc_kernel(
 
 } // namespace
 
-void launch_f32_to_f16(const float* src, __half* dst, int n, cudaStream_t stream) {
-    int threads = 256;
-    int blocks = ((n + 3) / 4 + threads - 1) / threads;
-    f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(src, dst, n);
-}
-
 void launch_linear(
     const LinearWeight& w, const float* x, float* y, int B, bool add_residual, cudaStream_t stream) {
     while (B > 0) {
@@ -2557,11 +2507,6 @@ void launch_lm_head_argmax(
             }
             break;
     }
-}
-
-void launch_build_expert_groups(
-    const int32_t* route_ids, const float* route_w, ExpertGroups* groups, int B, cudaStream_t stream) {
-    build_expert_groups_kernel<<<1, 1, 0, stream>>>(route_ids, route_w, groups, B);
 }
 
 void launch_moe_gate_up_h(

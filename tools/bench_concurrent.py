@@ -7,7 +7,6 @@ across concurrency levels C = 1, 2, 4, 8 (and optional long-context prompts).
 import argparse
 import concurrent.futures
 import json
-import sys
 import time
 import urllib.request
 

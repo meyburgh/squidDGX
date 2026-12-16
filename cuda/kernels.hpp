@@ -115,14 +115,6 @@ void launch_lm_head_argmax(
     cudaStream_t stream,
     const BatchTokenMeta* tok_meta = nullptr);
 
-// Build deduplicated expert groups for B tokens (B = 2..8)
-void launch_build_expert_groups(
-    const int32_t* route_ids,  // [B, TOP_K]
-    const float* route_w,      // [B, TOP_K]
-    ExpertGroups* groups,
-    int B,
-    cudaStream_t stream);
-
 // Fast zero-SMEM L1-cached half-activation linear projections!
 void launch_linear_h(
     const LinearWeight& w,
@@ -143,8 +135,6 @@ void launch_qkvrg_fused(
     float* v_out,     // [B, 1024]
     int B,
     cudaStream_t stream);
-
-void launch_f32_to_f16(const float* src, __half* dst, int n, cudaStream_t stream);
 
 // MoE Gate+Up + Softcapped SwiGLU (reads half x, writes half out_act!)
 void launch_moe_gate_up_h(
@@ -187,19 +177,6 @@ void launch_rmsnorm(
     int B, int width, int group_size, float eps,
     cudaStream_t stream);
 
-// Depth attention over [blocks[0..n_blocks-1], partial] with query[q_idx]
-// blocks has stride_b = max_blocks * HIDDEN per batch row (or separate pointers? layout: [B, max_blocks, HIDDEN])
-void launch_depth_attn(
-    const float* blocks,   // [B, 4, HIDDEN] (or [B, 1, HIDDEN] for saved)
-    int max_blocks,
-    int n_blocks,
-    const float* partial,  // [B, HIDDEN]
-    const float* query,    // [n_queries, HIDDEN] F32
-    int q_idx,
-    float* out,            // [B, HIDDEN]
-    int B,
-    cudaStream_t stream);
-
 // Fused partial = rmsnorm(hidden, null) + depth_attn + optional rmsnorm(post_norm_w)
 // Handles n_out = 1 (local) or n_out = 3 (global Q/K/V) in ONE single kernel!
 // Also writes half copies into out_h0/1/2 if non-null (zero extra kernel!).
@@ -237,48 +214,6 @@ void launch_controller_merge_batched(
     float* scratch_cat,                 // [3 * B * 2 * HIDDEN]
     float* scratch_d,                   // [3 * B * GATE_RANK]
     int B,
-    cudaStream_t stream);
-
-// Static Short Conv (with ring buffer update):
-// Stores x[b] into ring[(pos+b) % 4], computes (sum_t w[c,t]*ring[pos+b-3+t, c] + x[b,c]) * inv_sqrt_5
-void launch_static_sconv(
-    const float* x,             // [B, width]
-    const __nv_bfloat16* w,     // [width, 4]
-    float* ring,                // [4, width]
-    float* out,                 // [B, width]
-    int B, int width, const int32_t* d_pos,
-    cudaStream_t stream);
-
-// Dynamic Short Conv (for global layer K & V):
-// First computes dynamic taps = weight_proj @ dyn_in ([B, 32]), updates ring, computes:
-// (sum_t ring[pos+b-t, c] * (static_w[t, c] + dyn_taps[b, head*4 + t]) + x[b, c]) / 3.0f
-void launch_dynamic_sconv(
-    const float* x,             // [B, KV_DIM]
-    const float* dyn_in,        // [B, HIDDEN]
-    const __nv_bfloat16* static_w,    // [4, KV_DIM]
-    const __nv_bfloat16* weight_proj, // [32, HIDDEN]
-    float* ring,                // [4, KV_DIM]
-    float* out,                 // [B, KV_DIM]
-    float* scratch_taps,        // [B, 32]
-    int B, const int32_t* d_pos,
-    cudaStream_t stream);
-
-// Fused Post-Proj Prep for Attention:
-// - V: RMSNorm(head_dim=128, no gamma) -> store to V_cache[slot] (BF16)
-// - K: L2-clip(128, QK_CLIP, no scale) -> store to K_cache[slot] (BF16)
-// - Q: L2-clip(128, QK_CLIP, q_clip_scale) + optional global log-pos scale
-// - R: L2-clip(16, REL_CLIP, rel_clip_scale) + optional global log-pos scale
-void launch_attn_prep_store(
-    float* qrgs,                // [B, 6552] (Q at 0, R at 3072, Gate at 3456, Sink at 6528)
-    const float* ck,            // [B, KV_DIM]
-    const float* cv,            // [B, KV_DIM]
-    const __nv_bfloat16* q_clip_scale,
-    const __nv_bfloat16* rel_clip_scale,
-    __nv_bfloat16* k_cache,     // [cap, KV_DIM]
-    __nv_bfloat16* v_cache,     // [cap, KV_DIM]
-    int kv_cap,
-    bool is_global,
-    int B, const int32_t* d_pos,
     cudaStream_t stream);
 
 // Relative Bias + Attention with Sink + Gated Output (out * sigmoid(gate)):
@@ -370,20 +305,6 @@ void launch_controller_nvfp4_batched(
     int B,
     cudaStream_t stream,
     const LoraCtrlHook* lora = nullptr);
-
-// MEGA-FUSION 1: Single-kernel NVFP4 cross-pass controller (replaces 4 kernels!)
-void launch_controller_mega_nvfp4(
-    float* const* xs,
-    const float* saved,
-    const float* prior_last,
-    const float* cp_queries[3],
-    const ControllerWeights* cws[3],
-    const __nv_bfloat16* post_norms[3],
-    float* const* outs,
-    __half* const* outs_h,
-    int n_streams,
-    int B,
-    cudaStream_t stream);
 
 // MEGA-FUSION 6: Global-layer fused dynamic k_sconv + v_sconv + Q/R/K clip + log-pos scale + V norm + KV store (BF16/FP8/Q4!)
 void launch_mega_global_sconv_prep_store(
@@ -500,8 +421,6 @@ void launch_mega_mlp_post_res(
     const BatchTokenMeta* tok_meta = nullptr);
 
 // Simple vector ops
-void launch_vec_add(const float* a, const float* b, float* out, int n, cudaStream_t stream);
-void launch_copy_block(const float* src, float* blocks, int max_blocks, int slot_idx, int B, cudaStream_t stream);
 void launch_extract_block(const float* blocks, int max_blocks, int slot_idx, float* dst, int B, cudaStream_t stream);
 
 // --- DSpark MTP Speculative Decoding Kernels (kernels_dspark.cu) ---

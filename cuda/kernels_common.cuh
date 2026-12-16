@@ -220,10 +220,6 @@ __device__ __forceinline__ float cvt_ue8m0_to_float(uint8_t e) {
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ float bf16_to_float(uint16_t b) {
-    return __uint_as_float(uint32_t(b) << 16);
-}
-
 __device__ __forceinline__ uint16_t float_to_bf16_bits(float f) {
     __nv_bfloat16 b = __float2bfloat16(f);
     return *reinterpret_cast<uint16_t*>(&b);
@@ -275,25 +271,12 @@ __device__ __forceinline__ float half_warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float quarter_warp_sum(float v) {
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    return v;
-}
-
 __device__ __forceinline__ float warp_max(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
     }
     return v;
-}
-
-__device__ __forceinline__ float half2_dot_f32(__half2 a, __half2 b) {
-    float2 fa = __half22float2(a);
-    float2 fb = __half22float2(b);
-    return fmaf(fa.x, fb.x, fa.y * fb.y);
 }
 
 // Compute dot product of 16 elements: 8 bytes (uint2) of packed e2m1 weights x 16 halfs (4x half2 pairs),
@@ -312,11 +295,6 @@ __device__ __forceinline__ float nvfp4_block16_dot(uint2 w8, const __half2* __re
     p1 = __hfma2(h7, xh[7], p1);
     float2 f = __half22float2(__hadd2(p0, p1));
     return f.x + f.y;
-}
-
-// Pack two float values into half2
-__device__ __forceinline__ __half2 f32_pair_to_h2(float a, float b) {
-    return __floats2half2_rn(a, b);
 }
 
 // Hardware FP16 Tensor Core MMA: D[16,8] = A[16,16] * B[16,8] + C[16,8] (FP32 accumulate)
@@ -350,9 +328,6 @@ __device__ __forceinline__ void ldmatrix_x2_trans(
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1) : "r"(addr));
 }
-
-// Split-K attention partial buffer offsets are defined in config.hpp (single source of truth).
-constexpr size_t SPLIT_BUF_FLOATS = SPLIT_BUFFER_FLOATS;
 
 // Translate logical token index `t` to physical KV slot index.
 // When `page_table == nullptr`, uses contiguous modular indexing `t % kv_cap`.

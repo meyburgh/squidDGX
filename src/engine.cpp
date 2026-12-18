@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace squid {
 
@@ -721,6 +724,51 @@ uint8_t* alloc_pinned_bytes(size_t n) {
 void free_pinned(void* p) {
     if (p) CUDA_CHECK(cudaFreeHost(p));
 }
+
+int open_park_temp_file() {
+    const char* dir = std::getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+#ifdef O_TMPFILE
+    {
+        const int fd = ::open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        if (fd >= 0) return fd;
+    }
+#endif
+    char tmpl[512];
+    const int n = std::snprintf(tmpl, sizeof(tmpl), "%s/squiddgx-park-XXXXXX", dir);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(tmpl)) return -1;
+    const int fd = ::mkostemp(tmpl, O_CLOEXEC);
+    if (fd >= 0) ::unlink(tmpl);
+    return fd;
+}
+
+bool pwrite_all(int fd, const uint8_t* data, size_t nbytes, off_t off) {
+    size_t done = 0;
+    while (done < nbytes) {
+        const ssize_t w = ::pwrite(fd, data + done, nbytes - done, off + static_cast<off_t>(done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool pread_all(int fd, uint8_t* data, size_t nbytes, off_t off) {
+    size_t done = 0;
+    while (done < nbytes) {
+        const ssize_t r = ::pread(fd, data + done, nbytes - done, off + static_cast<off_t>(done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
 } // namespace
 
 void Engine::deinit_prefix_cache() {
@@ -730,10 +778,15 @@ void Engine::deinit_prefix_cache() {
         free_host(prefix_cache.checkpoints[i].data);
     }
     free_host(prefix_cache.side_shield_buf);
+    free_pinned(prefix_cache.disk_stage_buf);
     for (uint32_t i = 0; i < PARKED_SESSIONS_MAX; ++i) {
         ParkedSession& ps = prefix_cache.parked[i];
         if (ps.tokens) free_host(ps.tokens);
         free_pinned(ps.global_kv);
+        if (ps.disk_fd >= 0) {
+            ::close(ps.disk_fd);
+            ps.disk_fd = -1;
+        }
         for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) free_pinned(ps.checkpoints[c].data);
     }
     prefix_cache = PrefixCache{};
@@ -880,6 +933,120 @@ void Engine::copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, 
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+bool Engine::copy_global_kv_from_disk(int fd, uint32_t token_count, off_t* out_end_off) {
+    SQUID_ASSERT(token_count > 0 && fd >= 0);
+    if (!prefix_cache.disk_stage_buf) {
+        prefix_cache.disk_stage_buf = alloc_pinned_bytes(PARK_STAGE_BYTES);
+        if (!prefix_cache.disk_stage_buf) return false;
+        prefix_cache.disk_stage_bytes = PARK_STAGE_BYTES;
+    }
+    uint8_t* const stage = prefix_cache.disk_stage_buf;
+    const size_t stage_cap = prefix_cache.disk_stage_bytes;
+    const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, token_count);
+    off_t off = 0;
+
+    auto restore_seg = [&](void* dev, size_t nbytes) -> bool {
+        size_t done = 0;
+        while (done < nbytes) {
+            const size_t chunk = std::min(nbytes - done, stage_cap);
+            if (!pread_all(fd, stage, chunk, off)) return false;
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dev) + done, stage, chunk, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            off += static_cast<off_t>(chunk);
+            done += chunk;
+        }
+        return true;
+    };
+
+    for (int vi = 0; vi < NUM_VISITS; ++vi) {
+        if (!schedule[vi].is_global) continue;
+        if (!restore_seg(k_cache[vi], sz.data)) return false;
+        if (!restore_seg(v_cache[vi], sz.data)) return false;
+        if (sz.scale > 0) {
+            if (!restore_seg(k_scale[vi], sz.scale)) return false;
+            if (!restore_seg(v_scale[vi], sz.scale)) return false;
+        }
+    }
+    if (ds_f_ring) {
+        const uint32_t ds_tokens = std::min(token_count, static_cast<uint32_t>(ds_kv_cap[1]));
+        const GlobalKVBytes dsz = global_kv_bytes_for_tokens(kv_format, ds_tokens);
+        if (!restore_seg(ds_k_cache[1], dsz.data)) return false;
+        if (!restore_seg(ds_v_cache[1], dsz.data)) return false;
+        if (dsz.scale > 0) {
+            if (!restore_seg(ds_k_scale[1], dsz.scale)) return false;
+            if (!restore_seg(ds_v_scale[1], dsz.scale)) return false;
+        }
+    }
+    if (out_end_off) *out_end_off = off;
+    return true;
+}
+
+bool Engine::spill_parked_session_to_disk(uint32_t slot) {
+    PrefixCache& pc = prefix_cache;
+    ParkedSession& ps = pc.parked[slot];
+    if (!ps.valid || ps.on_disk || ps.len == 0 || !ps.global_kv || ps.global_kv_bytes == 0) return false;
+
+    const uint64_t t0 = clock_monotonic_ns();
+    if (ps.disk_fd < 0) {
+        ps.disk_fd = open_park_temp_file();
+        if (ps.disk_fd < 0) return false;
+    } else if (::ftruncate(ps.disk_fd, 0) != 0) {
+        ::close(ps.disk_fd);
+        ps.disk_fd = open_park_temp_file();
+        if (ps.disk_fd < 0) return false;
+    }
+
+    off_t off = 0;
+    if (!pwrite_all(ps.disk_fd, ps.global_kv, ps.global_kv_bytes, off)) {
+        ::close(ps.disk_fd);
+        ps.disk_fd = -1;
+        return false;
+    }
+    off += static_cast<off_t>(ps.global_kv_bytes);
+
+    size_t spilled_bytes = ps.global_kv_bytes;
+    for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+        const LocalStateCheckpoint& ck = ps.checkpoints[c];
+        if (!ck.valid || !ck.data) continue;
+        if (!pwrite_all(ps.disk_fd, ck.data, pc.local_state_bytes, off)) {
+            ::close(ps.disk_fd);
+            ps.disk_fd = -1;
+            return false;
+        }
+        off += static_cast<off_t>(pc.local_state_bytes);
+        spilled_bytes += pc.local_state_bytes;
+    }
+
+    (void)::posix_fadvise(ps.disk_fd, 0, 0, POSIX_FADV_DONTNEED);
+    free_pinned(ps.global_kv);
+    ps.global_kv = nullptr;
+    ps.global_kv_cap = 0;
+    for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+        free_pinned(ps.checkpoints[c].data);
+        ps.checkpoints[c].data = nullptr;
+    }
+    ps.on_disk = true;
+    printf("[cache] spilled parked conversation (%u tokens, %.1f MiB) from slot %u to disk in %.1f ms\n",
+           ps.len, static_cast<double>(spilled_bytes) / 1048576.0, slot,
+           static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
+    std::fflush(stdout);
+    return true;
+}
+
+uint32_t Engine::spill_stale_parked_sessions(uint64_t timeout_ns) {
+    PrefixCache& pc = prefix_cache;
+    if (!pc.enabled || pc.parked_count == 0) return 0;
+    const uint64_t now = clock_monotonic_ns();
+    uint32_t spilled = 0;
+    for (uint32_t i = 0; i < pc.parked_count; ++i) {
+        const ParkedSession& ps = pc.parked[i];
+        if (ps.valid && !ps.on_disk && (now - ps.parked_ns) >= timeout_ns) {
+            if (spill_parked_session_to_disk(i)) ++spilled;
+        }
+    }
+    return spilled;
+}
+
 namespace {
 uint32_t common_prefix_len(const int32_t* a, uint32_t a_len, const int32_t* b, uint32_t b_len) {
     const uint32_t n = std::min(a_len, b_len);
@@ -894,6 +1061,7 @@ uint32_t common_prefix_len(const int32_t* a, uint32_t a_len, const int32_t* b, u
 void Engine::park_live_session(int32_t exclude_slot) {
     PrefixCache& pc = prefix_cache;
     if (pc.parked_count == 0 || pc.session_len < PARK_MIN_TOKENS) return;
+    spill_stale_parked_sessions(PARK_DISK_SPILL_NS);
     int32_t slot = -1;
     for (uint32_t i = 0; i < pc.parked_count; ++i) {
         if (static_cast<int32_t>(i) == exclude_slot) continue;
@@ -902,6 +1070,11 @@ void Engine::park_live_session(int32_t exclude_slot) {
     }
     if (slot < 0) return;
     ParkedSession& ps = pc.parked[slot];
+    if (ps.disk_fd >= 0) {
+        ::close(ps.disk_fd);
+        ps.disk_fd = -1;
+    }
+    ps.on_disk = false;
     const uint32_t len = pc.session_len;
     const size_t kv_bytes = compute_global_kv_prefix_bytes(len);
     if (ps.tokens_cap < len) {
@@ -913,6 +1086,20 @@ void Engine::park_live_session(int32_t exclude_slot) {
         free_pinned(ps.global_kv);
         ps.global_kv_cap = compute_global_kv_prefix_bytes(std::min(context_tokens_max, len + len / 4 + 1024));
         ps.global_kv = alloc_pinned_bytes(ps.global_kv_cap);
+        while (!ps.global_kv) {
+            // Memory pressure: spill oldest in-RAM parked session to disk and retry.
+            int32_t spill_idx = -1;
+            for (uint32_t i = 0; i < pc.parked_count; ++i) {
+                if (static_cast<int32_t>(i) == slot) continue;
+                if (pc.parked[i].valid && !pc.parked[i].on_disk) {
+                    if (spill_idx < 0 || pc.parked[i].last_used < pc.parked[spill_idx].last_used) {
+                        spill_idx = static_cast<int32_t>(i);
+                    }
+                }
+            }
+            if (spill_idx < 0 || !spill_parked_session_to_disk(static_cast<uint32_t>(spill_idx))) break;
+            ps.global_kv = alloc_pinned_bytes(ps.global_kv_cap);
+        }
         if (!ps.global_kv) {  // out of pinned memory: give up on this slot
             ps.global_kv_cap = 0;
             ps.valid = false;
@@ -934,10 +1121,13 @@ void Engine::park_live_session(int32_t exclude_slot) {
         std::memcpy(dst.data, src.data, pc.local_state_bytes);
     }
     ps.len = len;
+    ps.global_kv_bytes = kv_bytes;
     ps.use_mtp = pc.session_use_mtp;
     ps.adapter_uid = pc.session_adapter_uid;
     ps.valid = true;
+    ps.on_disk = false;
     ps.last_used = ++pc.use_clock;
+    ps.parked_ns = clock_monotonic_ns();
     printf("[cache] parked conversation (%u tokens) in slot %d in %.1f ms\n", len, slot,
            static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
 }
@@ -951,21 +1141,49 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
     ParkedSession& ps = pc.parked[slot];
     SQUID_ASSERT(ps.valid && ps.len > 0);
     const uint64_t t0 = clock_monotonic_ns();
+    const bool from_disk = ps.on_disk;
     std::memcpy(pc.session_tokens, ps.tokens, static_cast<size_t>(ps.len) * sizeof(int32_t));
-    copy_global_kv(ps.global_kv, ps.global_kv_cap, ps.len, false);
-    for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
-        LocalStateCheckpoint& dst = pc.checkpoints[c];
-        const LocalStateCheckpoint& src = ps.checkpoints[c];
-        dst.valid = src.valid;
-        dst.pos = src.pos;
-        if (src.valid) std::memcpy(dst.data, src.data, pc.local_state_bytes);
+    if (from_disk) {
+        off_t off = 0;
+        const bool kv_ok = copy_global_kv_from_disk(ps.disk_fd, ps.len, &off);
+        SQUID_ASSERT(kv_ok);
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            LocalStateCheckpoint& dst = pc.checkpoints[c];
+            const LocalStateCheckpoint& src = ps.checkpoints[c];
+            dst.valid = src.valid;
+            dst.pos = src.pos;
+            if (src.valid) {
+                const bool ck_ok = pread_all(ps.disk_fd, dst.data, pc.local_state_bytes, off);
+                SQUID_ASSERT(ck_ok);
+                off += static_cast<off_t>(pc.local_state_bytes);
+            }
+        }
+        if (!keep_parked) {
+            ::close(ps.disk_fd);
+            ps.disk_fd = -1;
+            ps.on_disk = false;
+        } else {
+            (void)::posix_fadvise(ps.disk_fd, 0, 0, POSIX_FADV_DONTNEED);
+            ps.parked_ns = clock_monotonic_ns();
+        }
+    } else {
+        copy_global_kv(ps.global_kv, ps.global_kv_cap, ps.len, false);
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            LocalStateCheckpoint& dst = pc.checkpoints[c];
+            const LocalStateCheckpoint& src = ps.checkpoints[c];
+            dst.valid = src.valid;
+            dst.pos = src.pos;
+            if (src.valid) std::memcpy(dst.data, src.data, pc.local_state_bytes);
+        }
+        if (keep_parked) ps.parked_ns = clock_monotonic_ns();
     }
     pc.session_len = ps.len;
     pc.session_use_mtp = ps.use_mtp;
     pc.session_adapter_uid = ps.adapter_uid;
     pc.gpu_live_at_pos = -1;
     ps.valid = keep_parked;
-    printf("[cache] restored parked conversation (%u tokens) from slot %u in %.1f ms\n", ps.len, slot,
+    printf("[cache] restored parked conversation (%u tokens) from slot %u%s in %.1f ms\n", ps.len, slot,
+           from_disk ? " (disk)" : "",
            static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
 }
 

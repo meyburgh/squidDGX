@@ -224,12 +224,27 @@ static void test_kv_pool_and_scheduler_fairness() {
     SQUID_ASSERT(uniq.size() == static_cast<size_t>(kThreads * kPerThread));
 }
 
+static void test_parked_session_defaults() {
+    squid::ParkedSession ps{};
+    SQUID_ASSERT(!ps.valid);
+    SQUID_ASSERT(!ps.on_disk);
+    SQUID_ASSERT(ps.disk_fd == -1);
+    SQUID_ASSERT(ps.parked_ns == 0);
+    SQUID_ASSERT(ps.global_kv_bytes == 0);
+    squid::PrefixCache pc{};
+    SQUID_ASSERT(pc.disk_stage_buf == nullptr);
+    SQUID_ASSERT(pc.disk_stage_bytes == 0);
+    static_assert(squid::PARK_DISK_SPILL_NS == 10ULL * 60ULL * 1000000000ULL);
+    static_assert(squid::PARK_STAGE_BYTES == 16ULL * 1024ULL * 1024ULL);
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
     test_thinking_effort_and_alignment();
     test_json_constraint();
     test_kv_pool_and_scheduler_fairness();
+    test_parked_session_defaults();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

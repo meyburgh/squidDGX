@@ -260,22 +260,29 @@ struct LocalStateCheckpoint {
     uint8_t* data = nullptr;
 };
 
-// A conversation's prefix state parked in host RAM while another conversation uses the GPU:
+// A conversation's prefix state parked while another conversation uses the GPU:
 // its tokens, the global-layer KV for those tokens, and its local-state checkpoints.
+// Starts in host RAM and spills to an unlinked temp file after PARK_DISK_SPILL_NS.
 struct ParkedSession {
     bool valid = false;
     bool use_mtp = false;
+    bool on_disk = false;
     uint64_t adapter_uid = 0;   // LoRA adapter the KV was computed under (0 = base model)
     uint64_t last_used = 0;
+    uint64_t parked_ns = 0;     // monotonic timestamp when parked or last restored
     uint32_t len = 0;
     int32_t* tokens = nullptr;
     uint32_t tokens_cap = 0;
     uint8_t* global_kv = nullptr;
+    size_t global_kv_bytes = 0;
     size_t global_kv_cap = 0;
+    int disk_fd = -1;
     LocalStateCheckpoint checkpoints[PREFIX_CHECKPOINT_COUNT]{};
 };
 constexpr uint32_t PARKED_SESSIONS_MAX = 8;
 constexpr uint32_t PARK_MIN_TOKENS = 1024;   // shorter conversations are cheap to re-prefill
+constexpr uint64_t PARK_DISK_SPILL_NS = 10ULL * 60ULL * 1000000000ULL; // 10 minutes
+constexpr size_t PARK_STAGE_BYTES = 16ULL * 1024ULL * 1024ULL;         // 16 MiB reusable pinned staging buffer
 
 struct PrefixCache {
     bool enabled = false;
@@ -291,6 +298,8 @@ struct PrefixCache {
     LocalStateCheckpoint checkpoints[PREFIX_CHECKPOINT_COUNT]{};
     uint8_t* side_shield_buf = nullptr;
     size_t side_shield_bytes = 0;
+    uint8_t* disk_stage_buf = nullptr;
+    size_t disk_stage_bytes = 0;
 };
 
 // Guards Engine::lora_slots (name, loaded, refs) against concurrent load/unload/acquire.
@@ -544,6 +553,7 @@ struct Engine {
     void deinit();
     void reset();
     void enable_prefix_cache(uint32_t parked_sessions = 3);
+    uint32_t spill_stale_parked_sessions(uint64_t timeout_ns = PARK_DISK_SPILL_NS);
 
     // Continuous batching & Paged KV API
     void ensure_identity_page_table_slot0();
@@ -615,6 +625,8 @@ private:
     void restore_local_state_checkpoint(size_t slot_idx);
     void copy_global_kv_shield(uint32_t token_count, bool save_d2h);
     void copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h);
+    bool copy_global_kv_from_disk(int fd, uint32_t token_count, off_t* out_end_off);
+    bool spill_parked_session_to_disk(uint32_t slot);
     void park_live_session(int32_t exclude_slot);
     void restore_parked_session(uint32_t slot, bool keep_parked = false);
     void select_session_for_prompt(const int32_t* prompt, uint32_t prompt_len, uint32_t max_new_tokens, bool use_mtp, bool prefix_cache_usable);

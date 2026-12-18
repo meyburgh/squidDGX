@@ -3140,8 +3140,11 @@ struct ContinuousScheduler {
                     prefer_pending = false;
                     lk.unlock();
                     drop_slot0_adaptive();
+                    engine->spill_stale_parked_sessions();
                     lk.lock();
-                    cv.wait(lk, [&] { return !pending.empty() || exclusive_waiters > 0 || stop_flag; });
+                    cv.wait_for(lk, std::chrono::seconds(5), [&] {
+                        return !pending.empty() || exclusive_waiters > 0 || stop_flag;
+                    });
                     continue;
                 }
 
@@ -4275,7 +4278,14 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
         pfds[nfds++] = {listen_fd, POLLIN, 0};
         if (semif_fd >= 0) pfds[nfds++] = {semif_fd, POLLIN, 0};
 
-        int ready = ::poll(pfds, nfds, -1);
+        int ready = ::poll(pfds, nfds, g_scheduler.enabled ? -1 : 5000);
+        if (ready == 0) {
+            if (!g_scheduler.enabled && g_engine_mutex.try_lock()) {
+                engine.spill_stale_parked_sessions();
+                g_engine_mutex.unlock();
+            }
+            continue;
+        }
         if (ready < 0) {
             if (g_stop_requested.load(std::memory_order_acquire)) break;
             if (errno == EINTR) continue;

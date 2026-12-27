@@ -521,8 +521,13 @@ __global__ void p_dspark_store_ctx_kv_kernel(
     __syncthreads();
 
     if (tid < 64) {
-        float freq = 1.0f / __powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
-        float ang = float(pos) * freq;
+        static_assert(MTP_ROPE_THETA == 1000000.0f && HEAD_DIM == 128, "update kNegLnThetaOver64");
+        constexpr double kNegLnThetaOver64 = -0.21586735246819178287664024839481; // -ln(1e6) / 64
+        constexpr double kTwoPi    = 6.283185307179586476925286766559;
+        constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+        double freq = exp(kNegLnThetaOver64 * double(tid));
+        double turns = double(pos) * freq * kInvTwoPi;
+        float ang = static_cast<float>((turns - rint(turns)) * kTwoPi);
         float s, c;
         __sincosf(ang, &s, &c);
         float x0 = kn[tid], x1 = kn[tid + 64];

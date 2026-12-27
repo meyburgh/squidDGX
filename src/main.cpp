@@ -363,7 +363,7 @@ int main(int argc, char** argv) {
     squid::PreprocessedImage cli_images[16]{};
     size_t cli_image_count = 0;
     for (size_t ii = 0; ii < image_count; ++ii) {
-        if (!squid::preprocess_image_source(image_paths[ii], cli_images[cli_image_count])) {
+        if (!squid::preprocess_image_source(image_paths[ii], cli_images[cli_image_count], /*allow_local_files=*/true)) {
             fprintf(stderr, "Failed to load/decode --image '%.*s'\n",
                     static_cast<int>(image_paths[ii].size()), image_paths[ii].data());
             for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();

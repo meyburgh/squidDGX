@@ -1,5 +1,6 @@
 // Unit tests for pure C++20 squidDGX core primitives (JSON SIMD scanner/escaping, UTF-8 streaming, alignment).
 
+#include "direct_io_uring.hpp"
 #include "engine.hpp"
 #include "json_constraint.hpp"
 #include "tiger.hpp"
@@ -7,10 +8,14 @@
 #include "vram_arena.hpp"
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <set>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 static void test_json_escape_and_rollback() {
@@ -229,6 +234,7 @@ static void test_parked_session_defaults() {
     SQUID_ASSERT(!ps.valid);
     SQUID_ASSERT(!ps.on_disk);
     SQUID_ASSERT(ps.disk_fd == -1);
+    SQUID_ASSERT(!ps.has_checksum);
     SQUID_ASSERT(ps.parked_ns == 0);
     SQUID_ASSERT(ps.global_kv_bytes == 0);
     squid::PrefixCache pc{};
@@ -236,6 +242,343 @@ static void test_parked_session_defaults() {
     SQUID_ASSERT(pc.disk_stage_bytes == 0);
     static_assert(squid::PARK_DISK_SPILL_NS == 10ULL * 60ULL * 1000000000ULL);
     static_assert(squid::PARK_STAGE_BYTES == 16ULL * 1024ULL * 1024ULL);
+    static_assert(squid::kDirectIoFixedSlots * squid::kDirectIoFixedChunkBytes <= 4ULL * 1024ULL * 1024ULL);
+}
+
+static void test_sha256_vectors() {
+    auto hex_eq = [](const uint8_t d[32], const char* hex) {
+        static constexpr char kH[] = "0123456789abcdef";
+        char out[65];
+        for (int i = 0; i < 32; ++i) {
+            out[i * 2] = kH[d[i] >> 4];
+            out[i * 2 + 1] = kH[d[i] & 0x0f];
+        }
+        out[64] = '\0';
+        return std::strcmp(out, hex) == 0;
+    };
+
+    uint8_t d[32]{};
+    squid::sha256_bytes("", 0, d);
+    SQUID_ASSERT(hex_eq(d, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+    squid::sha256_bytes("abc", 3, d);
+    SQUID_ASSERT(hex_eq(d, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    // Streaming multi-chunk equivalence
+    squid::Sha256State s{};
+    s.init();
+    s.update("abcdbcdecdefdefgefgh", 20);
+    s.update("fghighijhijkijkljklmklmnlmnomnopnopq", 36);
+    s.finish(d);
+    SQUID_ASSERT(hex_eq(d, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+}
+
+static void run_direct_io_suite(bool allow_iouring, bool try_o_direct) {
+    squid::DirectIoRing ring;
+    SQUID_ASSERT(ring.init(allow_iouring));
+    for (uint32_t s = 0; s < squid::kDirectIoFixedSlots; ++s) {
+        SQUID_ASSERT(ring.fixed_slab(s) != nullptr);
+        SQUID_ASSERT((reinterpret_cast<uintptr_t>(ring.fixed_slab(s)) & (squid::kDirectIoSectorSize - 1)) == 0);
+    }
+
+    char dir_tmpl[] = "/tmp/squid_dio_test_XXXXXX";
+    char* tmpdir = ::mkdtemp(dir_tmpl);
+    SQUID_ASSERT(tmpdir != nullptr);
+    const std::string path = std::string(tmpdir) + "/payload.bin";
+
+    // 1. Multi-MiB aligned write + unaligned tail + exact logical_size truncation
+    const size_t total_sz = 2 * 1024 * 1024 + 54321; // > 2 MiB and not 4 KiB-aligned
+    std::vector<uint8_t> expected(total_sz);
+    for (size_t i = 0; i < total_sz; ++i) {
+        expected[i] = static_cast<uint8_t>((i * 131u + (i >> 8) * 17u + 3u) & 0xffu);
+    }
+
+    {
+        squid::DirectIoFile wf;
+        SQUID_ASSERT(wf.open(path.c_str(), false, true, try_o_direct, 0600));
+        SQUID_ASSERT(ring.pwrite_exact(wf, expected.data(), expected.size(), 0));
+        SQUID_ASSERT(wf.logical_size() == total_sz);
+
+        // Unaligned RMW overwrites in the middle, across sector boundaries, and at start/end
+        struct Patch { uint64_t off; size_t len; uint8_t seed; };
+        const Patch patches[] = {
+            {13, 5000, 0xA1},
+            {4095, 8197, 0x5B},
+            {total_sz - 19, 19, 0xCC},
+            {1048576 - 7, 131072 + 19, 0x3D},
+        };
+        for (const auto& p : patches) {
+            std::vector<uint8_t> buf(p.len);
+            for (size_t i = 0; i < p.len; ++i) {
+                buf[i] = static_cast<uint8_t>((p.seed + i * 29u) & 0xffu);
+            }
+            SQUID_ASSERT(ring.pwrite_exact(wf, buf.data(), buf.size(), p.off));
+            std::memcpy(expected.data() + p.off, buf.data(), buf.size());
+        }
+        SQUID_ASSERT(wf.fdatasync());
+        wf.close();
+    }
+
+    // Physical file size on disk must match exact logical size (no 4 KiB trailing padding leak)
+    struct stat st{};
+    SQUID_ASSERT(::stat(path.c_str(), &st) == 0);
+    SQUID_ASSERT(static_cast<size_t>(st.st_size) == total_sz);
+
+    // 2. Full readback + unaligned slice reads + EOF rejection
+    {
+        squid::DirectIoFile rf;
+        SQUID_ASSERT(rf.open(path.c_str(), true, false, try_o_direct, 0600));
+        SQUID_ASSERT(rf.logical_size() == total_sz);
+
+        std::vector<uint8_t> got(total_sz, 0);
+        SQUID_ASSERT(ring.pread_exact(rf, got.data(), got.size(), 0));
+        SQUID_ASSERT(std::memcmp(got.data(), expected.data(), total_sz) == 0);
+
+        // Unaligned slices
+        const uint64_t offs[] = {0, 1, 13, 4095, 4096, 4097, 1048576 - 13, total_sz - 123};
+        const size_t lens[] = {17, 4095, 5000, 8197, 65536, 9999, 25000, 123};
+        for (size_t k = 0; k < sizeof(offs) / sizeof(offs[0]); ++k) {
+            std::vector<uint8_t> slice(lens[k], 0);
+            SQUID_ASSERT(ring.pread_exact(rf, slice.data(), slice.size(), offs[k]));
+            SQUID_ASSERT(std::memcmp(slice.data(), expected.data() + offs[k], lens[k]) == 0);
+        }
+
+        // Read past EOF must fail
+        uint8_t tmp[16]{};
+        SQUID_ASSERT(!ring.pread_exact(rf, tmp, 16, total_sz - 8));
+
+        // 3. Explicit double-buffered async pipeline across 2 slots (overlapping read N+1 with consume N)
+        std::vector<uint8_t> db_got(total_sz, 0);
+        const uint32_t step = 300000; // non-aligned step exercises unaligned O_DIRECT offsets too
+        std::vector<std::pair<uint64_t, uint32_t>> chunks;
+        for (uint64_t o = 0; o < total_sz; ) {
+            const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(step, total_sz - o));
+            chunks.push_back({o, n});
+            o += n;
+        }
+        squid::DirectIoAsyncRead ops[2]{};
+        SQUID_ASSERT(ring.begin_read(rf, 0, chunks[0].first, chunks[0].second, &ops[0]));
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            const uint32_t b = static_cast<uint32_t>(i & 1U);
+            const uint32_t nxt = b ^ 1U;
+            if (i + 1 < chunks.size()) {
+                SQUID_ASSERT(ring.begin_read(rf, nxt, chunks[i + 1].first, chunks[i + 1].second, &ops[nxt]));
+            }
+            SQUID_ASSERT(ring.finish_read(rf, ops[b], db_got.data() + chunks[i].first));
+        }
+        SQUID_ASSERT(std::memcmp(db_got.data(), expected.data(), total_sz) == 0);
+        rf.close();
+    }
+
+    // 4. Unlinked temp file roundtrip
+    {
+        squid::DirectIoFile tf;
+        SQUID_ASSERT(tf.open_unlinked_temp(tmpdir, try_o_direct));
+        std::vector<uint8_t> small(12345);
+        for (size_t i = 0; i < small.size(); ++i) small[i] = static_cast<uint8_t>((i * 7u + 11u) & 0xffu);
+        SQUID_ASSERT(ring.pwrite_exact(tf, small.data(), small.size(), 0));
+        SQUID_ASSERT(tf.sync_logical_size());
+        std::vector<uint8_t> back(small.size(), 0);
+        SQUID_ASSERT(ring.pread_exact(tf, back.data(), back.size(), 0));
+        SQUID_ASSERT(std::memcmp(small.data(), back.data(), small.size()) == 0);
+        tf.close();
+    }
+
+    SQUID_ASSERT(ring.total_reads() > 0 && ring.total_writes() > 0);
+    ring.deinit();
+    SQUID_ASSERT(::unlink(path.c_str()) == 0);
+    SQUID_ASSERT(::rmdir(tmpdir) == 0);
+}
+
+static void test_direct_io_uring_and_fallback() {
+    run_direct_io_suite(/*allow_iouring=*/true,  /*try_o_direct=*/true);
+    run_direct_io_suite(/*allow_iouring=*/true,  /*try_o_direct=*/false);
+    run_direct_io_suite(/*allow_iouring=*/false, /*try_o_direct=*/true);
+    run_direct_io_suite(/*allow_iouring=*/false, /*try_o_direct=*/false);
+}
+
+static void test_persistent_session_atomic_and_fail_closed() {
+    squid::DirectIoRing ring;
+    SQUID_ASSERT(ring.init(true));
+
+    char dir_tmpl[] = "/tmp/squid_sess_test_XXXXXX";
+    char* sess_dir = ::mkdtemp(dir_tmpl);
+    SQUID_ASSERT(sess_dir != nullptr);
+
+    const uint32_t num_tokens = 1536;
+    std::vector<int32_t> tokens(num_tokens);
+    for (uint32_t i = 0; i < num_tokens; ++i) tokens[i] = static_cast<int32_t>(100 + i * 3);
+
+    const size_t kv_bytes = 1200000; // > 1 MiB, non-sector-aligned
+    const size_t ckpt_bytes = 12288;
+    std::vector<uint8_t> kv_data(kv_bytes);
+    for (size_t i = 0; i < kv_bytes; ++i) kv_data[i] = static_cast<uint8_t>((i * 37u + 5u) & 0xffu);
+    std::vector<uint8_t> ckpt0(ckpt_bytes, 0x42);
+    std::vector<uint8_t> ckpt2(ckpt_bytes, 0x99);
+    const uint8_t* ckpt_ptrs[squid::kSessionCheckpointSlots] = {ckpt0.data(), nullptr, ckpt2.data(), nullptr};
+
+    squid::SessionManifest meta{};
+    meta.kv_format = static_cast<uint8_t>(squid::KVFormat::FP8);
+    meta.use_mtp = 1;
+    meta.has_dspark = 1;
+    meta.num_tokens = num_tokens;
+    meta.adapter_uid = 42;
+    meta.global_kv_bytes = kv_bytes;
+    meta.local_state_bytes = ckpt_bytes;
+    meta.last_used = 77;
+    meta.checkpoint_valid[0] = 1;
+    meta.checkpoint_pos[0] = 512;
+    meta.checkpoint_valid[2] = 1;
+    meta.checkpoint_pos[2] = 1024;
+    std::snprintf(meta.model_id, sizeof(meta.model_id), "%s", "Inkling-2-Mini.sha256x64m-deadbeef.nvfp4");
+
+    uint8_t saved_sha[32]{};
+    SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tokens.data(), kv_data.data(), ckpt_ptrs, saved_sha));
+
+    squid::SessionExpectedMeta expected{};
+    expected.kv_format = static_cast<uint8_t>(squid::KVFormat::FP8);
+    expected.model_id = "Inkling-2-Mini.sha256x64m-deadbeef.nvfp4";
+    expected.has_dspark = true;
+    expected.local_state_bytes = ckpt_bytes;
+    expected.context_tokens_max = 65536;
+    expected.min_tokens = 1024;
+    expected.check_adapter_uid = true;
+    expected.expected_adapter_uid = 42;
+    expected.allow_nonzero_adapter = true;
+
+    // 1. Happy path reload & full payload verification
+    {
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> loaded_tokens;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &loaded_tokens, &df, &err));
+        SQUID_ASSERT(loaded.num_tokens == num_tokens);
+        SQUID_ASSERT(loaded.adapter_uid == 42);
+        SQUID_ASSERT(loaded.checkpoint_valid[0] == 1 && loaded.checkpoint_pos[0] == 512);
+        SQUID_ASSERT(loaded.checkpoint_valid[1] == 0);
+        SQUID_ASSERT(loaded.checkpoint_valid[2] == 1 && loaded.checkpoint_pos[2] == 1024);
+        SQUID_ASSERT(std::memcmp(loaded.data_sha256, saved_sha, 32) == 0);
+        SQUID_ASSERT(loaded_tokens == tokens);
+
+        std::vector<uint8_t> got_kv(kv_bytes, 0);
+        std::vector<uint8_t> got_c0(ckpt_bytes, 0);
+        std::vector<uint8_t> got_c2(ckpt_bytes, 0);
+        SQUID_ASSERT(ring.pread_exact(df, got_kv.data(), kv_bytes, 0));
+        SQUID_ASSERT(ring.pread_exact(df, got_c0.data(), ckpt_bytes, kv_bytes));
+        SQUID_ASSERT(ring.pread_exact(df, got_c2.data(), ckpt_bytes, kv_bytes + ckpt_bytes));
+        SQUID_ASSERT(got_kv == kv_data);
+        SQUID_ASSERT(got_c0 == ckpt0);
+        SQUID_ASSERT(got_c2 == ckpt2);
+        df.close();
+    }
+
+    // 2. Fail-closed on kv_format mismatch
+    {
+        auto bad = expected;
+        bad.kv_format = static_cast<uint8_t>(squid::KVFormat::BF16);
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, bad, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "kv_format mismatch");
+    }
+
+    // 3. Fail-closed on model_id mismatch
+    {
+        auto bad = expected;
+        bad.model_id = "Inkling-2-Mini.sha256x64m-00000000.nvfp4";
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, bad, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "model_id mismatch");
+    }
+
+    // 4. Fail-closed on adapter_uid mismatch and nonzero adapter when LoRA disabled
+    {
+        auto bad = expected;
+        bad.expected_adapter_uid = 99;
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, bad, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "adapter_uid mismatch");
+
+        auto no_lora = expected;
+        no_lora.check_adapter_uid = false;
+        no_lora.allow_nonzero_adapter = false;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, no_lora, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "nonzero adapter_uid when LoRA is disabled");
+    }
+
+    // 5. Fail-closed on global_kv_bytes mismatch
+    {
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes + 64, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "global_kv_bytes mismatch");
+    }
+
+    // 6. Fail-closed on data file bitflip corruption
+    const std::string data_path = std::string(sess_dir) + "/session_0.data";
+    const std::string manifest_path = std::string(sess_dir) + "/session_0.manifest";
+    {
+        const int fd = ::open(data_path.c_str(), O_RDWR);
+        SQUID_ASSERT(fd >= 0);
+        uint8_t byte = 0;
+        SQUID_ASSERT(::pread(fd, &byte, 1, 77777) == 1);
+        byte ^= 0x01u;
+        SQUID_ASSERT(::pwrite(fd, &byte, 1, 77777) == 1);
+        ::close(fd);
+
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "data file checksum mismatch");
+    }
+
+    // 7. Fail-closed on data file truncation
+    {
+        SQUID_ASSERT(::truncate(data_path.c_str(), static_cast<off_t>(kv_bytes / 2)) == 0);
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "data file size mismatch");
+    }
+
+    // 8. Fail-closed on manifest token corruption
+    {
+        SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tokens.data(), kv_data.data(), ckpt_ptrs, nullptr));
+        const int fd = ::open(manifest_path.c_str(), O_RDWR);
+        SQUID_ASSERT(fd >= 0);
+        uint8_t byte = 0;
+        const off_t tok_off = static_cast<off_t>(sizeof(squid::SessionManifest)) + 16;
+        SQUID_ASSERT(::pread(fd, &byte, 1, tok_off) == 1);
+        byte ^= 0x80u;
+        SQUID_ASSERT(::pwrite(fd, &byte, 1, tok_off) == 1);
+        ::close(fd);
+
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "manifest checksum mismatch");
+    }
+
+    SQUID_ASSERT(squid::remove_session_files(sess_dir, 0));
+    ring.deinit();
+    SQUID_ASSERT(::rmdir(sess_dir) == 0);
 }
 
 int main() {
@@ -245,6 +588,9 @@ int main() {
     test_json_constraint();
     test_kv_pool_and_scheduler_fairness();
     test_parked_session_defaults();
+    test_sha256_vectors();
+    test_direct_io_uring_and_fallback();
+    test_persistent_session_atomic_and_fail_closed();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

@@ -679,10 +679,12 @@ void Engine::alloc_kv_pair(uint32_t cap_tokens, KVFormat fmt, void** k_out, void
     }
 }
 
-void Engine::enable_prefix_cache(uint32_t parked_sessions) {
+void Engine::enable_prefix_cache(uint32_t parked_sessions, std::string_view session_dir, std::string_view model_id) {
     SQUID_ASSERT(model != nullptr);
     if (prefix_cache.enabled) return;
     prefix_cache.parked_count = std::min(parked_sessions, PARKED_SESSIONS_MAX);
+    prefix_cache.session_dir.assign(session_dir.data(), session_dir.size());
+    prefix_cache.model_id.assign(model_id.data(), model_id.size());
 
     const size_t local_bytes = compute_local_state_bytes();
     const size_t shield_bytes = compute_global_kv_prefix_bytes(SIDE_SHIELD_MAX_TOKENS);
@@ -699,14 +701,27 @@ void Engine::enable_prefix_cache(uint32_t parked_sessions) {
     prefix_cache.side_shield_bytes = shield_bytes;
     prefix_cache.session_len = 0;
     prefix_cache.gpu_live_at_pos = -1;
+    (void)prefix_cache.disk_io.init(true);
+    for (int i = 0; i < 2; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&prefix_cache.disk_h2d_events[i], cudaEventDisableTiming));
+    }
     prefix_cache.enabled = true;
 
     const double host_mib = static_cast<double>(
         local_bytes * PREFIX_CHECKPOINT_COUNT + shield_bytes + static_cast<size_t>(context_tokens_max) * 4) / (1024.0 * 1024.0);
     printf("[cache] Prefix KV cache enabled (%zu checkpoints + %u-tok side-request shield, host RAM=%.1f MiB, extra VRAM=0.0 MiB; "
-           "%u parked conversations, ~%.1f MiB host RAM per 1K tokens each, allocated on demand)\n",
+           "%u parked conversations, ~%.1f MiB host RAM per 1K tokens each, allocated on demand; disk_io=%s%s)\n",
            PREFIX_CHECKPOINT_COUNT, SIDE_SHIELD_MAX_TOKENS, host_mib, prefix_cache.parked_count,
-           static_cast<double>(compute_global_kv_prefix_bytes(1024)) / (1024.0 * 1024.0));
+           static_cast<double>(compute_global_kv_prefix_bytes(1024)) / (1024.0 * 1024.0),
+           prefix_cache.disk_io.iouring_active()
+               ? (prefix_cache.disk_io.fixed_bufs_active() ? "io_uring+fixed" : "io_uring")
+               : "pread/pwrite",
+           prefix_cache.session_dir.empty() ? "" : ", persistent");
+    if (!prefix_cache.session_dir.empty()) {
+        const uint32_t reloaded = reload_persistent_sessions();
+        printf("[cache] Persistent session dir '%s': reloaded %u/%u parked conversations\n",
+               prefix_cache.session_dir.c_str(), reloaded, prefix_cache.parked_count);
+    }
     std::fflush(stdout);
 }
 
@@ -724,72 +739,71 @@ uint8_t* alloc_pinned_bytes(size_t n) {
 void free_pinned(void* p) {
     if (p) CUDA_CHECK(cudaFreeHost(p));
 }
-
-int open_park_temp_file() {
-    const char* dir = std::getenv("TMPDIR");
-    if (!dir || !*dir) dir = "/tmp";
-#ifdef O_TMPFILE
-    {
-        const int fd = ::open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-        if (fd >= 0) return fd;
-    }
-#endif
-    char tmpl[512];
-    const int n = std::snprintf(tmpl, sizeof(tmpl), "%s/squiddgx-park-XXXXXX", dir);
-    if (n <= 0 || static_cast<size_t>(n) >= sizeof(tmpl)) return -1;
-    const int fd = ::mkostemp(tmpl, O_CLOEXEC);
-    if (fd >= 0) ::unlink(tmpl);
-    return fd;
-}
-
-bool pwrite_all(int fd, const uint8_t* data, size_t nbytes, off_t off) {
-    size_t done = 0;
-    while (done < nbytes) {
-        const ssize_t w = ::pwrite(fd, data + done, nbytes - done, off + static_cast<off_t>(done));
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (w == 0) return false;
-        done += static_cast<size_t>(w);
-    }
-    return true;
-}
-
-bool pread_all(int fd, uint8_t* data, size_t nbytes, off_t off) {
-    size_t done = 0;
-    while (done < nbytes) {
-        const ssize_t r = ::pread(fd, data + done, nbytes - done, off + static_cast<off_t>(done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        done += static_cast<size_t>(r);
-    }
-    return true;
-}
 } // namespace
 
 void Engine::deinit_prefix_cache() {
     if (!prefix_cache.enabled) return;
+    if (!prefix_cache.session_dir.empty()) {
+        for (uint32_t i = 0; i < prefix_cache.parked_count; ++i) {
+            const ParkedSession& ps = prefix_cache.parked[i];
+            if (ps.valid && !ps.on_disk && ps.len > 0 && ps.global_kv) {
+                (void)spill_parked_session_to_disk(i);
+            }
+        }
+    }
     free_host(prefix_cache.session_tokens);
+    prefix_cache.session_tokens = nullptr;
     for (size_t i = 0; i < PREFIX_CHECKPOINT_COUNT; ++i) {
         free_host(prefix_cache.checkpoints[i].data);
+        prefix_cache.checkpoints[i] = LocalStateCheckpoint{};
     }
     free_host(prefix_cache.side_shield_buf);
+    prefix_cache.side_shield_buf = nullptr;
+    prefix_cache.side_shield_bytes = 0;
     free_pinned(prefix_cache.disk_stage_buf);
+    prefix_cache.disk_stage_buf = nullptr;
+    prefix_cache.disk_stage_bytes = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (prefix_cache.disk_h2d_events[i]) {
+            CUDA_CHECK(cudaEventDestroy(prefix_cache.disk_h2d_events[i]));
+            prefix_cache.disk_h2d_events[i] = nullptr;
+        }
+    }
     for (uint32_t i = 0; i < PARKED_SESSIONS_MAX; ++i) {
         ParkedSession& ps = prefix_cache.parked[i];
-        if (ps.tokens) free_host(ps.tokens);
+        if (ps.tokens) { free_host(ps.tokens); ps.tokens = nullptr; }
         free_pinned(ps.global_kv);
-        if (ps.disk_fd >= 0) {
-            ::close(ps.disk_fd);
-            ps.disk_fd = -1;
+        ps.global_kv = nullptr;
+        ps.disk_file.close();
+        ps.disk_fd = -1;
+        ps.has_checksum = false;
+        std::memset(ps.data_sha256, 0, sizeof(ps.data_sha256));
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            free_pinned(ps.checkpoints[c].data);
+            ps.checkpoints[c] = LocalStateCheckpoint{};
         }
-        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) free_pinned(ps.checkpoints[c].data);
+        ps.valid = false;
+        ps.use_mtp = false;
+        ps.on_disk = false;
+        ps.adapter_uid = 0;
+        ps.last_used = 0;
+        ps.parked_ns = 0;
+        ps.len = 0;
+        ps.tokens_cap = 0;
+        ps.global_kv_bytes = 0;
+        ps.global_kv_cap = 0;
     }
-    prefix_cache = PrefixCache{};
+    prefix_cache.disk_io.deinit();
+    prefix_cache.session_dir.clear();
+    prefix_cache.model_id.clear();
+    prefix_cache.enabled = false;
+    prefix_cache.parked_count = 0;
+    prefix_cache.use_clock = 0;
+    prefix_cache.local_state_bytes = 0;
+    prefix_cache.session_len = 0;
+    prefix_cache.session_use_mtp = false;
+    prefix_cache.session_adapter_uid = 0;
+    prefix_cache.gpu_live_at_pos = -1;
 }
 
 size_t Engine::compute_local_state_bytes() const {
@@ -933,50 +947,102 @@ void Engine::copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, 
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-bool Engine::copy_global_kv_from_disk(int fd, uint32_t token_count, off_t* out_end_off) {
-    SQUID_ASSERT(token_count > 0 && fd >= 0);
-    if (!prefix_cache.disk_stage_buf) {
-        prefix_cache.disk_stage_buf = alloc_pinned_bytes(PARK_STAGE_BYTES);
-        if (!prefix_cache.disk_stage_buf) return false;
-        prefix_cache.disk_stage_bytes = PARK_STAGE_BYTES;
+bool Engine::copy_global_kv_from_disk(DirectIoFile& file, uint32_t token_count, uint64_t* out_end_off, Sha256State* out_sha) {
+    SQUID_ASSERT(token_count > 0 && file.is_open());
+    PrefixCache& pc = prefix_cache;
+    if (!pc.disk_io.is_initialized() && !pc.disk_io.init(true)) return false;
+    if (!pc.disk_stage_buf) {
+        pc.disk_stage_buf = alloc_pinned_bytes(PARK_STAGE_BYTES);
+        if (!pc.disk_stage_buf) return false;
+        pc.disk_stage_bytes = PARK_STAGE_BYTES;
     }
-    uint8_t* const stage = prefix_cache.disk_stage_buf;
-    const size_t stage_cap = prefix_cache.disk_stage_bytes;
-    const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, token_count);
-    off_t off = 0;
 
-    auto restore_seg = [&](void* dev, size_t nbytes) -> bool {
+    // Partition pinned staging buffer into two 4 KiB-aligned ping-pong halves for H2D/disk overlap.
+    const size_t half_stage = (pc.disk_stage_bytes / 2) & ~(kDirectIoSectorSize - 1);
+    uint8_t* const stage[2] = {pc.disk_stage_buf, pc.disk_stage_buf + half_stage};
+
+    struct ChunkJob {
+        uint8_t* dev;
+        uint64_t file_off;
+        uint32_t len;
+    };
+    std::vector<ChunkJob> chunks;
+    chunks.reserve(256);
+
+    uint64_t off = 0;
+    auto enqueue_seg = [&](void* dev, size_t nbytes) {
         size_t done = 0;
         while (done < nbytes) {
-            const size_t chunk = std::min(nbytes - done, stage_cap);
-            if (!pread_all(fd, stage, chunk, off)) return false;
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dev) + done, stage, chunk, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            off += static_cast<off_t>(chunk);
+            const size_t max_c = (file.is_o_direct() && ((off & (kDirectIoSectorSize - 1)) != 0))
+                                     ? std::min(half_stage, kDirectIoMaxAsyncReadBytes)
+                                     : std::min(half_stage, kDirectIoFixedChunkBytes);
+            const uint32_t chunk = static_cast<uint32_t>(std::min(nbytes - done, max_c));
+            chunks.push_back(ChunkJob{static_cast<uint8_t*>(dev) + done, off, chunk});
+            off += chunk;
             done += chunk;
         }
-        return true;
     };
 
+    const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, token_count);
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
         if (!schedule[vi].is_global) continue;
-        if (!restore_seg(k_cache[vi], sz.data)) return false;
-        if (!restore_seg(v_cache[vi], sz.data)) return false;
+        enqueue_seg(k_cache[vi], sz.data);
+        enqueue_seg(v_cache[vi], sz.data);
         if (sz.scale > 0) {
-            if (!restore_seg(k_scale[vi], sz.scale)) return false;
-            if (!restore_seg(v_scale[vi], sz.scale)) return false;
+            enqueue_seg(k_scale[vi], sz.scale);
+            enqueue_seg(v_scale[vi], sz.scale);
         }
     }
     if (ds_f_ring) {
         const uint32_t ds_tokens = std::min(token_count, static_cast<uint32_t>(ds_kv_cap[1]));
         const GlobalKVBytes dsz = global_kv_bytes_for_tokens(kv_format, ds_tokens);
-        if (!restore_seg(ds_k_cache[1], dsz.data)) return false;
-        if (!restore_seg(ds_v_cache[1], dsz.data)) return false;
+        enqueue_seg(ds_k_cache[1], dsz.data);
+        enqueue_seg(ds_v_cache[1], dsz.data);
         if (dsz.scale > 0) {
-            if (!restore_seg(ds_k_scale[1], dsz.scale)) return false;
-            if (!restore_seg(ds_v_scale[1], dsz.scale)) return false;
+            enqueue_seg(ds_k_scale[1], dsz.scale);
+            enqueue_seg(ds_v_scale[1], dsz.scale);
         }
     }
+
+    if (chunks.empty()) {
+        if (out_end_off) *out_end_off = off;
+        return true;
+    }
+
+    DirectIoAsyncRead ops[2]{};
+    if (!pc.disk_io.begin_read(file, 0U, chunks[0].file_off, chunks[0].len, &ops[0])) {
+        return false;
+    }
+
+    bool ok = true;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const uint32_t b = static_cast<uint32_t>(i & 1U);
+        const uint32_t nxt = b ^ 1U;
+        if (i >= 2 && pc.disk_h2d_events[b]) {
+            CUDA_CHECK(cudaEventSynchronize(pc.disk_h2d_events[b]));
+        }
+        if (!pc.disk_io.finish_read(file, ops[b], stage[b])) {
+            ok = false;
+            if (ops[nxt].active) {
+                std::vector<uint8_t> discard(ops[nxt].len);
+                (void)pc.disk_io.finish_read(file, ops[nxt], discard.data());
+            }
+            break;
+        }
+        if (i + 1 < chunks.size()) {
+            if (!pc.disk_io.begin_read(file, nxt, chunks[i + 1].file_off, chunks[i + 1].len, &ops[nxt])) {
+                ok = false;
+                break;
+            }
+        }
+        if (out_sha) out_sha->update(stage[b], chunks[i].len);
+        CUDA_CHECK(cudaMemcpyAsync(chunks[i].dev, stage[b], chunks[i].len, cudaMemcpyHostToDevice, stream));
+        if (pc.disk_h2d_events[b]) {
+            CUDA_CHECK(cudaEventRecord(pc.disk_h2d_events[b], stream));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!ok) return false;
     if (out_end_off) *out_end_off = off;
     return true;
 }
@@ -985,39 +1051,82 @@ bool Engine::spill_parked_session_to_disk(uint32_t slot) {
     PrefixCache& pc = prefix_cache;
     ParkedSession& ps = pc.parked[slot];
     if (!ps.valid || ps.on_disk || ps.len == 0 || !ps.global_kv || ps.global_kv_bytes == 0) return false;
+    if (!pc.disk_io.is_initialized() && !pc.disk_io.init(true)) return false;
 
     const uint64_t t0 = clock_monotonic_ns();
-    if (ps.disk_fd < 0) {
-        ps.disk_fd = open_park_temp_file();
-        if (ps.disk_fd < 0) return false;
-    } else if (::ftruncate(ps.disk_fd, 0) != 0) {
-        ::close(ps.disk_fd);
-        ps.disk_fd = open_park_temp_file();
-        if (ps.disk_fd < 0) return false;
-    }
-
-    off_t off = 0;
-    if (!pwrite_all(ps.disk_fd, ps.global_kv, ps.global_kv_bytes, off)) {
-        ::close(ps.disk_fd);
-        ps.disk_fd = -1;
-        return false;
-    }
-    off += static_cast<off_t>(ps.global_kv_bytes);
-
     size_t spilled_bytes = ps.global_kv_bytes;
     for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
-        const LocalStateCheckpoint& ck = ps.checkpoints[c];
-        if (!ck.valid || !ck.data) continue;
-        if (!pwrite_all(ps.disk_fd, ck.data, pc.local_state_bytes, off)) {
-            ::close(ps.disk_fd);
-            ps.disk_fd = -1;
-            return false;
-        }
-        off += static_cast<off_t>(pc.local_state_bytes);
-        spilled_bytes += pc.local_state_bytes;
+        if (ps.checkpoints[c].valid && ps.checkpoints[c].data) spilled_bytes += pc.local_state_bytes;
     }
 
-    (void)::posix_fadvise(ps.disk_fd, 0, 0, POSIX_FADV_DONTNEED);
+    if (!pc.session_dir.empty()) {
+        SessionManifest m{};
+        m.kv_format = static_cast<uint8_t>(kv_format);
+        m.use_mtp = ps.use_mtp ? 1u : 0u;
+        m.has_dspark = (ds_f_ring != nullptr) ? 1u : 0u;
+        m.num_tokens = ps.len;
+        m.adapter_uid = ps.adapter_uid;
+        m.global_kv_bytes = ps.global_kv_bytes;
+        m.local_state_bytes = pc.local_state_bytes;
+        m.last_used = ps.last_used;
+        const size_t id_len = std::min(pc.model_id.size(), kSessionModelIdBytes - 1);
+        if (id_len > 0) std::memcpy(m.model_id, pc.model_id.data(), id_len);
+        m.model_id[id_len] = '\0';
+
+        const uint8_t* ckpt_ptrs[PREFIX_CHECKPOINT_COUNT]{};
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            const LocalStateCheckpoint& ck = ps.checkpoints[c];
+            if (ck.valid && ck.data) {
+                m.checkpoint_valid[c] = 1u;
+                m.checkpoint_pos[c] = ck.pos;
+                ckpt_ptrs[c] = ck.data;
+            }
+        }
+
+        ps.disk_file.close();
+        ps.disk_fd = -1;
+        if (!save_session_atomic(pc.disk_io, pc.session_dir.c_str(), slot, m,
+                                 ps.tokens, ps.global_kv, ckpt_ptrs, ps.data_sha256)) {
+            return false;
+        }
+        char data_path[1024];
+        std::snprintf(data_path, sizeof(data_path), "%s/session_%u.data", pc.session_dir.c_str(), slot);
+        if (!ps.disk_file.open(data_path, true, false, true, 0600)) {
+            return false;
+        }
+        ps.disk_fd = ps.disk_file.fd();
+        ps.has_checksum = true;
+    } else {
+        ps.disk_file.close();
+        ps.disk_fd = -1;
+        if (!ps.disk_file.open_unlinked_temp(nullptr, true)) return false;
+
+        uint64_t off = 0;
+        if (!pc.disk_io.pwrite_exact(ps.disk_file, ps.global_kv, ps.global_kv_bytes, off)) {
+            ps.disk_file.close();
+            return false;
+        }
+        off += ps.global_kv_bytes;
+
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            const LocalStateCheckpoint& ck = ps.checkpoints[c];
+            if (!ck.valid || !ck.data) continue;
+            if (!pc.disk_io.pwrite_exact(ps.disk_file, ck.data, pc.local_state_bytes, off)) {
+                ps.disk_file.close();
+                return false;
+            }
+            off += pc.local_state_bytes;
+        }
+
+        if (!ps.disk_file.sync_logical_size()) {
+            ps.disk_file.close();
+            return false;
+        }
+        ps.disk_file.drop_cache();
+        ps.disk_fd = ps.disk_file.fd();
+        ps.has_checksum = false;
+    }
+
     free_pinned(ps.global_kv);
     ps.global_kv = nullptr;
     ps.global_kv_cap = 0;
@@ -1026,11 +1135,81 @@ bool Engine::spill_parked_session_to_disk(uint32_t slot) {
         ps.checkpoints[c].data = nullptr;
     }
     ps.on_disk = true;
-    printf("[cache] spilled parked conversation (%u tokens, %.1f MiB) from slot %u to disk in %.1f ms\n",
+    printf("[cache] spilled parked conversation (%u tokens, %.1f MiB) from slot %u to disk (%s%s) in %.1f ms\n",
            ps.len, static_cast<double>(spilled_bytes) / 1048576.0, slot,
+           ps.disk_file.is_o_direct() ? "O_DIRECT" : "buffered",
+           pc.session_dir.empty() ? "" : ", persistent",
            static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
     std::fflush(stdout);
     return true;
+}
+
+uint32_t Engine::reload_persistent_sessions() {
+    PrefixCache& pc = prefix_cache;
+    if (!pc.enabled || pc.session_dir.empty() || pc.parked_count == 0) return 0;
+    if (!pc.disk_io.is_initialized() && !pc.disk_io.init(true)) return 0;
+
+    SessionExpectedMeta expected{};
+    expected.kv_format = static_cast<uint8_t>(kv_format);
+    expected.model_id = pc.model_id;
+    expected.has_dspark = (ds_f_ring != nullptr);
+    expected.local_state_bytes = pc.local_state_bytes;
+    expected.context_tokens_max = context_tokens_max;
+    expected.min_tokens = PARK_MIN_TOKENS;
+    expected.allow_nonzero_adapter = (lora_max > 0);
+
+    uint32_t loaded = 0;
+    for (uint32_t slot = 0; slot < pc.parked_count; ++slot) {
+        SessionManifest m{};
+        std::vector<int32_t> tokens;
+        DirectIoFile df;
+        std::string err;
+
+        // First probe manifest/data; verify exact global_kv_bytes after reading num_tokens
+        if (!load_and_verify_session(pc.disk_io, pc.session_dir.c_str(), slot, expected, 0,
+                                     &m, &tokens, &df, &err)) {
+            if (err != "manifest not found") {
+                fprintf(stderr, "[cache] rejected persistent session slot %u: %s\n", slot, err.c_str());
+            }
+            continue;
+        }
+        const uint64_t want_kv = compute_global_kv_prefix_bytes(m.num_tokens);
+        if (m.global_kv_bytes != want_kv) {
+            fprintf(stderr, "[cache] rejected persistent session slot %u: global_kv_bytes mismatch (%llu != %llu)\n",
+                    slot, static_cast<unsigned long long>(m.global_kv_bytes),
+                    static_cast<unsigned long long>(want_kv));
+            df.close();
+            continue;
+        }
+
+        ParkedSession& ps = pc.parked[slot];
+        if (ps.tokens) free_host(ps.tokens);
+        ps.tokens_cap = std::min(context_tokens_max, m.num_tokens + m.num_tokens / 4 + 1024);
+        ps.tokens = alloc_host_zeroed<int32_t>(ps.tokens_cap);
+        std::memcpy(ps.tokens, tokens.data(), static_cast<size_t>(m.num_tokens) * sizeof(int32_t));
+        ps.len = m.num_tokens;
+        ps.global_kv = nullptr;
+        ps.global_kv_bytes = static_cast<size_t>(m.global_kv_bytes);
+        ps.global_kv_cap = 0;
+        ps.use_mtp = (m.use_mtp != 0);
+        ps.adapter_uid = m.adapter_uid;
+        ps.last_used = (m.last_used > 0) ? m.last_used : (++pc.use_clock);
+        if (ps.last_used > pc.use_clock) pc.use_clock = ps.last_used;
+        ps.parked_ns = clock_monotonic_ns();
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            ps.checkpoints[c].valid = (m.checkpoint_valid[c] != 0);
+            ps.checkpoints[c].pos = m.checkpoint_pos[c];
+            ps.checkpoints[c].data = nullptr;
+        }
+        ps.disk_file = std::move(df);
+        ps.disk_fd = ps.disk_file.fd();
+        ps.has_checksum = true;
+        std::memcpy(ps.data_sha256, m.data_sha256, 32);
+        ps.on_disk = true;
+        ps.valid = true;
+        ++loaded;
+    }
+    return loaded;
 }
 
 uint32_t Engine::spill_stale_parked_sessions(uint64_t timeout_ns) {
@@ -1070,9 +1249,11 @@ void Engine::park_live_session(int32_t exclude_slot) {
     }
     if (slot < 0) return;
     ParkedSession& ps = pc.parked[slot];
-    if (ps.disk_fd >= 0) {
-        ::close(ps.disk_fd);
-        ps.disk_fd = -1;
+    ps.disk_file.close();
+    ps.disk_fd = -1;
+    ps.has_checksum = false;
+    if (!pc.session_dir.empty()) {
+        (void)remove_session_files(pc.session_dir.c_str(), static_cast<uint32_t>(slot));
     }
     ps.on_disk = false;
     const uint32_t len = pc.session_len;
@@ -1144,26 +1325,51 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
     const bool from_disk = ps.on_disk;
     std::memcpy(pc.session_tokens, ps.tokens, static_cast<size_t>(ps.len) * sizeof(int32_t));
     if (from_disk) {
-        off_t off = 0;
-        const bool kv_ok = copy_global_kv_from_disk(ps.disk_fd, ps.len, &off);
-        SQUID_ASSERT(kv_ok);
-        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+        uint64_t off = 0;
+        Sha256State sha{};
+        if (ps.has_checksum) sha.init();
+        bool disk_ok = copy_global_kv_from_disk(ps.disk_file, ps.len, &off, ps.has_checksum ? &sha : nullptr);
+        for (size_t c = 0; disk_ok && c < PREFIX_CHECKPOINT_COUNT; ++c) {
             LocalStateCheckpoint& dst = pc.checkpoints[c];
             const LocalStateCheckpoint& src = ps.checkpoints[c];
             dst.valid = src.valid;
             dst.pos = src.pos;
             if (src.valid) {
-                const bool ck_ok = pread_all(ps.disk_fd, dst.data, pc.local_state_bytes, off);
-                SQUID_ASSERT(ck_ok);
-                off += static_cast<off_t>(pc.local_state_bytes);
+                if (!pc.disk_io.pread_exact(ps.disk_file, dst.data, pc.local_state_bytes, off)) {
+                    disk_ok = false;
+                    break;
+                }
+                if (ps.has_checksum) sha.update(dst.data, pc.local_state_bytes);
+                off += pc.local_state_bytes;
             }
         }
-        if (!keep_parked) {
-            ::close(ps.disk_fd);
+        if (disk_ok && ps.has_checksum) {
+            uint8_t got_sha[32]{};
+            sha.finish(got_sha);
+            if (std::memcmp(got_sha, ps.data_sha256, 32) != 0) {
+                fprintf(stderr, "[cache] persistent session slot %u failed SHA-256 verification on restore; failing closed\n", slot);
+                disk_ok = false;
+            }
+        }
+        if (!disk_ok) {
+            fprintf(stderr, "[cache] failed to restore parked conversation from disk slot %u; discarding corrupt/unreadable cache\n", slot);
+            ps.disk_file.close();
             ps.disk_fd = -1;
             ps.on_disk = false;
+            ps.has_checksum = false;
+            ps.valid = false;
+            pc.session_len = 0;
+            pc.gpu_live_at_pos = -1;
+            for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) pc.checkpoints[c].valid = false;
+            return;
+        }
+        if (!keep_parked) {
+            ps.disk_file.close();
+            ps.disk_fd = -1;
+            ps.on_disk = false;
+            ps.has_checksum = false;
         } else {
-            (void)::posix_fadvise(ps.disk_fd, 0, 0, POSIX_FADV_DONTNEED);
+            ps.disk_file.drop_cache();
             ps.parked_ns = clock_monotonic_ns();
         }
     } else {

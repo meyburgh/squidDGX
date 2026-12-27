@@ -2339,17 +2339,20 @@ void handle_text_completions(
     (void)send_all(fd, "data: [DONE]\n\n");
 }
 
+std::mutex g_tok_mutex;
+
 void handle_tokenize(
     int fd, std::string_view body, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& buffers) {
+    const ServerConfig& config, ServerBuffers& tok_buffers, char* resp_buf, size_t resp_cap) {
     size_t pos = 0;
     skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != '{') {
-        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
+        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", resp_buf, resp_cap);
         return;
     }
     ++pos;
 
+    std::unique_lock<std::mutex> tlk(g_tok_mutex);
     std::string_view messages_json, tools_json, prompt_str;
     bool has_prompt = false;
     char effort_buf[32], key_buf[128];
@@ -2373,7 +2376,7 @@ void handle_tokenize(
             tools_json = body.substr(start, pos - start);
         } else if (k == "prompt" || k == "content") {
             if (pos < body.size() && body[pos] == '"') {
-                if (parse_json_string(body, pos, buffers.render_buf, kPromptRenderBytes, &prompt_str)) has_prompt = true;
+                if (parse_json_string(body, pos, tok_buffers.render_buf, kPromptRenderBytes, &prompt_str)) has_prompt = true;
             } else {
                 skip_json_value(body, pos);
             }
@@ -2405,43 +2408,47 @@ void handle_tokenize(
     if (!messages_json.empty() && messages_json[0] == '[') {
         RequestImages req_images{};
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, true, buffers, req_images);
+            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, true, tok_buffers, req_images);
         if (enc.overflow || enc.image_error) {
-            send_error_json(fd, 400, "Failed to tokenize messages", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
+            tlk.unlock();
+            send_error_json(fd, 400, "Failed to tokenize messages", "invalid_request_error", resp_buf, resp_cap);
             return;
         }
         tok_count = enc.prompt_len;
     } else if (has_prompt) {
-        tok_count = tokenizer.encode_into(prompt_str, true, buffers.tok_scratch, buffers.prompt_tokens, kPromptTokensMax);
+        tok_count = tokenizer.encode_into(prompt_str, true, tok_buffers.tok_scratch, tok_buffers.prompt_tokens, kPromptTokensMax);
     } else {
-        send_error_json(fd, 400, "Missing 'prompt' or 'messages'", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
+        tlk.unlock();
+        send_error_json(fd, 400, "Missing 'prompt' or 'messages'", "invalid_request_error", resp_buf, resp_cap);
         return;
     }
 
-    ByteWriter bw(buffers.response_buf, kResponseBufferBytes);
+    ByteWriter bw(resp_buf, resp_cap);
     bool ok = bw.try_append_fmt("{\"count\":%zu,\"max_model_len\":%u,\"tokens\":[", tok_count, config.context_tokens_max);
     for (size_t i = 0; i < tok_count && ok; ++i) {
         if (i > 0) ok = ok && bw.try_append_byte(',');
-        ok = ok && bw.try_append_fmt("%d", buffers.prompt_tokens[i]);
+        ok = ok && bw.try_append_fmt("%d", tok_buffers.prompt_tokens[i]);
     }
     ok = ok && bw.try_append_slice("]}");
+    tlk.unlock();
     if (!ok) {
-        send_error_json(fd, 500, "Tokenize response exceeded buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
+        send_error_json(fd, 500, "Tokenize response exceeded buffer", "server_error", resp_buf, resp_cap);
         return;
     }
     send_json_response(fd, 200, bw.slice());
 }
 
 void handle_detokenize(
-    int fd, std::string_view body, const Tokenizer& tokenizer, ServerBuffers& buffers) {
+    int fd, std::string_view body, const Tokenizer& tokenizer, ServerBuffers& tok_buffers, char* resp_buf, size_t resp_cap) {
     size_t pos = 0;
     skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != '{') {
-        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
+        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", resp_buf, resp_cap);
         return;
     }
     ++pos;
 
+    std::unique_lock<std::mutex> tlk(g_tok_mutex);
     size_t tok_count = 0;
     bool has_tokens = false;
     char key_buf[128];
@@ -2464,7 +2471,7 @@ void handle_detokenize(
                 if (body[pos] == ']') { ++pos; break; }
                 int64_t tid = 0;
                 if (parse_json_i64_opt(body, pos, &tid) && tid >= 0 && tid < VOCAB_UNPADDED) {
-                    if (tok_count < kPromptTokensMax) buffers.prompt_tokens[tok_count++] = static_cast<int32_t>(tid);
+                    if (tok_count < kPromptTokensMax) tok_buffers.prompt_tokens[tok_count++] = static_cast<int32_t>(tid);
                 }
                 skip_ws(body, pos);
                 if (pos < body.size() && body[pos] == ',') ++pos;
@@ -2477,26 +2484,29 @@ void handle_detokenize(
     }
 
     if (!has_tokens) {
-        send_error_json(fd, 400, "Missing 'tokens' array", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
+        tlk.unlock();
+        send_error_json(fd, 400, "Missing 'tokens' array", "invalid_request_error", resp_buf, resp_cap);
         return;
     }
 
-    ByteWriter tw(buffers.render_buf, kPromptRenderBytes);
+    ByteWriter tw(tok_buffers.render_buf, kPromptRenderBytes);
     for (size_t i = 0; i < tok_count; ++i) {
-        const std::string_view piece = tokenizer.decode_token_bytes(buffers.prompt_tokens[i], false);
+        const std::string_view piece = tokenizer.decode_token_bytes(tok_buffers.prompt_tokens[i], false);
         if (!tw.try_append_slice(piece)) {
-            send_error_json(fd, 500, "Detokenize output exceeded buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
+            tlk.unlock();
+            send_error_json(fd, 500, "Detokenize output exceeded buffer", "server_error", resp_buf, resp_cap);
             return;
         }
     }
-    ByteWriter bw(buffers.response_buf, kResponseBufferBytes);
+    ByteWriter bw(resp_buf, resp_cap);
     bool ok = bw.try_append_slice("{\"prompt\":");
     ok = ok && bw.try_append_json_escaped(tw.slice());
     ok = ok && bw.try_append_slice(",\"content\":");
     ok = ok && bw.try_append_json_escaped(tw.slice());
     ok = ok && bw.try_append_byte('}');
+    tlk.unlock();
     if (!ok) {
-        send_error_json(fd, 500, "Detokenize response exceeded buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
+        send_error_json(fd, 500, "Detokenize response exceeded buffer", "server_error", resp_buf, resp_cap);
         return;
     }
     send_json_response(fd, 200, bw.slice());
@@ -2886,6 +2896,7 @@ struct ConnSlot {
     char* sse_buf = nullptr;
     int32_t* gen_tokens = nullptr;
     bool in_use = false;
+    std::atomic<int> client_fd{-1};
 
     void init() {
         request_buf = alloc_host_zeroed<char>(kRequestBufferBytes);
@@ -2913,7 +2924,6 @@ struct ConnSlot {
 };
 
 std::mutex g_engine_mutex;
-std::mutex g_tok_mutex;
 std::atomic<bool> g_engine_busy{false};
 std::atomic<int> g_engine_active{0};
 std::atomic<int> g_engine_waiting{0};
@@ -2923,7 +2933,8 @@ struct BatchJob {
     static constexpr uint32_t kRingCap = 1024;
     static constexpr uint32_t kRingMask = kRingCap - 1;
 
-    std::vector<int32_t> prompt;
+    const int32_t* prompt_ptr = nullptr;
+    size_t prompt_len = 0;
     uint32_t max_new_tokens = 1;
     uint32_t req_mtp = 0;
     int adapter = -1;
@@ -2940,13 +2951,18 @@ struct BatchJob {
     bool done = false;
     std::atomic<bool> cancelled{false};
 
-    void push_token(int32_t tok) {
+    bool push_token(int32_t tok) {
         std::unique_lock<std::mutex> lk(mu);
         if (tail - head < kRingCap) {
             ring[tail & kRingMask] = tok;
             ++tail;
+            cv.notify_one();
+            return true;
         }
+        // Backpressure overflow: cancel instead of silently dropping tokens.
+        cancelled.store(true, std::memory_order_release);
         cv.notify_one();
+        return false;
     }
 
     void mark_done() {
@@ -2998,6 +3014,12 @@ struct ContinuousScheduler {
         {
             std::lock_guard<std::mutex> lk(mu);
             stop_flag = true;
+            for (BatchJob* j : pending) {
+                j->cancelled.store(true, std::memory_order_release);
+                j->mark_done();
+            }
+            pending.clear();
+            g_sched_waiting.store(0, std::memory_order_relaxed);
             cv.notify_all();
             excl_cv.notify_all();
         }
@@ -3025,13 +3047,15 @@ struct ContinuousScheduler {
     }
 
     GenerateStats run_batched(
+        int client_fd,
         const int32_t* prompt_ptr, size_t prompt_len,
         uint32_t max_new_tokens, uint32_t req_mtp,
         const SampleParams& sp,
         int32_t* out_tokens, size_t out_cap,
         TokenCallbackFn on_token, void* cb_ctx) {
         BatchJob job{};
-        job.prompt.assign(prompt_ptr, prompt_ptr + prompt_len);
+        job.prompt_ptr = prompt_ptr;
+        job.prompt_len = prompt_len;
         job.max_new_tokens = max_new_tokens;
         job.req_mtp = req_mtp;
         job.adapter = t_req_adapter;
@@ -3040,6 +3064,10 @@ struct ContinuousScheduler {
 
         {
             std::lock_guard<std::mutex> lk(mu);
+            if (stop_flag || g_stop_requested.load(std::memory_order_acquire)) {
+                job.mark_done();
+                return job.stats;
+            }
             pending.push_back(&job);
             g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
             cv.notify_one();
@@ -3053,12 +3081,24 @@ struct ContinuousScheduler {
             bool is_done = false;
             {
                 std::unique_lock<std::mutex> lk(job.mu);
-                job.cv.wait(lk, [&] { return job.head < job.tail || job.done; });
+                job.cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return job.head < job.tail || job.done; });
                 while (job.head < job.tail && n_pop < 64) {
                     local_buf[n_pop++] = job.ring[job.head & BatchJob::kRingMask];
                     ++job.head;
                 }
                 is_done = job.done && (job.head == job.tail);
+            }
+            if (!stop_cb && !is_done) {
+                if (g_stop_requested.load(std::memory_order_acquire)) {
+                    stop_cb = true;
+                    job.cancelled.store(true, std::memory_order_release);
+                } else if (client_fd >= 0) {
+                    pollfd pfd{client_fd, POLLRDHUP | POLLERR, 0};
+                    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLERR | POLLHUP | POLLNVAL))) {
+                        stop_cb = true;
+                        job.cancelled.store(true, std::memory_order_release);
+                    }
+                }
             }
             for (uint32_t i = 0; i < n_pop; ++i) {
                 const int32_t tok = local_buf[i];
@@ -3117,7 +3157,15 @@ struct ContinuousScheduler {
                 g_engine_busy.store(active_cnt > 0 || exclusive_active, std::memory_order_relaxed);
                 g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
 
-                if (stop_flag && active_cnt == 0 && pending.empty()) break;
+                if (stop_flag) {
+                    for (BatchJob* j : pending) {
+                        j->cancelled.store(true, std::memory_order_release);
+                        j->mark_done();
+                    }
+                    pending.clear();
+                    g_sched_waiting.store(0, std::memory_order_relaxed);
+                    if (active_cnt == 0 && !exclusive_active) break;
+                }
 
                 // Fairness: after an exclusive turn finishes while batched requests are queued,
                 // admit one batch before granting the next exclusive waiter so back-to-back
@@ -3131,7 +3179,7 @@ struct ContinuousScheduler {
                     exclusive_active = true;
                     g_engine_busy.store(true, std::memory_order_relaxed);
                     excl_cv.notify_all();
-                    cv.wait(lk, [&] { return !exclusive_active || stop_flag; });
+                    cv.wait(lk, [&] { return !exclusive_active; });
                     prefer_pending = !pending.empty();
                     continue;
                 }
@@ -3157,7 +3205,7 @@ struct ContinuousScheduler {
                 }
 
                 // Admit queued requests into free slots (when no exclusive waiter is draining, or once on fairness yield)
-                if (exclusive_waiters == 0 || yield_to_pending) {
+                if (!stop_flag && (exclusive_waiters == 0 || yield_to_pending)) {
                     if (yield_to_pending) prefer_pending = false;
                     while (!pending.empty()) {
                         int free_s = -1;
@@ -3166,11 +3214,13 @@ struct ContinuousScheduler {
                         }
                         if (free_s < 0) break;
                         BatchJob* next_job = pending.front();
-                        const uint32_t p_len = static_cast<uint32_t>(next_job->prompt.size());
-                        if (!engine->kv_pool.can_fit(free_s, p_len + 256u)) {
+                        const uint32_t p_len = static_cast<uint32_t>(next_job->prompt_len);
+                        const uint32_t desired_kv = std::min<uint32_t>(p_len + 256u, engine->context_tokens_max);
+                        const uint32_t min_kv = std::min<uint32_t>(p_len + 16u, engine->context_tokens_max);
+                        if (!engine->kv_pool.can_fit(free_s, desired_kv)) {
                             // Wait for active slots to free pages (unless no slots active -> admit anyway if fits ctx)
                             if (active_cnt > 0) break;
-                            if (!engine->kv_pool.can_fit(free_s, p_len + 16u)) {
+                            if (!engine->kv_pool.can_fit(free_s, min_kv)) {
                                 pending.erase(pending.begin());
                                 g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
                                 next_job->mark_done();
@@ -3183,6 +3233,12 @@ struct ContinuousScheduler {
 
                         if (free_s == 0 || active_cnt > 0) drop_slot0_adaptive();
                         engine->reset_slot(free_s);
+                        // Reserve KV pages immediately at admission so subsequent admissions see updated free_count.
+                        if (!engine->ensure_slot_kv(free_s, min_kv)) {
+                            next_job->mark_done();
+                            lk.lock();
+                            continue;
+                        }
                         engine->set_slot_adapter(free_s, next_job->adapter);
                         ActiveSlot& sl = slots[free_s];
                         sl.in_use = true;
@@ -3203,9 +3259,9 @@ struct ContinuousScheduler {
                 }
             }
 
-            // Reap cancelled slots
+            // Reap cancelled slots (and all active slots on stop_flag)
             for (uint32_t s = 0; s < max_slots; ++s) {
-                if (slots[s].in_use && slots[s].job->cancelled.load(std::memory_order_acquire)) {
+                if (slots[s].in_use && (stop_flag || slots[s].job->cancelled.load(std::memory_order_acquire))) {
                     if (s == 0) drop_slot0_adaptive();
                     finish_slot(static_cast<int>(s));
                 }
@@ -3239,7 +3295,7 @@ struct ContinuousScheduler {
                     const int s = prefill_slots[pi];
                     ActiveSlot& sl = slots[s];
                     BatchJob* job = sl.job;
-                    const uint32_t p_len = static_cast<uint32_t>(job->prompt.size());
+                    const uint32_t p_len = static_cast<uint32_t>(job->prompt_len);
                     const uint32_t rem = p_len - sl.prefill_done;
                     const uint32_t avail = chunk_budget - used_toks;
                     uint32_t chunk = std::min(rem, avail);
@@ -3248,7 +3304,7 @@ struct ContinuousScheduler {
                     const bool is_final = (sl.prefill_done + chunk == p_len);
                     pf_chunks[n_pf++] = {
                         s,
-                        job->prompt.data() + sl.prefill_done,
+                        job->prompt_ptr + sl.prefill_done,
                         sl.prefill_done,
                         chunk,
                         is_final,
@@ -3264,7 +3320,7 @@ struct ContinuousScheduler {
                         const int s = pf_chunks[ci].slot_id;
                         ActiveSlot& sl = slots[s];
                         BatchJob* job = sl.job;
-                        const uint32_t p_len = static_cast<uint32_t>(job->prompt.size());
+                        const uint32_t p_len = static_cast<uint32_t>(job->prompt_len);
                         sl.prefill_done += pf_chunks[ci].chunk_len;
                         if (pf_chunks[ci].is_final) {
                             const int32_t first_tok = pf_first_toks[ci];
@@ -3276,14 +3332,14 @@ struct ContinuousScheduler {
                             job->t_decode_start = clock_monotonic_ns();
                             job->stats.generated_tokens = 1;
                             job->stats.last_token_id = first_tok;
-                            job->push_token(first_tok);
+                            const bool pushed = job->push_token(first_tok);
                             if (s == 0 && engine->use_prompt_lookup) {
                                 sl.lookup.reset();
                                 const size_t seed_st = (p_len > PromptLookupIndex::kHistCap) ? (p_len - PromptLookupIndex::kHistCap) : 0;
-                                for (size_t pi = seed_st; pi < p_len; ++pi) sl.lookup.push(job->prompt[pi]);
+                                for (size_t pi = seed_st; pi < p_len; ++pi) sl.lookup.push(job->prompt_ptr[pi]);
                                 sl.lookup.push(first_tok);
                             }
-                            if (first_tok == EOS_TOKEN || sl.generated >= job->max_new_tokens ||
+                            if (!pushed || first_tok == EOS_TOKEN || sl.generated >= job->max_new_tokens ||
                                 static_cast<uint32_t>(sl.pos) >= engine->context_tokens_max) {
                                 finish_slot(s);
                             }
@@ -3314,7 +3370,7 @@ struct ContinuousScheduler {
                                           config->mtp_ramp.drafts_by_c[1] == static_cast<uint32_t>(MTP_MAX_DRAFTS) &&
                                           engine->use_graphs && engine->spec_threshold > 0.0f &&
                                           static_cast<uint32_t>(sl.pos) + MTP_BLOCK_SIZE <= engine->context_tokens_max &&
-                                          engine->kv_pool.can_fit(0, static_cast<uint32_t>(sl.pos) + MTP_BLOCK_SIZE + 8u);
+                                          engine->kv_pool.can_fit(0, std::min<uint32_t>(static_cast<uint32_t>(sl.pos) + MTP_BLOCK_SIZE + 8u, engine->context_tokens_max));
                 if (can_adaptive) {
                     const SingleAdaptiveStepOut out = engine->step_single_adaptive_slot0(
                         sl.pos, sl.anchor, max_rem, job->sample,
@@ -3333,8 +3389,7 @@ struct ContinuousScheduler {
                         sl.generated += 1;
                         job->stats.generated_tokens = sl.generated;
                         job->stats.last_token_id = tok;
-                        job->push_token(tok);
-                        if (tok == EOS_TOKEN || sl.generated >= job->max_new_tokens) { done_now = true; break; }
+                        if (!job->push_token(tok) || tok == EOS_TOKEN || sl.generated >= job->max_new_tokens) { done_now = true; break; }
                     }
                     if (done_now || job->cancelled.load(std::memory_order_acquire) ||
                         static_cast<uint32_t>(sl.pos) >= engine->context_tokens_max) {
@@ -3353,6 +3408,14 @@ struct ContinuousScheduler {
             BatchSlotStepIn step_in[MAX_BATCH_SLOTS]{};
             BatchSlotStepOut step_out[MAX_BATCH_SLOTS]{};
             bool any_k = false;
+            uint32_t reserved_in_step = 0;
+            auto slot_delta_pages = [&](int slot_id, uint32_t needed_tokens) -> uint32_t {
+                const uint32_t clamped = std::min<uint32_t>(needed_tokens, engine->context_tokens_max);
+                const uint32_t np = engine->kv_pool.needed_pages_for(clamped);
+                if (np > static_cast<uint32_t>(MAX_KV_PAGES)) return UINT32_MAX;
+                const uint32_t cur = engine->kv_pool.slot_num_pages[slot_id];
+                return (np > cur) ? (np - cur) : 0u;
+            };
             for (int si = 0; si < num_decode; ++si) {
                 const int s = decode_slots[si];
                 ActiveSlot& sl = slots[s];
@@ -3361,15 +3424,19 @@ struct ContinuousScheduler {
                 const uint32_t rem_ctx = (static_cast<uint32_t>(sl.pos) < engine->context_tokens_max)
                                              ? (engine->context_tokens_max - static_cast<uint32_t>(sl.pos))
                                              : 0u;
+                const uint32_t avail_free = (engine->kv_pool.free_count >= reserved_in_step)
+                                                ? (engine->kv_pool.free_count - reserved_in_step)
+                                                : 0u;
                 uint32_t k = 0;
                 if (target_k > 0 && sl.ds_valid && job->req_mtp > 0 && rem_gen > 1 && rem_ctx > 1 && draft_budget > 0) {
                     k = std::min({target_k, job->req_mtp, rem_gen - 1u, rem_ctx - 1u, draft_budget});
-                    while (k > 0 && !engine->kv_pool.can_fit(s, static_cast<uint32_t>(sl.pos) + 1u + k + 8u)) --k;
+                    while (k > 0 && slot_delta_pages(s, static_cast<uint32_t>(sl.pos) + 1u + k + 8u) > avail_free) --k;
                     draft_budget -= k;
                 }
                 if (k > 0) any_k = true;
-                // Check KV page room for at least 1 token
-                if (!engine->kv_pool.can_fit(s, static_cast<uint32_t>(sl.pos) + 1u + k + 8u)) {
+                // Check KV page room for at least 1 token against remaining free pages after earlier accepted slots
+                const uint32_t need_pages = slot_delta_pages(s, static_cast<uint32_t>(sl.pos) + 1u + k + 8u);
+                if (need_pages > avail_free) {
                     // Out of KV pool pages for this sequence -> terminate cleanly as length limit
                     finish_slot(s);
                     // Compact remaining decode_slots
@@ -3378,6 +3445,7 @@ struct ContinuousScheduler {
                     --si;
                     continue;
                 }
+                reserved_in_step += need_pages;
                 step_in[si] = {s, sl.pos, sl.anchor, k, sl.ds_valid, job->sample};
             }
             if (num_decode == 0) continue;
@@ -3405,8 +3473,7 @@ struct ContinuousScheduler {
                     sl.generated += 1;
                     job->stats.generated_tokens = sl.generated;
                     job->stats.last_token_id = tok;
-                    job->push_token(tok);
-                    if (tok == EOS_TOKEN || sl.generated >= job->max_new_tokens) { done_now = true; break; }
+                    if (!job->push_token(tok) || tok == EOS_TOKEN || sl.generated >= job->max_new_tokens) { done_now = true; break; }
                 }
                 if (done_now || job->cancelled.load(std::memory_order_acquire) ||
                     static_cast<uint32_t>(sl.pos) >= engine->context_tokens_max) {
@@ -3432,8 +3499,8 @@ struct EngineLock {
     }
     ~EngineLock() {
         if (g_engine_ptr) g_engine_ptr->set_slot_adapter(0, -1);
-        g_scheduler.release_exclusive();
         g_engine_busy.store(false, std::memory_order_relaxed);
+        g_scheduler.release_exclusive();
     }
 };
 
@@ -3565,7 +3632,9 @@ void handle_chat_completions_batched(
             return;
         }
     }
-    const bool has_images_hint = contains_ignore_case(messages_json, "image_url");
+    const bool has_images_hint = contains_ignore_case(messages_json, "image_url") ||
+                                 contains_ignore_case(messages_json, "\"image\"") ||
+                                 contains_ignore_case(messages_json, "\"input_image\"");
     if (json_constrained || has_images_hint || (config.constrain_tool_calls && tools_json.size() > 2)) {
         EngineLock engine_lock;
         handle_chat_completions(fd, body, engine, tokenizer, config, shared_buffers, prng_state);
@@ -3586,19 +3655,28 @@ void handle_chat_completions_batched(
     uint64_t local_prng = next_prng_seed(prng_state);
     if (!has_seed) req_seed = local_prng;
     {
-        std::lock_guard<std::mutex> tlk(g_tok_mutex);
+        std::unique_lock<std::mutex> tlk(g_tok_mutex);
         RequestImages req_images{};
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
             tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, batched_tok_buffers, req_images);
         if (enc.image_error) {
+            tlk.unlock();
             send_error_json(fd, 400, "Failed to fetch or decode image input", "invalid_request_error", slot.small_buf, kSmallBufBytes);
             return;
         }
+        if (req_images.count > 0) {
+            tlk.unlock();
+            EngineLock engine_lock;
+            handle_chat_completions(fd, body, engine, tokenizer, config, shared_buffers, prng_state);
+            return;
+        }
         if (enc.overflow) {
+            tlk.unlock();
             send_error_json(fd, 413, "Rendered prompt exceeds static buffer or max_context", "invalid_request_error", slot.small_buf, kSmallBufBytes);
             return;
         }
         if (enc.prompt_len == 0 || enc.prompt_len >= config.context_tokens_max) {
+            tlk.unlock();
             send_error_json(fd, 400, "Prompt empty or exceeds max_context", "invalid_request_error", slot.small_buf, kSmallBufBytes);
             return;
         }
@@ -3665,7 +3743,7 @@ void handle_chat_completions_batched(
         } ctx{&parser, &stops, &loop_guard};
 
         const GenerateStats stats = g_scheduler.run_batched(
-            local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
+            fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
             sp, slot.gen_tokens, gen_limit, NonStreamCtx::on_token, &ctx);
 
         const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
@@ -3692,6 +3770,23 @@ void handle_chat_completions_batched(
         if (parser.reasoning_writer.length > 0) {
             ok = ok && bw.try_append_slice(",\"reasoning_content\":");
             ok = ok && bw.try_append_json_escaped(parser.reasoning_writer.slice());
+        }
+        if (parser.tool_call_count > 0) {
+            ok = ok && bw.try_append_slice(",\"tool_calls\":[");
+            for (size_t ti = 0; ti < parser.tool_call_count && ok; ++ti) {
+                if (ti > 0) ok = ok && bw.try_append_byte(',');
+                const ToolCallRecord& tc = parser.tool_calls[ti];
+                std::string_view tname(parser.tool_store_writer.buffer + tc.name_offset, tc.name_len);
+                std::string_view targs(parser.tool_store_writer.buffer + tc.args_offset, tc.args_len);
+                ok = ok && bw.try_append_slice("{\"id\":\"call_");
+                ok = ok && bw.try_append_slice(std::string_view(tc.id_hex, sizeof(tc.id_hex)));
+                ok = ok && bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
+                ok = ok && bw.try_append_json_escaped(tname);
+                ok = ok && bw.try_append_slice(",\"arguments\":");
+                ok = ok && bw.try_append_json_escaped(targs);
+                ok = ok && bw.try_append_slice("}}");
+            }
+            ok = ok && bw.try_append_byte(']');
         }
         ok = ok && bw.try_append_slice("},\"finish_reason\":");
         ok = ok && bw.try_append_json_escaped(finish_reason);
@@ -3777,7 +3872,7 @@ void handle_chat_completions_batched(
     } sctx{fd, frame_prefix, &parser, &stops, &loop_guard};
 
     const GenerateStats stats = g_scheduler.run_batched(
-        local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
+        fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
         sp, slot.gen_tokens, gen_limit, StreamCtx::on_token, &sctx);
     if (!sctx.conn_ok) return;
 
@@ -4081,14 +4176,12 @@ void handle_connection(
     }
 
     if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/v1/tokenize")) {
-        EngineLock engine_lock;
-        handle_tokenize(fd, req.body, tokenizer, config, buffers);
+        handle_tokenize(fd, req.body, tokenizer, config, batched_tok_buffers, slot.response_buf, kConnResponseBytes);
         return;
     }
 
     if (req.method == "POST" && (req.path == "/detokenize" || req.path == "/v1/detokenize")) {
-        EngineLock engine_lock;
-        handle_detokenize(fd, req.body, tokenizer, buffers);
+        handle_detokenize(fd, req.body, tokenizer, batched_tok_buffers, slot.response_buf, kConnResponseBytes);
         return;
     }
 
@@ -4314,9 +4407,11 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
                 continue;
             }
             const bool on_semif = (pfds[i].fd == semif_fd);
+            slot->client_fd.store(client_fd, std::memory_order_release);
             active_conns.fetch_add(1, std::memory_order_acq_rel);
             std::thread([&, client_fd, slot, on_semif] {
                 handle_connection(client_fd, engine, tokenizer, config, buffers, batched_tok_buffers, *slot, prng_state, on_semif);
+                slot->client_fd.store(-1, std::memory_order_release);
                 ::close(client_fd);
                 {
                     std::lock_guard<std::mutex> g(slots_mu);
@@ -4327,16 +4422,22 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
         }
     }
 
-    // Let in-flight connections finish (they reference the buffers below); give up after 30 s.
-    for (int w = 0; w < 300 && active_conns.load(std::memory_order_acquire) > 0; ++w) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Wake any blocked client I/O and wait cleanly for all active connection threads to finish
+    // before stopping the scheduler or freeing stack-local buffers (no shutdown UAF).
+    {
+        std::lock_guard<std::mutex> g(slots_mu);
+        for (auto& sl : slots) {
+            const int cfd = sl.client_fd.load(std::memory_order_acquire);
+            if (cfd >= 0) (void)::shutdown(cfd, SHUT_RDWR);
+        }
+    }
+    while (active_conns.load(std::memory_order_acquire) > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     g_scheduler.stop();
-    if (active_conns.load(std::memory_order_acquire) == 0) {
-        buffers.deinit();
-        batched_tok_buffers.deinit();
-        for (auto& sl : slots) sl.deinit();
-    }
+    buffers.deinit();
+    batched_tok_buffers.deinit();
+    for (auto& sl : slots) sl.deinit();
     int rem_fd = g_listen_fd.exchange(-1, std::memory_order_acq_rel);
     if (rem_fd >= 0) ::close(rem_fd);
     int rem_sfd = g_semif_fd.exchange(-1, std::memory_order_acq_rel);

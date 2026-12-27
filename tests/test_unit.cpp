@@ -5,6 +5,7 @@
 #include "json_constraint.hpp"
 #include "kv_d4_lattice.cuh"
 #include "kv_qbox.cuh"
+#include "lora.cpp"
 #include "tiger.hpp"
 #include "tokenizer.hpp"
 #include "vram_arena.hpp"
@@ -442,7 +443,9 @@ static void test_persistent_session_atomic_and_fail_closed() {
     std::snprintf(meta.model_id, sizeof(meta.model_id), "%s", "Inkling-2-Mini.sha256x64m-deadbeef.nvfp4");
 
     uint8_t saved_sha[32]{};
-    SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tokens.data(), kv_data.data(), ckpt_ptrs, saved_sha));
+    std::string saved_data_path;
+    SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tokens.data(), kv_data.data(), ckpt_ptrs, saved_sha, &saved_data_path));
+    SQUID_ASSERT(!saved_data_path.empty());
 
     const squid::SessionAdapterIdentity loaded_alpha{ "lora_alpha", fp_alpha, 42 };
     squid::SessionExpectedMeta expected{};
@@ -587,7 +590,7 @@ static void test_persistent_session_atomic_and_fail_closed() {
     }
 
     // 6. Fail-closed on data file bitflip corruption
-    const std::string data_path = std::string(sess_dir) + "/session_0.data";
+    const std::string data_path = saved_data_path;
     const std::string manifest_path = std::string(sess_dir) + "/session_0.manifest";
     {
         const int fd = ::open(data_path.c_str(), O_RDWR);
@@ -1469,6 +1472,208 @@ static void test_qbox_all_nan_clamping_and_balanced_splitk() {
     }
 }
 
+static void test_wait_slot_after_fallback() {
+    char tmp_path[128];
+    std::snprintf(tmp_path, sizeof(tmp_path), "/tmp/squid_wait_slot_test_%ld.bin", static_cast<long>(::getpid()));
+
+    squid::DirectIoRing ring;
+    SQUID_ASSERT(ring.init(true));
+
+    squid::DirectIoFile f;
+    SQUID_ASSERT(f.open(tmp_path, false, true, false, 0600));
+    std::vector<uint8_t> payload(8192, 0x5A);
+    SQUID_ASSERT(ring.pwrite_exact(f, payload.data(), payload.size(), 0));
+    f.close();
+
+    SQUID_ASSERT(f.open(tmp_path, true, false, false, 0600));
+    squid::DirectIoAsyncRead op{};
+    SQUID_ASSERT(ring.begin_read(f, 0U, 0ULL, 4096U, &op));
+    // Simulate a second begin_read() failing enter_ring() and calling reset_ring_to_fallback()
+    // while ops[0] was submitted via io_uring.
+    op.used_uring = true;
+    ring.force_fallback_for_test();
+    SQUID_ASSERT(!ring.iouring_active());
+
+    std::vector<uint8_t> out(4096, 0);
+    // Must return false immediately instead of spinning forever in wait_slot().
+    SQUID_ASSERT(!ring.finish_read(f, op, out.data()));
+
+    f.close();
+    ring.deinit();
+    (void)::unlink(tmp_path);
+}
+
+static void test_save_session_atomic_generation_crash_safety() {
+    char sess_dir[128];
+    std::snprintf(sess_dir, sizeof(sess_dir), "/tmp/squid_sess_gen_%ld", static_cast<long>(::getpid()));
+    (void)::mkdir(sess_dir, 0700);
+
+    squid::DirectIoRing ring;
+    SQUID_ASSERT(ring.init(true));
+
+    constexpr uint32_t num_tokens = 1024;
+    constexpr size_t kv_bytes = 65536;
+    constexpr size_t ckpt_bytes = 4096;
+    std::vector<int32_t> tok1(num_tokens, 11);
+    std::vector<int32_t> tok2(num_tokens, 22);
+    std::vector<uint8_t> kv1(kv_bytes, 0x11);
+    std::vector<uint8_t> kv2(kv_bytes, 0x22);
+    std::vector<uint8_t> ckpt1(ckpt_bytes, 0x33);
+    std::vector<uint8_t> ckpt2(ckpt_bytes, 0x44);
+    const uint8_t* ckpt_ptrs1[squid::kSessionCheckpointSlots] = {ckpt1.data(), nullptr, nullptr, nullptr};
+    const uint8_t* ckpt_ptrs2[squid::kSessionCheckpointSlots] = {ckpt2.data(), nullptr, nullptr, nullptr};
+
+    squid::SessionManifest meta{};
+    meta.kv_format = static_cast<uint8_t>(squid::KVFormat::FP8);
+    meta.use_mtp = 1;
+    meta.has_dspark = 1;
+    meta.has_adapter = 0;
+    meta.num_tokens = num_tokens;
+    meta.global_kv_bytes = kv_bytes;
+    meta.local_state_bytes = ckpt_bytes;
+    meta.checkpoint_valid[0] = 1;
+    meta.checkpoint_pos[0] = 512;
+    std::snprintf(meta.model_id, sizeof(meta.model_id), "%s", "Inkling-2-Mini.sha256x64m-gen-test.nvfp4");
+
+    squid::SessionExpectedMeta expected{};
+    expected.kv_format = meta.kv_format;
+    expected.model_id = meta.model_id;
+    expected.has_dspark = true;
+    expected.local_state_bytes = ckpt_bytes;
+    expected.context_tokens_max = 65536;
+    expected.min_tokens = 1024;
+
+    // 1. Save generation 1
+    std::string gen1_path;
+    SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tok1.data(), kv1.data(), ckpt_ptrs1, nullptr, &gen1_path));
+    SQUID_ASSERT(gen1_path == std::string(sess_dir) + "/session_0_1.data");
+
+    // 2. Simulate crash after writing generation 2 data file BEFORE manifest rename:
+    //    generation 1 manifest + data file must remain completely intact and loadable.
+    const std::string crash_orphan = std::string(sess_dir) + "/session_0_2.data";
+    {
+        const int fd = ::open(crash_orphan.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        SQUID_ASSERT(fd >= 0);
+        SQUID_ASSERT(::write(fd, kv2.data(), kv2.size()) == static_cast<ssize_t>(kv2.size()));
+        ::close(fd);
+    }
+    {
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(loaded.data_generation == 1ULL);
+        SQUID_ASSERT(lt == tok1);
+        std::vector<uint8_t> got_kv(kv_bytes, 0);
+        SQUID_ASSERT(ring.pread_exact(df, got_kv.data(), kv_bytes, 0));
+        SQUID_ASSERT(got_kv == kv1);
+        df.close();
+    }
+
+    // 3. Real atomic overwrite to generation 2: commits gen 2 and unlinks superseded gen 1 data file.
+    std::string gen2_path;
+    SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tok2.data(), kv2.data(), ckpt_ptrs2, nullptr, &gen2_path));
+    SQUID_ASSERT(gen2_path == std::string(sess_dir) + "/session_0_2.data");
+    struct stat st{};
+    SQUID_ASSERT(::stat(gen1_path.c_str(), &st) != 0); // gen 1 data file was unlinked
+    SQUID_ASSERT(::stat(gen2_path.c_str(), &st) == 0); // gen 2 data file exists
+
+    {
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(loaded.data_generation == 2ULL);
+        SQUID_ASSERT(lt == tok2);
+        std::vector<uint8_t> got_kv(kv_bytes, 0);
+        SQUID_ASSERT(ring.pread_exact(df, got_kv.data(), kv_bytes, 0));
+        SQUID_ASSERT(got_kv == kv2);
+        df.close();
+    }
+
+    SQUID_ASSERT(squid::remove_session_files(sess_dir, 0));
+    SQUID_ASSERT(::stat(gen2_path.c_str(), &st) != 0);
+    ring.deinit();
+    (void)::rmdir(sess_dir);
+}
+
+static void test_lora_read_adapter_overflow_and_nan() {
+    char dir[128];
+    std::snprintf(dir, sizeof(dir), "/tmp/squid_lora_test_%ld", static_cast<long>(::getpid()));
+    (void)::mkdir(dir, 0700);
+
+    auto write_all_file = [](const std::string& path, const void* data, size_t len) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        SQUID_ASSERT(f != nullptr);
+        if (len > 0) SQUID_ASSERT(std::fwrite(data, 1, len, f) == len);
+        std::fclose(f);
+    };
+
+    const std::string cfg = R"({"peft_type":"LORA","r":8,"lora_alpha":16})";
+    write_all_file(std::string(dir) + "/adapter_config.json", cfg.data(), cfg.size());
+
+    auto write_safetensors = [&](const std::string& hdr_json, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> buf(8 + hdr_json.size() + body.size());
+        const uint64_t hlen = hdr_json.size();
+        std::memcpy(buf.data(), &hlen, 8);
+        std::memcpy(buf.data() + 8, hdr_json.data(), hdr_json.size());
+        if (!body.empty()) std::memcpy(buf.data() + 8 + hdr_json.size(), body.data(), body.size());
+        write_all_file(std::string(dir) + "/adapter_model.safetensors", buf.data(), buf.size());
+    };
+
+    // 1. Signed 64-bit multiplication overflow in shape[0] * shape[1] must fail cleanly.
+    {
+        const std::string hdr = R"({"base_model.model.layers.0.self_attn.k_proj.linear.lora_A.weight":{"dtype":"BF16","shape":[3037000500,3037000500],"data_offsets":[0,16]}})";
+        write_safetensors(hdr, std::vector<uint8_t>(16, 0));
+        squid::LoraAdapterData out;
+        std::string err;
+        SQUID_ASSERT(!squid::lora_read_adapter(dir, &out, &err));
+        SQUID_ASSERT(err.find("overflow") != std::string::npos);
+    }
+
+    // 2. Reversed data_offsets (offs[1] < offs[0]) must fail cleanly.
+    {
+        const std::string hdr = R"({"base_model.model.layers.0.self_attn.k_proj.linear.lora_A.weight":{"dtype":"BF16","shape":[8,2],"data_offsets":[32,0]}})";
+        write_safetensors(hdr, std::vector<uint8_t>(64, 0));
+        squid::LoraAdapterData out;
+        std::string err;
+        SQUID_ASSERT(!squid::lora_read_adapter(dir, &out, &err));
+        SQUID_ASSERT(err.find("out of range") != std::string::npos);
+    }
+
+    // 3. F32 NaN (0x7fffffff, 0x7f800001) must stay quiet NaN in BF16 (never wrap to -0.0 = 0x8000).
+    {
+        const size_t a_elems = static_cast<size_t>(8) * squid::HIDDEN;
+        const size_t b_elems = static_cast<size_t>(squid::KV_DIM) * 8;
+        const size_t a_bytes = a_elems * 4;
+        const size_t b_bytes = b_elems * 4;
+        char hdr_buf[512];
+        std::snprintf(hdr_buf, sizeof(hdr_buf),
+                      R"({"layers.0.self_attn.k_proj.linear.lora_A.weight":{"dtype":"F32","shape":[8,%d],"data_offsets":[0,%zu]},"layers.0.self_attn.k_proj.linear.lora_B.weight":{"dtype":"F32","shape":[%d,8],"data_offsets":[%zu,%zu]}})",
+                      squid::HIDDEN, a_bytes, squid::KV_DIM, a_bytes, a_bytes + b_bytes);
+        std::vector<uint8_t> body(a_bytes + b_bytes, 0);
+        const uint32_t vals[4] = {0x7fffffffu, 0x7f800001u, 0x7f800000u, 0x3f800000u};
+        std::memcpy(body.data(), vals, sizeof(vals));
+        write_safetensors(hdr_buf, body);
+
+        squid::LoraAdapterData out;
+        std::string err;
+        SQUID_ASSERT(squid::lora_read_adapter(dir, &out, &err));
+        SQUID_ASSERT(out.pairs.size() == 1);
+        const uint16_t* a_bf16 = out.pairs[0].a;
+        SQUID_ASSERT((a_bf16[0] & 0x7fffu) > 0x7f80u); // 0x7fffffff -> quiet NaN, not 0x8000 (-0.0)
+        SQUID_ASSERT((a_bf16[1] & 0x7fffu) > 0x7f80u); // 0x7f800001 -> quiet NaN, not Inf
+        SQUID_ASSERT(a_bf16[2] == 0x7f80u);            // +Inf preserved
+        SQUID_ASSERT(a_bf16[3] == 0x3f80u);            // 1.0f preserved
+    }
+
+    (void)::unlink((std::string(dir) + "/adapter_config.json").c_str());
+    (void)::unlink((std::string(dir) + "/adapter_model.safetensors").c_str());
+    (void)::rmdir(dir);
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
@@ -1481,6 +1686,9 @@ int main() {
     test_persistent_session_atomic_and_fail_closed();
     test_dspark_cap_byte_accounting();
     test_short_write_retry_and_dual_inflight_fallback();
+    test_wait_slot_after_fallback();
+    test_save_session_atomic_generation_crash_safety();
+    test_lora_read_adapter_overflow_and_nan();
     test_kv_d4_lattice_quantization();
     test_qbox_fp16_scale_ceil_and_ub_soundness();
     test_qbox_dual_channel_needle_recall();

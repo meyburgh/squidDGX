@@ -601,9 +601,12 @@ struct Engine {
     bool init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots = 1, uint32_t qbox_topk_in = 0);
     // Runtime arena bytes init() would allocate for this context/KV/slot configuration.
     static uint64_t runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0);
+    // LoRA arena bytes init_lora() would allocate for max_adapters of rank <= max_rank.
+    static uint64_t lora_vram_bytes_for(int max_adapters, int max_rank);
     // Largest context <= max_ctx (multiple of 4096 tokens, >= 4096) whose runtime arena fits in the
-    // device memory left after weights; 0 if even 4096 tokens does not fit.
-    static uint32_t fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0);
+    // device memory left after weights (minus any extra_reserve_bytes such as LoRA arena);
+    // 0 if even 4096 tokens does not fit.
+    static uint32_t fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0, uint64_t extra_reserve_bytes = 0);
     void deinit();
     void reset();
     void enable_prefix_cache(uint32_t parked_sessions = 3, std::string_view session_dir = "", std::string_view model_id = "");

@@ -129,6 +129,7 @@ public:
     uint64_t fixed_ops() const { return fixed_ops_; }
     uint64_t enter_calls() const { return enter_calls_; }
     void set_test_short_write_cap(uint32_t cap_bytes) { test_short_write_cap_ = cap_bytes; }
+    void force_fallback_for_test() { reset_ring_to_fallback(); }
 
 private:
     void reset_ring_to_fallback();
@@ -178,7 +179,7 @@ private:
 // Persistent ParkedSession manifest & atomic save / fail-closed reload
 // ============================================================================
 
-constexpr uint32_t kSessionManifestVersion = 2U;
+constexpr uint32_t kSessionManifestVersion = 3U;
 constexpr size_t kSessionCheckpointSlots = 4U;
 constexpr size_t kSessionModelIdBytes = 256U;
 constexpr size_t kSessionAdapterNameBytes = 136U;
@@ -192,6 +193,7 @@ struct SessionManifest {
     uint8_t has_adapter = 0;                        // 1 if computed under a LoRA adapter
     uint32_t num_tokens = 0;
     uint32_t checkpoint_count = kSessionCheckpointSlots;
+    uint64_t data_generation = 0;                   // monotonic generation tagging session_<slot>_<gen>.data
     uint64_t adapter_uid = 0;                       // informational process-local uid (not trusted across restarts)
     uint64_t global_kv_bytes = 0;
     uint64_t local_state_bytes = 0;
@@ -230,7 +232,8 @@ struct SessionExpectedMeta {
 // Computes manifest_sha256 over the manifest header (excluding manifest_sha256 itself) + tokens.
 void compute_session_manifest_sha256(const SessionManifest& m, const int32_t* tokens, uint8_t out[32]);
 
-// Atomically persists data + manifest for `slot` in `session_dir` (temp + fdatasync + rename + dir fsync).
+// Atomically persists data + manifest for `slot` in `session_dir` (generation-tagged data file +
+// fdatasync + atomic manifest rename commit point + dir fsync + unlink superseded data file).
 // Computes streaming SHA-256 of the data payload and embeds it in the manifest.
 bool save_session_atomic(
     DirectIoRing& ring,
@@ -240,7 +243,8 @@ bool save_session_atomic(
     const int32_t* tokens,
     const uint8_t* global_kv,
     const uint8_t* const* ckpt_ptrs,
-    uint8_t out_data_sha256[32] = nullptr);
+    uint8_t out_data_sha256[32] = nullptr,
+    std::string* out_data_path = nullptr);
 
 // Loads and verifies manifest + data file integrity for `slot` in `session_dir`.
 // Fails closed on any corruption, truncation, bad magic/version, kv_format/model_id/adapter_uid mismatch,

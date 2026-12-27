@@ -543,7 +543,7 @@ __device__ __forceinline__ void qbox_build_one_page_128(
         lo = fminf(lo, v);
         hi = fmaxf(hi, v);
     }
-    if (n_toks <= 0) { lo = 0.0f; hi = 0.0f; }
+    if (n_toks <= 0 || !(lo <= hi)) { lo = 0.0f; hi = 0.0f; }
 
     __shared__ float sm_amax[4];
     float wm = warp_max(fmaxf(fabsf(lo), fabsf(hi)));
@@ -575,8 +575,8 @@ __device__ __forceinline__ void qbox_build_one_page_128(
 // Shared Blackwell FP16 Tensor Core (m16n8k16 + ldmatrix.x4 / ldmatrix.x2.trans) Split-K Bulk Engine!
 // TILE_T = 32 (2 slices x 16 tokens): 17.4 KB SMEM (s_k + s_v together -> ONLY 2 syncs/tile, 4-5 blocks/SM!).
 // NM = 1 (THREADS=64) for Q_CNT <= 16 (B=1..5); NM = 2 (THREADS=128) for Q_CNT <= 32 (B=6..8, DSpark).
-// When `sel_pages != nullptr`, iterates over selected logical pages [p_start .. p_end) clamped to `t_end` (tail_start).
-template <int KV_FMT, int Q_CNT, int Q_STRIDE, int THREADS>
+// When `USE_QBOX && sel_pages != nullptr`, iterates over selected logical pages [p_start .. p_end) clamped to `t_end` (tail_start).
+template <int KV_FMT, int Q_CNT, int Q_STRIDE, int THREADS, bool USE_QBOX = false>
 __device__ __forceinline__ void run_tc_bulk_splitk(
     const float* __restrict__ q_base_ptr,
     const void* __restrict__ k_cache,
@@ -605,7 +605,10 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     float* s_d_out = split_buf + SPLIT_D_OFF;
     float* s_o_out = split_buf + SPLIT_O_OFF;
 
-    const bool empty_work = sel_pages ? (p_start >= p_end) : (t_start >= t_end);
+    bool empty_work = (t_start >= t_end);
+    if constexpr (USE_QBOX) {
+        if (sel_pages != nullptr) empty_work = (p_start >= p_end);
+    }
     if (empty_work) {
         if (tid < q_cnt_rt) {
             int gqa = tid % GQA_RATIO;
@@ -691,11 +694,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     int k_ld_col = (lane & 8);
     int v_ld_row = t_base + (lane & 15);
 
-    int seg_lo = sel_pages ? p_start : 0;
-    int seg_hi = sel_pages ? p_end : 1;
-    for (int seg = seg_lo; seg < seg_hi; ++seg) {
-        int cur_start = sel_pages ? (sel_pages[seg] << KV_PAGE_SHIFT) : t_start;
-        int cur_end   = sel_pages ? min(t_end, cur_start + KV_PAGE_SIZE) : t_end;
+    auto process_range = [&](int cur_start, int cur_end) {
         for (int t0 = cur_start; t0 < cur_end; t0 += 32) {
             int tile_len = min(32, cur_end - t0);
         // 1. Load K AND V together in one coalesced HBM burst (512 tasks: 32 tok x 16 sub)
@@ -800,6 +799,17 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
         }
         __syncthreads();
         }
+    };
+    if constexpr (USE_QBOX) {
+        int seg_lo = sel_pages ? p_start : 0;
+        int seg_hi = sel_pages ? p_end : 1;
+        for (int seg = seg_lo; seg < seg_hi; ++seg) {
+            int cur_start = sel_pages ? (sel_pages[seg] << KV_PAGE_SHIFT) : t_start;
+            int cur_end   = sel_pages ? min(t_end, cur_start + KV_PAGE_SIZE) : t_end;
+            process_range(cur_start, cur_end);
+        }
+    } else {
+        process_range(t_start, t_end);
     }
 
     // 4. Reduce the 2 token-slices per M-tile (all 16 queries at once in 16.4 KB SMEM!)

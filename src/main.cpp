@@ -272,7 +272,11 @@ int main(int argc, char** argv) {
             ctx = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
             ctx_explicit = true;
         } else if (arg == "--qbox-topk" && has_val()) {
-            qbox_topk = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
+            const unsigned long raw = std::strtoul(argv[++arg_i], nullptr, 10);
+            qbox_topk = squid::qbox_clamp_topk(
+                raw > static_cast<unsigned long>(squid::MAX_KV_PAGES)
+                    ? static_cast<uint32_t>(squid::MAX_KV_PAGES)
+                    : static_cast<uint32_t>(raw));
         } else if (arg == "--no-graph") { use_graphs = false; }
         else if (arg == "--no-prompt-lookup") { use_prompt_lookup = false; }
         else if (arg == "--raw") { raw_prompt = true; }

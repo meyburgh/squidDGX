@@ -1020,6 +1020,83 @@ static void test_qbox_sink_local_retention_and_vram_accounting() {
     SQUID_ASSERT(enabled_bytes == 8ULL * expected_per_visit + expected_sel + expected_cnt);
 }
 
+static void test_qbox_all_nan_clamping_and_balanced_splitk() {
+    // 1. All-NaN page packing must never produce inverted boxes (k_min > k_max) or non-finite scores
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> nan_keys(static_cast<size_t>(squid::KV_PAGE_SIZE) * squid::HEAD_DIM, qnan);
+    squid::KVPageBox nan_box{};
+    squid::qbox_pack_keys_page(nan_keys.data(), squid::KV_PAGE_SIZE, &nan_box);
+    const float nan_s = squid::fp16_bits_to_f32(nan_box.scale_bits);
+    SQUID_ASSERT(nan_s > 0.0f && std::isfinite(nan_s));
+    SQUID_ASSERT(nan_box.count == static_cast<uint16_t>(squid::KV_PAGE_SIZE));
+    for (int d = 0; d < squid::HEAD_DIM; ++d) {
+        SQUID_ASSERT(nan_box.k_min[d] <= nan_box.k_max[d]);
+        SQUID_ASSERT(nan_box.k_min[d] == 0 && nan_box.k_max[d] == 0);
+    }
+    float q_ones[squid::HEAD_DIM];
+    for (int d = 0; d < squid::HEAD_DIM; ++d) q_ones[d] = (d & 1) ? 1.0f : -1.0f;
+    float ub = 0.0f, mid = 0.0f;
+    squid::qbox_score_single_query(q_ones, nan_box, &ub, &mid);
+    SQUID_ASSERT(std::isfinite(ub) && std::isfinite(mid));
+    SQUID_ASSERT(ub == 0.0f && mid == 0.0f);
+
+    // Partial-NaN page (token 0 is NaN, token 1..255 finite): box must still bound all finite tokens
+    std::vector<float> partial_nan(static_cast<size_t>(squid::KV_PAGE_SIZE) * squid::HEAD_DIM, qnan);
+    for (int d = 0; d < squid::HEAD_DIM; ++d) {
+        partial_nan[static_cast<size_t>(1) * squid::HEAD_DIM + d] = -1.5f;
+        partial_nan[static_cast<size_t>(2) * squid::HEAD_DIM + d] =  2.25f;
+    }
+    squid::KVPageBox pbox{};
+    squid::qbox_pack_keys_page(partial_nan.data(), squid::KV_PAGE_SIZE, &pbox);
+    const float ps = squid::fp16_bits_to_f32(pbox.scale_bits);
+    SQUID_ASSERT(ps > 0.0f && std::isfinite(ps));
+    for (int d = 0; d < squid::HEAD_DIM; ++d) {
+        SQUID_ASSERT(pbox.k_min[d] <= pbox.k_max[d]);
+        SQUID_ASSERT(static_cast<float>(pbox.k_min[d]) * ps <= -1.5f);
+        SQUID_ASSERT(static_cast<float>(pbox.k_max[d]) * ps >=  2.25f);
+    }
+
+    // 2. qbox_topk clamping & uint32 wrap protection
+    SQUID_ASSERT(squid::qbox_clamp_topk(0u) == 0u);
+    SQUID_ASSERT(squid::qbox_clamp_topk(64u) == 64u);
+    SQUID_ASSERT(squid::qbox_clamp_topk(static_cast<uint32_t>(squid::MAX_KV_PAGES)) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+    SQUID_ASSERT(squid::qbox_clamp_topk(static_cast<uint32_t>(squid::MAX_KV_PAGES) + 100u) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+    SQUID_ASSERT(squid::qbox_clamp_topk(0x7FFFFFFFu) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+    SQUID_ASSERT(squid::qbox_clamp_topk(0xFFFFFFFDu) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+    SQUID_ASSERT(squid::qbox_clamp_topk(0xFFFFFFFFu) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+
+    SQUID_ASSERT(squid::qbox_sel_capacity(0u) == 0u);
+    SQUID_ASSERT(squid::qbox_sel_capacity(64u) == 67u);
+    SQUID_ASSERT(squid::qbox_sel_capacity(0xFFFFFFFDu) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+    SQUID_ASSERT(squid::qbox_sel_capacity(0xFFFFFFFFu) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+
+    // 3. Balanced split-K coverage: exact contiguous partition & max_load - min_load <= 1
+    const int active_cases[] = {1, 2, 7, 16, 32, 64};
+    const int sel_cases[] = {0, 1, 3, 19, 63, 64, 65, 67, 128, 131, 515, 4096};
+    for (int active_bulk : active_cases) {
+        for (int sel_cnt : sel_cases) {
+            int prev_end = 0;
+            int min_load = sel_cnt + 1;
+            int max_load = -1;
+            int non_empty = 0;
+            for (int split = 0; split < active_bulk; ++split) {
+                int p_start = -1, p_end = -1;
+                squid::qbox_balanced_split(split, active_bulk, sel_cnt, &p_start, &p_end);
+                SQUID_ASSERT(p_start == prev_end);
+                SQUID_ASSERT(p_end >= p_start && p_end <= sel_cnt);
+                const int load = p_end - p_start;
+                if (load < min_load) min_load = load;
+                if (load > max_load) max_load = load;
+                if (load > 0) ++non_empty;
+                prev_end = p_end;
+            }
+            SQUID_ASSERT(prev_end == sel_cnt);
+            SQUID_ASSERT(max_load - min_load <= 1);
+            SQUID_ASSERT(non_empty == std::min(sel_cnt, active_bulk));
+        }
+    }
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
@@ -1034,6 +1111,7 @@ int main() {
     test_qbox_fp16_scale_ceil_and_ub_soundness();
     test_qbox_dual_channel_needle_recall();
     test_qbox_sink_local_retention_and_vram_accounting();
+    test_qbox_all_nan_clamping_and_balanced_splitk();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

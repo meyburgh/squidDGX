@@ -46,10 +46,23 @@ struct alignas(16) KVPageBox {
 static_assert(sizeof(KVPageBox) == 272, "KVPageBox must be 272 bytes (16-byte aligned)");
 static_assert(alignof(KVPageBox) == 16, "KVPageBox must be 16-byte aligned");
 
+QBOX_HD uint32_t qbox_clamp_topk(uint32_t qbox_topk) {
+    return (qbox_topk > static_cast<uint32_t>(MAX_KV_PAGES))
+        ? static_cast<uint32_t>(MAX_KV_PAGES) : qbox_topk;
+}
+
 QBOX_HD uint32_t qbox_sel_capacity(uint32_t qbox_topk) {
     if (qbox_topk == 0u) return 0u;
-    const uint32_t cap = qbox_topk + static_cast<uint32_t>(QBOX_SINK_PAGES + QBOX_LOCAL_PAGES);
+    const uint32_t clamped = qbox_clamp_topk(qbox_topk);
+    const uint32_t cap = clamped + static_cast<uint32_t>(QBOX_SINK_PAGES + QBOX_LOCAL_PAGES);
     return (cap > static_cast<uint32_t>(MAX_KV_PAGES)) ? static_cast<uint32_t>(MAX_KV_PAGES) : cap;
+}
+
+// Balanced partition of [0, total_items) across `active_splits` splits:
+// every split receives either floor(total_items / active_splits) or ceil(total_items / active_splits) items.
+QBOX_HD void qbox_balanced_split(int split, int active_splits, int total_items, int* out_start, int* out_end) {
+    *out_start = (split * total_items) / active_splits;
+    *out_end   = ((split + 1) * total_items) / active_splits;
 }
 
 QBOX_HD uint32_t qbox_float_to_u32(float f) {
@@ -206,19 +219,78 @@ QBOX_HD void qbox_pack_keys_page(const float* keys, int num_keys, KVPageBox* out
     float xmin[HEAD_DIM];
     float xmax[HEAD_DIM];
     for (int d = 0; d < HEAD_DIM; ++d) {
-        const float v = keys[d];
-        xmin[d] = v;
-        xmax[d] = v;
-    }
-    for (int t = 1; t < num_keys; ++t) {
-        const float* kt = keys + static_cast<size_t>(t) * HEAD_DIM;
-        for (int d = 0; d < HEAD_DIM; ++d) {
-            const float v = kt[d];
-            if (v < xmin[d]) xmin[d] = v;
-            if (v > xmax[d]) xmax[d] = v;
+        float lo = 0.0f;
+        float hi = 0.0f;
+        bool have = false;
+        for (int t = 0; t < num_keys; ++t) {
+            const float v = keys[static_cast<size_t>(t) * HEAD_DIM + d];
+            if (v == v) { // ignore NaN; all-NaN page defaults to [0, 0]
+                if (!have) {
+                    lo = v;
+                    hi = v;
+                    have = true;
+                } else {
+                    if (v < lo) lo = v;
+                    if (v > hi) hi = v;
+                }
+            }
         }
+        xmin[d] = lo;
+        xmax[d] = hi;
     }
     qbox_pack_box(xmin, xmax, out, static_cast<uint16_t>(num_keys));
+}
+
+// Overflow/underflow-safe L2 norm of a single query head [HEAD_DIM].
+QBOX_HD float qbox_query_l2(const float q[HEAD_DIM]) {
+    float q_amax = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        const float aq = fabsf(q[d]);
+        if (aq > q_amax) q_amax = aq;
+    }
+    if (!(q_amax > 0.0f)) return 0.0f;
+    const float inv_q = 1.0f / q_amax;
+    float q_scaled_sq = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        const float r = q[d] * inv_q;
+        q_scaled_sq += r * r;
+    }
+    return q_amax * sqrtf(q_scaled_sq);
+}
+
+// L2 norm of coordinate-wise max(|k_min[d]|, |k_max[d]|) for one KVPageBox (unscaled int8 units).
+QBOX_HD float qbox_box_k_l2(const KVPageBox* box) {
+    float k_sq = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        const float alo = fabsf(static_cast<float>(box->k_min[d]));
+        const float ahi = fabsf(static_cast<float>(box->k_max[d]));
+        const float ak = (alo > ahi) ? alo : ahi;
+        k_sq += ak * ak;
+    }
+    return sqrtf(k_sq);
+}
+
+// Single-query Dual-Channel scores using hoisted query norm `q_l2`, page scale `scale_f32`,
+// and precomputed page margin factor `c_d_s_k_l2 = QBOX_CAUCHY_C_D * (scale_f32 * k_l2)`.
+QBOX_HD void qbox_score_single_query_precomp(
+    const float q[HEAD_DIM],
+    float q_l2,
+    const KVPageBox* box,
+    float scale_f32,
+    float c_d_s_k_l2,
+    float* ub_out,
+    float* mid_out) {
+    float ub_acc = 0.0f;
+    float mid_acc = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d) {
+        const float qd = q[d];
+        const float lo = static_cast<float>(box->k_min[d]);
+        const float hi = static_cast<float>(box->k_max[d]);
+        ub_acc += (qd >= 0.0f) ? (qd * hi) : (qd * lo);
+        mid_acc += qd * (lo + hi);
+    }
+    *ub_out  = ub_acc * scale_f32 + c_d_s_k_l2 * q_l2;
+    *mid_out = mid_acc * (0.5f * scale_f32);
 }
 
 // Single-query Dual-Channel scores for one KVPageBox:
@@ -230,42 +302,21 @@ QBOX_HD void qbox_score_single_query(
     float* ub_out,
     float* mid_out) {
     const float s = fp16_bits_to_f32(box.scale_bits);
-    float ub_acc = 0.0f;
-    float mid_acc = 0.0f;
-    float q_amax = 0.0f;
-    float k_sq = 0.0f;
-
-    for (int d = 0; d < HEAD_DIM; ++d) {
-        const float qd = q[d];
-        const float aq = fabsf(qd);
-        if (aq > q_amax) q_amax = aq;
-        const float lo = static_cast<float>(box.k_min[d]);
-        const float hi = static_cast<float>(box.k_max[d]);
-        ub_acc += (qd >= 0.0f) ? (qd * hi) : (qd * lo);
-        mid_acc += qd * (lo + hi);
-        const float alo = fabsf(lo);
-        const float ahi = fabsf(hi);
-        const float ak = (alo > ahi) ? alo : ahi;
-        k_sq += ak * ak;
-    }
-
-    // Overflow/underflow-safe L2 norm of q
-    float q_l2 = 0.0f;
-    if (q_amax > 0.0f) {
-        const float inv_q = 1.0f / q_amax;
-        float q_scaled_sq = 0.0f;
-        for (int d = 0; d < HEAD_DIM; ++d) {
-            const float r = q[d] * inv_q;
-            q_scaled_sq += r * r;
-        }
-        q_l2 = q_amax * sqrtf(q_scaled_sq);
-    }
-    const float k_l2 = sqrtf(k_sq);
-    const float margin = QBOX_CAUCHY_C_D * q_l2 * (s * k_l2);
-
-    *ub_out  = ub_acc * s + margin;
-    *mid_out = mid_acc * (0.5f * s);
+    const float q_l2 = qbox_query_l2(q);
+    const float k_l2 = qbox_box_k_l2(&box);
+    qbox_score_single_query_precomp(q, q_l2, &box, s, QBOX_CAUCHY_C_D * (s * k_l2), ub_out, mid_out);
 }
+
+// Scratch storage for qbox_select_pages_dual_channel_with_scratch (3,072 B).
+// Placed in shared memory on GPU so threads have zero local-memory stack frame.
+struct QBoxSelectScratch {
+    static constexpr int kHeapCap  = 256;
+    static constexpr int kBitWords = (MAX_KV_PAGES + 31) / 32;
+    uint32_t sel_bits[kBitWords];
+    uint32_t chan_bits[kBitWords];
+    float    h_val[kHeapCap];
+    int32_t  h_idx[kHeapCap];
+};
 
 namespace detail {
 
@@ -277,13 +328,14 @@ QBOX_HD bool qbox_bitset_get(const uint32_t* bits, int idx) {
     return ((bits[idx >> 5] >> (idx & 31)) & 1u) != 0u;
 }
 
-// Mark top-`k` pages in [lo, hi) by `scores` into `out_bits` using a stack min-heap (zero heap allocs).
+// Mark top-`k` pages in [lo, hi) by `scores` into `out_bits` using caller-supplied scratch (SMEM on GPU).
 QBOX_HD void qbox_mark_topk_channel(
     const float* scores,
     int lo,
     int hi,
     int k,
-    uint32_t* out_bits) {
+    uint32_t* out_bits,
+    QBoxSelectScratch* scratch) {
     if (k <= 0 || lo >= hi) return;
     const int n_avail = hi - lo;
     if (k >= n_avail) {
@@ -291,9 +343,9 @@ QBOX_HD void qbox_mark_topk_channel(
         return;
     }
 
-    constexpr int kHeapCap = 256;
-    float   h_val[kHeapCap];
-    int32_t h_idx[kHeapCap];
+    constexpr int kHeapCap = QBoxSelectScratch::kHeapCap;
+    float*   h_val = scratch->h_val;
+    int32_t* h_idx = scratch->h_idx;
 
     // If k <= 256 (common case: topk <= 512), a single O(N log K) pass suffices.
     if (k <= kHeapCap) {
@@ -332,8 +384,8 @@ QBOX_HD void qbox_mark_topk_channel(
     }
 
     // For k > 256, run batched top-256 passes excluding pages already picked by this channel.
-    constexpr int kBitWords = (MAX_KV_PAGES + 31) / 32;
-    uint32_t chan_bits[kBitWords];
+    constexpr int kBitWords = QBoxSelectScratch::kBitWords;
+    uint32_t* chan_bits = scratch->chan_bits;
     for (int w = 0; w < kBitWords; ++w) chan_bits[w] = 0u;
 
     int rem = k;
@@ -381,13 +433,13 @@ QBOX_HD void qbox_mark_topk_channel(
 
 } // namespace detail
 
-// Dual-Channel page selector:
+// Dual-Channel page selector using caller-supplied scratch (SMEM on GPU, stack on CPU):
 //   pinned_sink [0 .. sink_pages)
 //   U top-ceil(K/2) by UB score (Channel A)
 //   U top-floor(K/2) by Midpoint score (Channel B)
 //   U pinned_local [num_pages - local_pages .. num_pages)
 // Writes sorted, deduplicated logical page indices into `out_pages[0 .. ret-1]`.
-QBOX_HD int qbox_select_pages_dual_channel(
+QBOX_HD int qbox_select_pages_dual_channel_with_scratch(
     const float* ub_scores,
     const float* mid_scores,
     int num_pages,
@@ -395,7 +447,8 @@ QBOX_HD int qbox_select_pages_dual_channel(
     int sink_pages,
     int local_pages,
     int32_t* out_pages,
-    int max_out) {
+    int max_out,
+    QBoxSelectScratch* scratch) {
     if (num_pages <= 0 || max_out <= 0) return 0;
     if (num_pages > MAX_KV_PAGES) num_pages = MAX_KV_PAGES;
     if (sink_pages < 0) sink_pages = 0;
@@ -412,8 +465,8 @@ QBOX_HD int qbox_select_pages_dual_channel(
         return n;
     }
 
-    constexpr int kBitWords = (MAX_KV_PAGES + 31) / 32;
-    uint32_t sel_bits[kBitWords];
+    constexpr int kBitWords = QBoxSelectScratch::kBitWords;
+    uint32_t* sel_bits = scratch->sel_bits;
     for (int w = 0; w < kBitWords; ++w) sel_bits[w] = 0u;
 
     for (int p = 0; p < sink_pages; ++p) detail::qbox_bitset_set(sel_bits, p);
@@ -421,8 +474,8 @@ QBOX_HD int qbox_select_pages_dual_channel(
 
     const int k_ub  = (topk + 1) / 2;
     const int k_mid = topk - k_ub;
-    detail::qbox_mark_topk_channel(ub_scores, interior_lo, interior_hi, k_ub, sel_bits);
-    detail::qbox_mark_topk_channel(mid_scores, interior_lo, interior_hi, k_mid, sel_bits);
+    detail::qbox_mark_topk_channel(ub_scores, interior_lo, interior_hi, k_ub, sel_bits, scratch);
+    detail::qbox_mark_topk_channel(mid_scores, interior_lo, interior_hi, k_mid, sel_bits, scratch);
 
     int out_cnt = 0;
     for (int p = 0; p < num_pages && out_cnt < max_out; ++p) {
@@ -431,6 +484,20 @@ QBOX_HD int qbox_select_pages_dual_channel(
         }
     }
     return out_cnt;
+}
+
+QBOX_HD int qbox_select_pages_dual_channel(
+    const float* ub_scores,
+    const float* mid_scores,
+    int num_pages,
+    int topk,
+    int sink_pages,
+    int local_pages,
+    int32_t* out_pages,
+    int max_out) {
+    QBoxSelectScratch scratch;
+    return qbox_select_pages_dual_channel_with_scratch(
+        ub_scores, mid_scores, num_pages, topk, sink_pages, local_pages, out_pages, max_out, &scratch);
 }
 
 } // namespace squid

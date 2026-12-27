@@ -639,6 +639,7 @@ private:
     void save_local_state_checkpoint(size_t slot_idx, uint32_t pos);
     void restore_local_state_checkpoint(size_t slot_idx);
     void copy_global_kv_shield(uint32_t token_count, bool save_d2h);
+    void rebuild_qbox_pages(uint32_t token_count);
     void copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h);
     bool copy_global_kv_from_disk(DirectIoFile& file, uint32_t token_count, uint64_t* out_end_off, Sha256State* out_sha = nullptr);
     bool spill_parked_session_to_disk(uint32_t slot);

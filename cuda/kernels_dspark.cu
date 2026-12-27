@@ -1025,6 +1025,9 @@ void launch_dspark_commit(
         } else if (lfmt == KVFormat::Q4) {
             dspark_store_ctx_kv_kernel<2><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
                 scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
+        } else if (lfmt == KVFormat::Q4D4) {
+            dspark_store_ctx_kv_kernel<3><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
+                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
         } else {
             dspark_store_ctx_kv_kernel<0><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
                 scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
@@ -1092,6 +1095,9 @@ void launch_dspark_draft(
                     qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], 0, d_pos, split_buf, ds_page_table);
             } else if (global_kv_fmt == KVFormat::Q4) {
                 dspark_attn_bulk_splitk_kernel<2, KV_SPLIT_K><<<sgrid, 128, 0, stream>>>(
+                    qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], 0, d_pos, split_buf, ds_page_table);
+            } else if (global_kv_fmt == KVFormat::Q4D4) {
+                dspark_attn_bulk_splitk_kernel<3, KV_SPLIT_K><<<sgrid, 128, 0, stream>>>(
                     qkv, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], 0, d_pos, split_buf, ds_page_table);
             } else {
                 dspark_attn_bulk_splitk_kernel<0, KV_SPLIT_K><<<sgrid, 128, 0, stream>>>(
@@ -1259,6 +1265,10 @@ void launch_dspark_draft_batched(
                         ctx_cap[l], 0, slots[di].d_pos, split_buf, slots[di].ds_page_table);
                 } else if (global_kv_fmt == KVFormat::Q4) {
                     dspark_attn_bulk_splitk_kernel<2, KV_SPLIT_K><<<sgrid, 128, 0, stream>>>(
+                        qkv_d, slots[di].ctx_k[l], slots[di].ctx_v[l], ctx_ks[l], ctx_vs[l],
+                        ctx_cap[l], 0, slots[di].d_pos, split_buf, slots[di].ds_page_table);
+                } else if (global_kv_fmt == KVFormat::Q4D4) {
+                    dspark_attn_bulk_splitk_kernel<3, KV_SPLIT_K><<<sgrid, 128, 0, stream>>>(
                         qkv_d, slots[di].ctx_k[l], slots[di].ctx_v[l], ctx_ks[l], ctx_vs[l],
                         ctx_cap[l], 0, slots[di].d_pos, split_buf, slots[di].ds_page_table);
                 } else {

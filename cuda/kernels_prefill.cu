@@ -1607,6 +1607,9 @@ void launch_prefill_dspark_commit(
         } else if (lfmt == KVFormat::Q4) {
             p_dspark_store_ctx_kv_kernel<2><<<dim3(n_store, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
                 scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], cap, b_off, d_pos, pt);
+        } else if (lfmt == KVFormat::Q4D4) {
+            p_dspark_store_ctx_kv_kernel<3><<<dim3(n_store, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
+                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], cap, b_off, d_pos, pt);
         } else {
             p_dspark_store_ctx_kv_kernel<0><<<dim3(n_store, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
                 scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], cap, b_off, d_pos, pt);
@@ -1665,6 +1668,10 @@ void launch_prefill_global_sconv_prep_store(
         p_global_attn_prep_store_kernel<2><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_taps, v_taps, k_ring, v_ring,
             q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, page_table);
+    } else if (kv_fmt == KVFormat::Q4D4) {
+        p_global_attn_prep_store_kernel<3><<<grid, 128, 0, stream>>>(
+            qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_taps, v_taps, k_ring, v_ring,
+            q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, page_table);
     } else {
         p_global_attn_prep_store_kernel<0><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_taps, v_taps, k_ring, v_ring,
@@ -1694,6 +1701,9 @@ void launch_prefill_flash_attn_tc(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos, page_table);
         } else if (kv_fmt == KVFormat::Q4) {
             p_flash_attn_prefill_tc_kernel<2, 32><<<grid, 192, 0, stream>>>(
+                qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos, page_table);
+        } else if (kv_fmt == KVFormat::Q4D4) {
+            p_flash_attn_prefill_tc_kernel<3, 32><<<grid, 192, 0, stream>>>(
                 qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, out_gated_h, kv_cap, 0, B, d_pos, page_table);
         } else {
             p_flash_attn_prefill_tc_kernel<0, 32><<<grid, 192, 0, stream>>>(

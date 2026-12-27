@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "kv_d4_lattice.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -338,7 +339,8 @@ __device__ __forceinline__ int kv_phys_slot(
 }
 
 // Store one 128-dim KV head using 128 threads (tid = 0..127, 4 warps, caller provides sm[4]).
-// KV_FMT: 0 = BF16, 1 = FP8 (E4M3 + per-head half scale), 2 = Q4 ([-7..7]+7 + group-64 half scale).
+// KV_FMT: 0 = BF16, 1 = FP8 (E4M3 + per-head half scale), 2 = Q4 ([-7..7]+7 + group-64 half scale),
+//         3 = Q4D4 (FWHT-4 + Conway-Sloane D4 dual-shell lattice 4-bit + group-64 half scale).
 template <int KV_FMT>
 __device__ __forceinline__ void store_kv_head_128(
     float val, int slot, int h, int tid,
@@ -355,7 +357,7 @@ __device__ __forceinline__ void store_kv_head_128(
         float sc = fmaxf(amax / 448.0f, 1e-7f);
         if (tid == 0) scales[(size_t)slot * NUM_KV_HEADS + h] = __float2half(sc);
         static_cast<uint8_t*>(cache)[(size_t)slot * KV_DIM + h * HEAD_DIM + tid] = float_to_e4m3(val / sc);
-    } else {
+    } else if constexpr (KV_FMT == 2) {
         int warp = tid >> 5;
         int lane = tid & 31;
         float wm = warp_max(fabsf(val));
@@ -370,6 +372,35 @@ __device__ __forceinline__ void store_kv_head_128(
         if ((tid & 1) == 0) {
             static_cast<uint8_t*>(cache)[(size_t)slot * (KV_DIM >> 1) + h * 64 + (tid >> 1)] =
                 static_cast<uint8_t>(q | (q_odd << 4));
+        }
+    } else {
+        // KV_FMT == 3: Q4D4 (warp-shuffle FWHT-4 + group-64 scale + dual-shell Conway-Sloane D4 lattice)
+        int lane4 = tid & 3;
+        float p1 = __shfl_xor_sync(0xffffffffu, val, 1);
+        float t1 = (lane4 & 1) ? (p1 - val) : (val + p1);
+        float p2 = __shfl_xor_sync(0xffffffffu, t1, 2);
+        float y = 0.5f * ((lane4 & 2) ? (p2 - t1) : (t1 + p2));
+
+        int warp = tid >> 5;
+        int lane = tid & 31;
+        float wm = warp_max(fabsf(y));
+        if (lane == 0) sm[warp] = wm;
+        __syncthreads();
+        int g = tid >> 6; // 0 (dims 0..63) or 1 (dims 64..127)
+        float gmax = fmaxf(sm[g * 2], sm[g * 2 + 1]);
+        float sc = fmaxf(gmax / 7.0f, 1e-7f);
+        if ((tid & 63) == 0) scales[(size_t)slot * KV_Q4_SCALES_PER_TOK + h * 2 + g] = __float2half(sc);
+
+        float ys = y / sc;
+        float qv[4];
+        qv[0] = ys;
+        qv[1] = __shfl_down_sync(0xffffffffu, ys, 1);
+        qv[2] = __shfl_down_sync(0xffffffffu, ys, 2);
+        qv[3] = __shfl_down_sync(0xffffffffu, ys, 3);
+        if (lane4 == 0) {
+            uint16_t word = kv_d4_pack_coset(qv);
+            reinterpret_cast<uint16_t*>(
+                static_cast<uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + h * 64)[tid >> 2] = word;
         }
     }
 }
@@ -393,12 +424,20 @@ __device__ __forceinline__ void load_kv_4elems(
         float2 f1 = __half22float2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(raw >> 16)));
         out0 = make_float2(f0.x * sc, f0.y * sc);
         out1 = make_float2(f1.x * sc, f1.y * sc);
-    } else {
+    } else if constexpr (KV_FMT == 2) {
         uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(
             static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64 + (d_off >> 1)));
         float sc = __half2float(__ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (d_off >> 6)));
         out0 = make_float2((float(int(raw & 0xFu) - 7)) * sc, (float(int((raw >> 4) & 0xFu) - 7)) * sc);
         out1 = make_float2((float(int((raw >> 8) & 0xFu) - 7)) * sc, (float(int((raw >> 12) & 0xFu) - 7)) * sc);
+    } else {
+        uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64 + (d_off >> 1)));
+        float sc = __half2float(__ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (d_off >> 6)));
+        float v[4];
+        kv_d4_dequant_quad(raw, sc, v);
+        out0 = make_float2(v[0], v[1]);
+        out1 = make_float2(v[2], v[3]);
     }
 }
 
@@ -426,7 +465,7 @@ __device__ __forceinline__ uint4 load_kv_8elems_h2x4(
         h[1] = __hmul2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(raw.x >> 16)), hsc);
         h[2] = __hmul2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(raw.y & 0xFFFFu)), hsc);
         h[3] = __hmul2(cvt_e4m3x2_to_half2(static_cast<uint16_t>(raw.y >> 16)), hsc);
-    } else {
+    } else if constexpr (KV_FMT == 2) {
         uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(
             static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64) + sub);
         __half sc = __ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (sub >> 3));
@@ -439,6 +478,17 @@ __device__ __forceinline__ uint4 load_kv_8elems_h2x4(
             uint32_t u32 = (0x6400u | (pair & 0xFu)) | ((0x6400u | (pair >> 4)) << 16);
             h[i] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u32), h1031), hsc);
         }
+    } else {
+        uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64) + sub);
+        float sc = __half2float(__ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (sub >> 3)));
+        float v0[4], v1[4];
+        kv_d4_dequant_quad(static_cast<uint16_t>(raw & 0xFFFFu), sc, v0);
+        kv_d4_dequant_quad(static_cast<uint16_t>(raw >> 16), sc, v1);
+        h[0] = __floats2half2_rn(v0[0], v0[1]);
+        h[1] = __floats2half2_rn(v0[2], v0[3]);
+        h[2] = __floats2half2_rn(v1[0], v1[1]);
+        h[3] = __floats2half2_rn(v1[2], v1[3]);
     }
     return *reinterpret_cast<uint4*>(h);
 }

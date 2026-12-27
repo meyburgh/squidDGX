@@ -2724,6 +2724,8 @@ void launch_relative_attention_gated(
         dispatch_relative_attention_fmt<1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, page_table, stream);
     } else if (kv_fmt == KVFormat::Q4) {
         dispatch_relative_attention_fmt<2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, page_table, stream);
+    } else if (kv_fmt == KVFormat::Q4D4) {
+        dispatch_relative_attention_fmt<3>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, page_table, stream);
     } else {
         dispatch_relative_attention_fmt<0>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, d_pos, page_table, stream);
     }
@@ -2786,6 +2788,8 @@ void launch_relative_attention_gated_batched(
         dispatch_relative_attention_batched_fmt<1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, stream);
     } else if (kv_fmt == KVFormat::Q4) {
         dispatch_relative_attention_batched_fmt<2>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, stream);
+    } else if (kv_fmt == KVFormat::Q4D4) {
+        dispatch_relative_attention_batched_fmt<3>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, stream);
     } else {
         dispatch_relative_attention_batched_fmt<0>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, stream);
     }
@@ -2937,6 +2941,10 @@ void launch_mega_global_sconv_prep_store(
             k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
     } else if (kv_fmt == KVFormat::Q4) {
         launch_pdl(mega_global_sconv_prep_store_kernel<2>, dim3(64, B), 128, stream,
+            qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
+    } else if (kv_fmt == KVFormat::Q4D4) {
+        launch_pdl(mega_global_sconv_prep_store_kernel<3>, dim3(64, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
             k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
     } else {

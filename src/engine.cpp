@@ -255,7 +255,8 @@ GlobalKVBytes global_kv_bytes_for_tokens(KVFormat fmt, uint32_t token_count) {
     switch (fmt) {
         case KVFormat::BF16: return {tc * KV_DIM * 2, 0};
         case KVFormat::FP8:  return {tc * KV_DIM, tc * NUM_KV_HEADS * 2};
-        case KVFormat::Q4:   return {tc * (KV_DIM / 2), tc * KV_Q4_SCALES_PER_TOK * 2};
+        case KVFormat::Q4:
+        case KVFormat::Q4D4: return {tc * (KV_DIM / 2), tc * KV_Q4_SCALES_PER_TOK * 2};
     }
     SQUID_ASSERT(false);
     return {0, 0};
@@ -667,7 +668,8 @@ void Engine::alloc_kv_pair(uint32_t cap_tokens, KVFormat fmt, void** k_out, void
             *vs_out = static_cast<__half*>(arena.alloc_raw(scale_bytes));
             break;
         }
-        case KVFormat::Q4: {
+        case KVFormat::Q4:
+        case KVFormat::Q4D4: {
             const uint64_t data_bytes = cap * (KV_DIM / 2);
             const uint64_t scale_bytes = cap * KV_Q4_SCALES_PER_TOK * 2;
             *k_out = arena.alloc_raw(data_bytes);

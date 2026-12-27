@@ -779,6 +779,122 @@ static void test_kv_d4_lattice_quantization() {
         SQUID_ASSERT(d4_bytes == q4_bytes);
         SQUID_ASSERT(d4_bytes == expected);
     }
+
+    // 5. Non-finite (NaN, +/-Inf) and extreme-magnitude (+/-1e25f) sanitization & no wraparound
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        const float cases[][4] = {
+            { qnan, qnan, qnan, qnan },
+            { qnan, 1.0f, -2.0f, 3.0f },
+            { pinf, 0.0f, 0.0f, 0.0f },
+            { ninf, 0.0f, 0.0f, 0.0f },
+            { pinf, pinf, pinf, pinf },
+            { ninf, ninf, ninf, ninf },
+            { pinf, ninf, qnan, 1e25f },
+            { 1e25f, 0.0f, 0.0f, 0.0f },
+            { -1e25f, 0.0f, 0.0f, 0.0f },
+            { 1e25f, 1e25f, 1e25f, 1e25f },
+            { -1e25f, -1e25f, -1e25f, -1e25f },
+            { -1e25f, -1e25f, -1e25f, 1e25f },
+        };
+        for (const auto& c : cases) {
+            const uint16_t word = squid::kv_d4_pack_coset(c);
+            int32_t q[4];
+            bool coarse = false;
+            squid::kv_d4_unpack_i4(word, q, &coarse);
+            const int32_t sum = q[0] + q[1] + q[2] + q[3];
+            SQUID_ASSERT((sum & 1) == 0);
+            for (int i = 0; i < 4; ++i) {
+                SQUID_ASSERT(q[i] >= -8 && q[i] <= 7);
+            }
+            float out[4];
+            squid::kv_d4_dequant_quad(word, 0.5f, out);
+            for (int i = 0; i < 4; ++i) {
+                SQUID_ASSERT(std::isfinite(out[i]));
+            }
+        }
+        // Verify sign preservation (no INT_MAX+1 wrap to -8 or -8-1 wrap to +7):
+        {
+            const float pos_extreme[4] = { 1e25f, 0.0f, 0.0f, 0.0f };
+            int32_t q[4];
+            bool coarse = false;
+            squid::kv_d4_unpack_i4(squid::kv_d4_pack_coset(pos_extreme), q, &coarse);
+            SQUID_ASSERT(coarse && q[0] == 7);
+        }
+        {
+            const float pos_inf[4] = { pinf, 0.0f, 0.0f, 0.0f };
+            int32_t q[4];
+            bool coarse = false;
+            squid::kv_d4_unpack_i4(squid::kv_d4_pack_coset(pos_inf), q, &coarse);
+            SQUID_ASSERT(coarse && q[0] == 7);
+        }
+        {
+            const float neg_extreme[4] = { -1e25f, -1e25f, -1e25f, -1e25f };
+            int32_t q[4];
+            bool coarse = false;
+            squid::kv_d4_unpack_i4(squid::kv_d4_pack_coset(neg_extreme), q, &coarse);
+            SQUID_ASSERT(coarse && q[0] == -8 && q[1] == -8 && q[2] == -8 && q[3] == -8);
+        }
+        // Direct kv_d4_clamp_i4 test with q[0] == -8 and NaN x (must never produce -9):
+        {
+            int32_t q[4] = { -8, -8, -8, -7 }; // odd sum (-31), q[0] == -8
+            const float x_nan[4] = { qnan, qnan, qnan, qnan };
+            squid::kv_d4_clamp_i4(q, x_nan);
+            const int32_t sum = q[0] + q[1] + q[2] + q[3];
+            SQUID_ASSERT((sum & 1) == 0);
+            for (int i = 0; i < 4; ++i) SQUID_ASSERT(q[i] >= -8 && q[i] <= 7);
+        }
+    }
+
+    // 6. Exhaustive FP16x2 FWHT-4 dequant parity (kv_d4_dequant_quad_h2 vs kv_d4_dequant_quad)
+    {
+        // All normal scales >= 4 * 2^-14 (2.44e-4) must be 100% bit-exact in FP16 over all 65,536 words
+        const float normal_scales[] = { 0.00025f, 0.001f, 0.05f, 0.25f, 1.0f, 3.75f, 16.5f };
+        for (float sc_in : normal_scales) {
+            const __half sc_h = __float2half(sc_in);
+            const float sc_f = __half2float(sc_h);
+            const __half2 hsc_c = __half2half2(__float2half(0.5f * sc_f));
+            const __half2 hsc_f = __half2half2(__float2half(0.25f * sc_f));
+            for (uint32_t w = 0; w <= 0xFFFFu; ++w) {
+                const uint16_t word = static_cast<uint16_t>(w);
+                float ref[4];
+                squid::kv_d4_dequant_quad(word, sc_f, ref);
+                __half2 h01, h23;
+                squid::kv_d4_dequant_quad_h2(word, hsc_c, hsc_f, &h01, &h23);
+                const __half got[4] = { __low2half(h01), __high2half(h01), __low2half(h23), __high2half(h23) };
+                for (int i = 0; i < 4; ++i) {
+                    const __half exp_h = __float2half(ref[i]);
+                    const uint16_t b_got = __half_raw(got[i]).x;
+                    const uint16_t b_exp = __half_raw(exp_h).x;
+                    // Treat +0.0h and -0.0h as equal; all normal scales must be bit-exact in FP16
+                    if ((b_got & 0x7FFFu) == 0 && (b_exp & 0x7FFFu) == 0) continue;
+                    SQUID_ASSERT(b_got == b_exp);
+                }
+            }
+        }
+        // Subnormal / floor scales: 0.25h * sc can round at the 2^-24 subnormal floor (abs error < 1e-6f)
+        const float subnormal_scales[] = { 1e-7f, 1e-5f, 5e-5f };
+        for (float sc_in : subnormal_scales) {
+            const __half sc_h = __float2half(sc_in);
+            const float sc_f = __half2float(sc_h);
+            const __half2 hsc_c = __half2half2(__float2half(0.5f * sc_f));
+            const __half2 hsc_f = __half2half2(__float2half(0.25f * sc_f));
+            for (uint32_t w = 0; w <= 0xFFFFu; w += 17u) {
+                const uint16_t word = static_cast<uint16_t>(w);
+                float ref[4];
+                squid::kv_d4_dequant_quad(word, sc_f, ref);
+                __half2 h01, h23;
+                squid::kv_d4_dequant_quad_h2(word, hsc_c, hsc_f, &h01, &h23);
+                const __half got[4] = { __low2half(h01), __high2half(h01), __low2half(h23), __high2half(h23) };
+                for (int i = 0; i < 4; ++i) {
+                    SQUID_ASSERT(std::isfinite(__half2float(got[i])));
+                    SQUID_ASSERT(std::fabs(__half2float(got[i]) - ref[i]) < 1e-6f);
+                }
+            }
+        }
+    }
 }
 
 static uint64_t test_splitmix64(uint64_t* state) {

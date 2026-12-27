@@ -389,8 +389,9 @@ __device__ __forceinline__ void store_kv_head_128(
         __syncthreads();
         int g = tid >> 6; // 0 (dims 0..63) or 1 (dims 64..127)
         float gmax = fmaxf(sm[g * 2], sm[g * 2 + 1]);
-        float sc = fmaxf(gmax / 7.0f, 1e-7f);
-        if ((tid & 63) == 0) scales[(size_t)slot * KV_Q4_SCALES_PER_TOK + h * 2 + g] = __float2half(sc);
+        __half sc_h = __float2half(fmaxf(gmax / 7.0f, 1e-7f));
+        if ((tid & 63) == 0) scales[(size_t)slot * KV_Q4_SCALES_PER_TOK + h * 2 + g] = sc_h;
+        float sc = __half2float(sc_h);
 
         float ys = y / sc;
         float qv[4];
@@ -482,14 +483,12 @@ __device__ __forceinline__ uint4 load_kv_8elems_h2x4(
     } else {
         uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(
             static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64) + sub);
-        float sc = __half2float(__ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (sub >> 3)));
-        float v0[4], v1[4];
-        kv_d4_dequant_quad(static_cast<uint16_t>(raw & 0xFFFFu), sc, v0);
-        kv_d4_dequant_quad(static_cast<uint16_t>(raw >> 16), sc, v1);
-        h[0] = __floats2half2_rn(v0[0], v0[1]);
-        h[1] = __floats2half2_rn(v0[2], v0[3]);
-        h[2] = __floats2half2_rn(v1[0], v1[1]);
-        h[3] = __floats2half2_rn(v1[2], v1[3]);
+        __half sc = __ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (sub >> 3));
+        __half2 hsc_cf = __hmul2(__half2half2(sc), __floats2half2_rn(0.5f, 0.25f));
+        __half2 hsc_c = __low2half2(hsc_cf);
+        __half2 hsc_f = __high2half2(hsc_cf);
+        kv_d4_dequant_quad_h2(static_cast<uint16_t>(raw & 0xFFFFu), hsc_c, hsc_f, &h[0], &h[1]);
+        kv_d4_dequant_quad_h2(static_cast<uint16_t>(raw >> 16), hsc_c, hsc_f, &h[2], &h[3]);
     }
     return *reinterpret_cast<uint4*>(h);
 }

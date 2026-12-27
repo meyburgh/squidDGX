@@ -7,6 +7,7 @@
 #include "config.hpp"
 #include <cmath>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 #ifdef __CUDACC__
 #define KV_D4_HD __host__ __device__ __forceinline__
@@ -30,14 +31,30 @@ KV_D4_HD void kv_d4_fwht4(const float in[4], float out[4]) {
     out[3] = 0.5f * (b - d);
 }
 
+// Sanitize non-finite / extreme-magnitude inputs before int32 lattice quantization:
+//   - NaN -> 0.0f
+//   - +/-Inf and |v| > 16384.0f -> +/-16384.0f (preserves sign, well inside int32 & sqrt(FLT_MAX))
+KV_D4_HD float kv_d4_sanitize(float v) {
+#ifdef __CUDA_ARCH__
+    if (!isfinite(v)) return isnan(v) ? 0.0f : ((v > 0.0f) ? 16384.0f : -16384.0f);
+#else
+    if (!std::isfinite(v)) return std::isnan(v) ? 0.0f : ((v > 0.0f) ? 16384.0f : -16384.0f);
+#endif
+    if (v > 16384.0f) return 16384.0f;
+    if (v < -16384.0f) return -16384.0f;
+    return v;
+}
+
 // Zero-LUT Conway-Sloane D4 nearest-lattice-point quantizer:
 // Finds q in Z^4 with (q[0] + q[1] + q[2] + q[3]) % 2 == 0 minimizing ||x - q||_2.
 KV_D4_HD void kv_d4_nearest(const float x[4], int32_t out[4]) {
+    float sx[4];
     int32_t sum = 0;
     int worst_i = 0;
     float worst_gap = -1.0f;
     for (int i = 0; i < 4; ++i) {
-        const float xi = x[i];
+        const float xi = kv_d4_sanitize(x[i]);
+        sx[i] = xi;
         const int32_t r = (xi >= 0.0f) ? static_cast<int32_t>(xi + 0.5f)
                                        : static_cast<int32_t>(xi - 0.5f);
         out[i] = r;
@@ -50,7 +67,7 @@ KV_D4_HD void kv_d4_nearest(const float x[4], int32_t out[4]) {
         }
     }
     if ((sum & 1) != 0) {
-        out[worst_i] += (x[worst_i] >= static_cast<float>(out[worst_i])) ? 1 : -1;
+        out[worst_i] += (sx[worst_i] >= static_cast<float>(out[worst_i])) ? 1 : -1;
     }
 }
 
@@ -65,13 +82,14 @@ KV_D4_HD void kv_d4_clamp_i4(int32_t q[4], const float x[4]) {
     }
     if ((sum & 1) != 0) {
         int best_i = 0;
-        int best_dir = -1;
+        int best_dir = (q[0] < 7) ? 1 : -1;
         float best_delta = 1e30f;
         for (int i = 0; i < 4; ++i) {
+            const float xi = kv_d4_sanitize(x[i]);
+            const float err = xi - static_cast<float>(q[i]);
             if (q[i] < 7) {
-                const float e0 = x[i] - static_cast<float>(q[i]);
-                const float e1 = x[i] - static_cast<float>(q[i] + 1);
-                const float d = e1 * e1 - e0 * e0;
+                // Exact overflow-free L2 delta: (err - 1)^2 - err^2 = 1 - 2 * err
+                const float d = 1.0f - 2.0f * err;
                 if (d < best_delta) {
                     best_delta = d;
                     best_i = i;
@@ -79,9 +97,8 @@ KV_D4_HD void kv_d4_clamp_i4(int32_t q[4], const float x[4]) {
                 }
             }
             if (q[i] > -8) {
-                const float e0 = x[i] - static_cast<float>(q[i]);
-                const float e1 = x[i] - static_cast<float>(q[i] - 1);
-                const float d = e1 * e1 - e0 * e0;
+                // Exact overflow-free L2 delta: (err + 1)^2 - err^2 = 1 + 2 * err
+                const float d = 1.0f + 2.0f * err;
                 if (d < best_delta) {
                     best_delta = d;
                     best_i = i;
@@ -98,19 +115,23 @@ KV_D4_HD void kv_d4_clamp_i4(int32_t q[4], const float x[4]) {
 //   - Bit 15 = 1: Coarse outer D4 shell (1.0x step, covers [-8, +7]^4)
 // Parity bit of u3 is recovered algebraically as (u0 ^ u1 ^ u2) & 1.
 KV_D4_HD uint16_t kv_d4_pack_coset(const float x[4]) {
-    const float xf[4] = { 2.0f * x[0], 2.0f * x[1], 2.0f * x[2], 2.0f * x[3] };
+    const float xs[4] = {
+        kv_d4_sanitize(x[0]), kv_d4_sanitize(x[1]),
+        kv_d4_sanitize(x[2]), kv_d4_sanitize(x[3])
+    };
+    const float xf[4] = { 2.0f * xs[0], 2.0f * xs[1], 2.0f * xs[2], 2.0f * xs[3] };
     int32_t a[4], b[4];
     kv_d4_nearest(xf, a);
     kv_d4_clamp_i4(a, xf);
 
-    kv_d4_nearest(x, b);
-    kv_d4_clamp_i4(b, x);
+    kv_d4_nearest(xs, b);
+    kv_d4_clamp_i4(b, xs);
 
     float da = 0.0f;
     float db = 0.0f;
     for (int i = 0; i < 4; ++i) {
-        const float ea = x[i] - 0.5f * static_cast<float>(a[i]);
-        const float eb = x[i] - static_cast<float>(b[i]);
+        const float ea = xs[i] - 0.5f * static_cast<float>(a[i]);
+        const float eb = xs[i] - static_cast<float>(b[i]);
         da += ea * ea;
         db += eb * eb;
     }
@@ -156,6 +177,55 @@ KV_D4_HD void kv_d4_dequant_quad(uint16_t word, float scale, float out[4]) {
     float tmp[4];
     kv_d4_unpack_coset(word, scale, tmp);
     kv_d4_fwht4(tmp, out);
+}
+
+// Pure FP16x2 FWHT-4 + D4 dequantization of one 16-bit dual-shell word into two __half2s:
+//   *out01 = (v[0], v[1]), *out23 = (v[2], v[3]).
+// Caller passes pre-scaled group scales:
+//   hsc_coarse = __half2half2(__hmul(__float2half(0.5f), sc))   (for bit15 == 1)
+//   hsc_fine   = __half2half2(__hmul(__float2half(0.25f), sc))  (for bit15 == 0)
+// Since q_i in [-8..7] and (q0+q1+q2+q3) is even, all FWHT-4 butterfly sums lie in [-32..30]
+// and are exact integers in FP16.
+KV_D4_HD void kv_d4_dequant_quad_h2(
+    uint16_t word, __half2 hsc_coarse, __half2 hsc_fine, __half2* out01, __half2* out23) {
+    const uint32_t u0 = word & 0xFu;
+    const uint32_t u1 = (word >> 4u) & 0xFu;
+    const uint32_t u2 = (word >> 8u) & 0xFu;
+    const uint32_t u3 = ((word >> 11u) & 0xEu) | ((u0 ^ u1 ^ u2) & 1u);
+
+    // Exact FP16 magic-bias nibble unpack: (0x6400 | u) = 1024 + u -> sub 1032 = u - 8 in [-8..7].
+    const uint32_t p02_bits = (0x6400u | u0) | ((0x6400u | u2) << 16u);
+    const uint32_t p13_bits = (0x6400u | u1) | ((0x6400u | u3) << 16u);
+    const __half2 hsc = (word & 0x8000u) ? hsc_coarse : hsc_fine;
+
+#ifdef __CUDA_ARCH__
+    const __half2 h1032 = __float2half2_rn(1032.0f);
+    const __half2 q02 = __hsub2(*reinterpret_cast<const __half2*>(&p02_bits), h1032); // (q0, q2)
+    const __half2 q13 = __hsub2(*reinterpret_cast<const __half2*>(&p13_bits), h1032); // (q1, q3)
+    const __half2 ac  = __hadd2(q02, q13);                                            // (a, c)
+    const __half2 bd  = __hsub2(q02, q13);                                            // (b, d)
+    const __half2 ab  = __lows2half2(ac, bd);                                         // (a, b)
+    const __half2 cd  = __highs2half2(ac, bd);                                        // (c, d)
+    *out01 = __hmul2(__hadd2(ab, cd), hsc);                                           // (a+c, b+d) * s_eff
+    *out23 = __hmul2(__hsub2(ab, cd), hsc);                                           // (a-c, b-d) * s_eff
+#else
+    auto bits_to_f = [](uint16_t b) -> float {
+        __half_raw hr;
+        hr.x = b;
+        return __half2float(__half(hr));
+    };
+    const float q0 = bits_to_f(static_cast<uint16_t>(p02_bits & 0xFFFFu)) - 1032.0f;
+    const float q2 = bits_to_f(static_cast<uint16_t>(p02_bits >> 16u)) - 1032.0f;
+    const float q1 = bits_to_f(static_cast<uint16_t>(p13_bits & 0xFFFFu)) - 1032.0f;
+    const float q3 = bits_to_f(static_cast<uint16_t>(p13_bits >> 16u)) - 1032.0f;
+    const float a = q0 + q1;
+    const float b = q0 - q1;
+    const float c = q2 + q3;
+    const float d = q2 - q3;
+    const float s = __half2float(__low2half(hsc));
+    *out01 = __floats2half2_rn((a + c) * s, (b + d) * s);
+    *out23 = __floats2half2_rn((a - c) * s, (b - d) * s);
+#endif
 }
 
 // Quantize a group of KV_Q4_GROUP (64) floats using FWHT-4 + dual-shell D4 lattice.

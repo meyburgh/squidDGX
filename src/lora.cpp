@@ -1,6 +1,10 @@
 #include "lora.hpp"
 
 #include "config.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -108,17 +112,30 @@ bool parse_int_list(std::string_view v, std::vector<long long>* out) {
     }
 }
 
-bool read_file(const std::string& path, std::vector<uint8_t>* out, size_t max_bytes) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    std::fseek(f, 0, SEEK_END);
-    const long sz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (sz < 0 || static_cast<size_t>(sz) > max_bytes) { std::fclose(f); return false; }
-    out->resize(static_cast<size_t>(sz));
-    const size_t got = sz > 0 ? std::fread(out->data(), 1, static_cast<size_t>(sz), f) : 0;
-    std::fclose(f);
-    return got == static_cast<size_t>(sz);
+bool read_file_at(int dir_fd, const char* filename, std::vector<uint8_t>* out, size_t max_bytes) {
+    const int fd = ::openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(max_bytes)) {
+        ::close(fd);
+        return false;
+    }
+    const size_t sz = static_cast<size_t>(st.st_size);
+    out->resize(sz);
+    size_t got = 0;
+    while (got < sz) {
+        const ssize_t n = ::pread(fd, out->data() + got, sz - got, static_cast<off_t>(got));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return got == sz;
 }
 
 bool is_empty_json(std::string_view v) {
@@ -174,8 +191,18 @@ struct RawTensor {
 } // namespace
 
 bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string* err) {
+    const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        *err = "cannot open adapter directory " + dir;
+        return false;
+    }
+    struct DirFdGuard {
+        int fd;
+        ~DirFdGuard() { if (fd >= 0) ::close(fd); }
+    } dir_guard{dir_fd};
+
     std::vector<uint8_t> cfg_bytes;
-    if (!read_file(dir + "/adapter_config.json", &cfg_bytes, 1u << 20)) {
+    if (!read_file_at(dir_fd, "adapter_config.json", &cfg_bytes, 1u << 20)) {
         *err = "cannot read " + dir + "/adapter_config.json";
         return false;
     }
@@ -199,7 +226,7 @@ bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string
     out->alpha = alpha;
     out->scale = rslora ? alpha / std::sqrt(static_cast<float>(rank)) : alpha / static_cast<float>(rank);
 
-    if (!read_file(dir + "/adapter_model.safetensors", &out->file, size_t(4) << 30)) {
+    if (!read_file_at(dir_fd, "adapter_model.safetensors", &out->file, size_t(4) << 30)) {
         *err = "cannot read " + dir + "/adapter_model.safetensors";
         return false;
     }

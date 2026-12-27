@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -50,15 +51,18 @@ constexpr size_t kToolCallsMax = 16;
 constexpr size_t kMaxImagesPerRequest = 16;
 
 std::atomic<bool> g_stop_requested{false};
-std::atomic<int> g_listen_fd{-1};
-std::atomic<int> g_semif_fd{-1};
+std::atomic<int> g_stop_efd{-1};
+static_assert(std::atomic<bool>::is_always_lock_free, "g_stop_requested must be lock-free for signal handler");
+static_assert(std::atomic<int>::is_always_lock_free, "g_stop_efd must be lock-free for signal handler");
 
 void handle_signal(int) {
     g_stop_requested.store(true, std::memory_order_release);
-    int fd = g_listen_fd.exchange(-1, std::memory_order_acq_rel);
-    if (fd >= 0) ::close(fd);
-    int sfd = g_semif_fd.exchange(-1, std::memory_order_acq_rel);
-    if (sfd >= 0) ::close(sfd);
+    const int efd = g_stop_efd.load(std::memory_order_acquire);
+    if (efd >= 0) {
+        const uint64_t one = 1;
+        const ssize_t r = ::write(efd, &one, sizeof(one));
+        (void)r;
+    }
 }
 
 void fill_random_hex(uint64_t& state, char* out, size_t len) {
@@ -84,10 +88,12 @@ std::string adapter_log_tag() {
 }
 
 bool constant_time_eql(std::string_view a, std::string_view b) {
-    uint8_t diff = (a.size() == b.size()) ? 0 : 1;
-    const size_t n = std::min(a.size(), b.size());
+    volatile uint8_t diff = (a.size() == b.size()) ? 0 : 1;
+    const size_t n = std::max(a.size(), b.size());
     for (size_t i = 0; i < n; ++i) {
-        diff |= static_cast<uint8_t>(a[i]) ^ static_cast<uint8_t>(b[i]);
+        const uint8_t ca = (i < a.size()) ? static_cast<uint8_t>(a[i]) : 0;
+        const uint8_t cb = (i < b.size()) ? static_cast<uint8_t>(b[i]) : 0;
+        diff = static_cast<uint8_t>(diff | (ca ^ cb));
     }
     return diff == 0;
 }
@@ -146,8 +152,11 @@ void send_json_response(int fd, uint16_t status_code, std::string_view body) {
         case 200: status_text = "OK"; break;
         case 400: status_text = "Bad Request"; break;
         case 401: status_text = "Unauthorized"; break;
+        case 403: status_text = "Forbidden"; break;
         case 404: status_text = "Not Found"; break;
+        case 409: status_text = "Conflict"; break;
         case 413: status_text = "Payload Too Large"; break;
+        case 431: status_text = "Request Header Fields Too Large"; break;
         case 500: status_text = "Internal Server Error"; break;
         case 501: status_text = "Not Implemented"; break;
         default: break;
@@ -745,7 +754,7 @@ ChatEncodeResult encode_chat_template_zero_alloc(
     bool keep_history_thinking,
     bool enable_thinking,
     ServerBuffers& buffers,
-    RequestImages& images) {
+    RequestImages* images) {
     size_t out_len = 0;
     bool overflow = false;
     bool image_error = false;
@@ -897,6 +906,10 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                         std::string_view ptype;
                         const bool has_ptype = extract_string_field(part_obj, "type", ptype_buf, sizeof(ptype_buf), &ptype);
                         if (has_ptype && (ptype == "image_url" || ptype == "image" || ptype == "input_image")) {
+                            if (images == nullptr) {
+                                image_error = true;
+                                break;
+                            }
                             std::string_view img_src;
                             std::string_view iu_raw;
                             if (extract_raw_field(part_obj, "image_url", &iu_raw)) {
@@ -913,13 +926,13 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                             if (img_src.empty()) {
                                 (void)extract_string_field(part_obj, "url", scratch, kScratchStringBytes, &img_src);
                             }
-                            if (img_src.empty() || images.count >= kMaxImagesPerRequest ||
-                                !preprocess_image_source(img_src, images.items[images.count])) {
+                            if (img_src.empty() || images->count >= kMaxImagesPerRequest ||
+                                !preprocess_image_source(img_src, images->items[images->count])) {
                                 image_error = true;
                                 break;
                             }
-                            const int n_img_toks = images.items[images.count].num_tokens;
-                            ++images.count;
+                            const int n_img_toks = images->items[images->count].num_tokens;
+                            ++images->count;
                             emitted_assistant_block = true;
                             append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
                             if (has_resolved_name) append_encoded_segment(tokenizer, resolved_name, false, buffers, out_len, overflow);
@@ -1039,7 +1052,7 @@ bool request_authorized(const ParsedHttp& req, const ServerConfig& config) {
            constant_time_eql(req.auth_header.substr(kPrefix.size()), config.api_key);
 }
 
-enum class HttpReadStatus { Ok, BadRequest, PayloadTooLarge, NotImplemented, Closed };
+enum class HttpReadStatus { Ok, BadRequest, PayloadTooLarge, HeaderFieldsTooLarge, NotImplemented, Closed };
 
 struct HttpReadResult {
     HttpReadStatus status = HttpReadStatus::Closed;
@@ -1086,10 +1099,15 @@ HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap) {
     bool has_content_len = false;
     std::string_view auth_header;
     bool expect_continue = false;
-    bool chunked_te = false;
+    bool has_te = false;
 
     size_t pos = (line_end + 2 <= hdr_block.size()) ? (line_end + 2) : hdr_block.size();
-    for (uint32_t hiter = 0; pos < hdr_block.size() && hiter < 128; ++hiter) {
+    uint32_t header_count = 0;
+    while (pos < hdr_block.size()) {
+        if (header_count >= 128) {
+            return {HttpReadStatus::HeaderFieldsTooLarge, {}, "Too many HTTP headers (limit 128)"};
+        }
+        ++header_count;
         const size_t nr = hdr_block.find("\r\n", pos);
         const std::string_view line = (nr == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, nr - pos);
         const size_t colon = line.find(':');
@@ -1098,19 +1116,23 @@ HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap) {
             const std::string_view hval = trim_ascii_ws(line.substr(colon + 1));
             if (eql_ignore_case(hname, "content-length")) {
                 if (hval.empty() || hval.size() >= 32) return {HttpReadStatus::BadRequest, {}, "Invalid Content-Length header"};
+                for (char c : hval) {
+                    if (c < '0' || c > '9') return {HttpReadStatus::BadRequest, {}, "Invalid Content-Length header"};
+                }
                 char tmp[32];
                 std::memcpy(tmp, hval.data(), hval.size());
                 tmp[hval.size()] = '\0';
                 char* endp = nullptr;
+                errno = 0;
                 unsigned long long parsed = std::strtoull(tmp, &endp, 10);
-                if (endp != tmp + hval.size()) return {HttpReadStatus::BadRequest, {}, "Invalid Content-Length header"};
+                if (errno == ERANGE || endp != tmp + hval.size()) return {HttpReadStatus::BadRequest, {}, "Invalid Content-Length header"};
                 if (has_content_len && static_cast<size_t>(parsed) != content_len) {
                     return {HttpReadStatus::BadRequest, {}, "Conflicting Content-Length headers"};
                 }
                 content_len = static_cast<size_t>(parsed);
                 has_content_len = true;
             } else if (eql_ignore_case(hname, "transfer-encoding")) {
-                if (contains_ignore_case(hval, "chunked")) chunked_te = true;
+                has_te = true;
             } else if (eql_ignore_case(hname, "authorization")) {
                 auth_header = hval;
             } else if (eql_ignore_case(hname, "expect") && eql_ignore_case(hval, "100-continue")) {
@@ -1121,7 +1143,7 @@ HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap) {
         pos = nr + 2;
     }
 
-    if (chunked_te) return {HttpReadStatus::NotImplemented, {}, "Transfer-Encoding: chunked is not supported"};
+    if (has_te) return {HttpReadStatus::NotImplemented, {}, "Transfer-Encoding is not supported"};
     const size_t body_start = header_end + 4;
     if (content_len > buf_cap - body_start) return {HttpReadStatus::PayloadTooLarge, {}, ""};
     if (expect_continue) (void)send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
@@ -1629,7 +1651,7 @@ void handle_chat_completions(
 
     RequestImages req_images{};
     const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-        tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, buffers, req_images);
+        tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, buffers, &req_images);
     if (enc.image_error) {
         send_error_json(fd, 400, "Failed to fetch or decode image input (or exceeded 16 images)", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
         return;
@@ -1782,6 +1804,7 @@ void handle_chat_completions(
             size_t scanned_len = 0;
             bool hit_stop = false;
             static bool on_token(void* p, int32_t tid) {
+                if (g_stop_requested.load(std::memory_order_acquire)) return false;
                 auto* self = static_cast<NonStreamCtx*>(p);
                 (void)self->parser->feed(tid);
                 if (self->guard->observe(self->parser->section) != LoopGuard::None) return false;
@@ -1804,9 +1827,12 @@ void handle_chat_completions(
         GenerateStats stats = engine.generate_with_hint(
             buffers.prompt_tokens, enc.prompt_len, enc.system_prefix_tokens,
             gen_limit, static_cast<uint32_t>(req_mtp), buffers.gen_tokens, gen_limit, NonStreamCtx::on_token, &ctx, vision_in);
+        if (g_stop_requested.load(std::memory_order_acquire)) return;
         if (!ctx.hit_stop) {
             resolve_loops(stats, NonStreamCtx::on_token, &ctx, [&] { ctx.scanned_len = 0; });
+            if (g_stop_requested.load(std::memory_order_acquire)) return;
             if (!loop_guard.stopped) (void)repair_tool_call(stats, NonStreamCtx::on_token, &ctx, [&] { ctx.scanned_len = 0; });
+            if (g_stop_requested.load(std::memory_order_acquire)) return;
         }
 
         const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
@@ -1887,6 +1913,10 @@ void handle_chat_completions(
 
         static bool on_token(void* p, int32_t tid) {
             auto* self = static_cast<StreamCtx*>(p);
+            if (g_stop_requested.load(std::memory_order_acquire)) {
+                self->conn_ok = false;
+                return false;
+            }
             const auto delta = self->parser->feed(tid);
             const bool loop_hit = self->guard->observe(self->parser->section) != LoopGuard::None;
             if (!delta.reasoning.empty()) {
@@ -2243,6 +2273,7 @@ void handle_text_completions(
             size_t scanned_len = 0;
             bool hit_stop = false;
             static bool on_token(void* p, int32_t tid) {
+                if (g_stop_requested.load(std::memory_order_acquire)) return false;
                 auto* self = static_cast<CmplCtx*>(p);
                 if (tid == self->parser->tokenizer->id_eos) return false;
                 (void)self->parser->feed(tid);
@@ -2264,6 +2295,7 @@ void handle_text_completions(
 
         const GenerateStats stats = engine.generate(
             buffers.prompt_tokens, prompt_len, gen_limit, static_cast<uint32_t>(req_mtp), nullptr, 0, CmplCtx::on_token, &cctx);
+        if (g_stop_requested.load(std::memory_order_acquire)) return;
         const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
         const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
         const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
@@ -2313,6 +2345,10 @@ void handle_text_completions(
         bool conn_ok = true;
         static bool on_token(void* p, int32_t tid) {
             auto* self = static_cast<StreamCmplCtx*>(p);
+            if (g_stop_requested.load(std::memory_order_acquire)) {
+                self->conn_ok = false;
+                return false;
+            }
             if (tid == self->parser->tokenizer->id_eos) return false;
             const auto d = self->parser->feed(tid);
             if (!d.content.empty()) {
@@ -2406,10 +2442,14 @@ void handle_tokenize(
 
     size_t tok_count = 0;
     if (!messages_json.empty() && messages_json[0] == '[') {
-        RequestImages req_images{};
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, true, tok_buffers, req_images);
-        if (enc.overflow || enc.image_error) {
+            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, true, tok_buffers, nullptr);
+        if (enc.image_error) {
+            tlk.unlock();
+            send_error_json(fd, 400, "Image inputs are not supported in /tokenize", "invalid_request_error", resp_buf, resp_cap);
+            return;
+        }
+        if (enc.overflow) {
             tlk.unlock();
             send_error_json(fd, 400, "Failed to tokenize messages", "invalid_request_error", resp_buf, resp_cap);
             return;
@@ -2423,19 +2463,31 @@ void handle_tokenize(
         return;
     }
 
-    ByteWriter bw(resp_buf, resp_cap);
-    bool ok = bw.try_append_fmt("{\"count\":%zu,\"max_model_len\":%u,\"tokens\":[", tok_count, config.context_tokens_max);
-    for (size_t i = 0; i < tok_count && ok; ++i) {
-        if (i > 0) ok = ok && bw.try_append_byte(',');
-        ok = ok && bw.try_append_fmt("%d", tok_buffers.prompt_tokens[i]);
+    auto format_tokenize = [&](char* dst, size_t cap, std::string_view* out) -> bool {
+        ByteWriter bw(dst, cap);
+        bool ok = bw.try_append_fmt("{\"count\":%zu,\"max_model_len\":%u,\"tokens\":[", tok_count, config.context_tokens_max);
+        for (size_t i = 0; i < tok_count && ok; ++i) {
+            if (i > 0) ok = ok && bw.try_append_byte(',');
+            ok = ok && bw.try_append_fmt("%d", tok_buffers.prompt_tokens[i]);
+        }
+        ok = ok && bw.try_append_slice("]}");
+        if (ok) *out = bw.slice();
+        return ok;
+    };
+
+    std::string_view resp_slice;
+    std::vector<char> large_resp;
+    bool ok = format_tokenize(resp_buf, resp_cap, &resp_slice);
+    if (!ok && kResponseBufferBytes > resp_cap) {
+        large_resp.resize(kResponseBufferBytes);
+        ok = format_tokenize(large_resp.data(), large_resp.size(), &resp_slice);
     }
-    ok = ok && bw.try_append_slice("]}");
     tlk.unlock();
     if (!ok) {
-        send_error_json(fd, 500, "Tokenize response exceeded buffer", "server_error", resp_buf, resp_cap);
+        send_error_json(fd, 500, "Tokenize response exceeded 16 MiB buffer", "server_error", resp_buf, resp_cap);
         return;
     }
-    send_json_response(fd, 200, bw.slice());
+    send_json_response(fd, 200, resp_slice);
 }
 
 void handle_detokenize(
@@ -2829,6 +2881,7 @@ void handle_semif_score(
     const char* err = nullptr;
 
     if (body[pos] == '{') {
+        if (g_stop_requested.load(std::memory_order_acquire)) return;
         const size_t rstart = pos;
         skip_json_value(body, pos);
         if (!score_semif_row(body.substr(rstart, pos - rstart), engine, tokenizer, config, buffers, slot_tids, bw, &err)) {
@@ -2843,12 +2896,19 @@ void handle_semif_score(
         return;
     }
 
+    constexpr size_t kMaxScoreBatchRows = 1024;
     ++pos;
     bool ok = bw.try_append_byte('[');
     size_t row_count = 0;
     while (pos < body.size() && ok) {
+        if (g_stop_requested.load(std::memory_order_acquire)) return;
         skip_ws(body, pos);
         if (pos >= body.size() || body[pos] == ']') break;
+        if (row_count >= kMaxScoreBatchRows) {
+            err = "Score batch exceeds maximum of 1024 rows";
+            ok = false;
+            break;
+        }
         if (body[pos] != '{') {
             err = "Each element in score batch must be a JSON object";
             ok = false;
@@ -2896,7 +2956,7 @@ struct ConnSlot {
     char* sse_buf = nullptr;
     int32_t* gen_tokens = nullptr;
     bool in_use = false;
-    std::atomic<int> client_fd{-1};
+    int client_fd = -1; // Guarded by slots_mu
 
     void init() {
         request_buf = alloc_host_zeroed<char>(kRequestBufferBytes);
@@ -2949,6 +3009,7 @@ struct BatchJob {
     uint32_t head = 0;
     uint32_t tail = 0;
     bool done = false;
+    bool overflowed = false;
     std::atomic<bool> cancelled{false};
 
     bool push_token(int32_t tok) {
@@ -2960,6 +3021,7 @@ struct BatchJob {
             return true;
         }
         // Backpressure overflow: cancel instead of silently dropping tokens.
+        overflowed = true;
         cancelled.store(true, std::memory_order_release);
         cv.notify_one();
         return false;
@@ -3052,7 +3114,8 @@ struct ContinuousScheduler {
         uint32_t max_new_tokens, uint32_t req_mtp,
         const SampleParams& sp,
         int32_t* out_tokens, size_t out_cap,
-        TokenCallbackFn on_token, void* cb_ctx) {
+        TokenCallbackFn on_token, void* cb_ctx,
+        bool* out_overflowed = nullptr) {
         BatchJob job{};
         job.prompt_ptr = prompt_ptr;
         job.prompt_len = prompt_len;
@@ -3112,6 +3175,10 @@ struct ContinuousScheduler {
                 }
             }
             if (is_done) break;
+        }
+        if (out_overflowed) {
+            std::lock_guard<std::mutex> lk(job.mu);
+            *out_overflowed = job.overflowed;
         }
         return job.stats;
     }
@@ -3188,11 +3255,15 @@ struct ContinuousScheduler {
                     prefer_pending = false;
                     lk.unlock();
                     drop_slot0_adaptive();
-                    engine->spill_stale_parked_sessions();
                     lk.lock();
-                    cv.wait_for(lk, std::chrono::seconds(5), [&] {
+                    const bool woke = cv.wait_for(lk, std::chrono::seconds(5), [&] {
                         return !pending.empty() || exclusive_waiters > 0 || stop_flag;
                     });
+                    if (!woke && !stop_flag && pending.empty() && exclusive_waiters == 0) {
+                        lk.unlock();
+                        engine->spill_stale_parked_sessions();
+                        lk.lock();
+                    }
                     continue;
                 }
 
@@ -3656,15 +3727,11 @@ void handle_chat_completions_batched(
     if (!has_seed) req_seed = local_prng;
     {
         std::unique_lock<std::mutex> tlk(g_tok_mutex);
-        RequestImages req_images{};
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, batched_tok_buffers, req_images);
+            tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, enable_thinking, batched_tok_buffers, nullptr);
         if (enc.image_error) {
-            tlk.unlock();
-            send_error_json(fd, 400, "Failed to fetch or decode image input", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
-        }
-        if (req_images.count > 0) {
+            // Image part detected (e.g. via JSON Unicode escapes bypassing has_images_hint):
+            // never fetch/decode images under g_tok_mutex; delegate to exclusive handler.
             tlk.unlock();
             EngineLock engine_lock;
             handle_chat_completions(fd, body, engine, tokenizer, config, shared_buffers, prng_state);
@@ -3742,9 +3809,14 @@ void handle_chat_completions_batched(
             }
         } ctx{&parser, &stops, &loop_guard};
 
+        bool ring_overflowed = false;
         const GenerateStats stats = g_scheduler.run_batched(
             fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
-            sp, slot.gen_tokens, gen_limit, NonStreamCtx::on_token, &ctx);
+            sp, slot.gen_tokens, gen_limit, NonStreamCtx::on_token, &ctx, &ring_overflowed);
+        if (ring_overflowed) {
+            send_error_json(fd, 500, "Output token ring overflow (client too slow)", "server_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
 
         const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
         const char* finish_reason = (parser.tool_call_count > 0) ? "tool_calls"
@@ -3824,6 +3896,10 @@ void handle_chat_completions_batched(
 
         static bool on_token(void* p, int32_t tid) {
             auto* self = static_cast<StreamCtx*>(p);
+            if (g_stop_requested.load(std::memory_order_acquire)) {
+                self->conn_ok = false;
+                return false;
+            }
             const auto delta = self->parser->feed(tid);
             const bool loop_hit = self->guard->observe(self->parser->section) != LoopGuard::None;
             if (loop_hit) self->guard->stopped = true;
@@ -3871,10 +3947,11 @@ void handle_chat_completions_batched(
         }
     } sctx{fd, frame_prefix, &parser, &stops, &loop_guard};
 
+    bool ring_overflowed = false;
     const GenerateStats stats = g_scheduler.run_batched(
         fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
-        sp, slot.gen_tokens, gen_limit, StreamCtx::on_token, &sctx);
-    if (!sctx.conn_ok) return;
+        sp, slot.gen_tokens, gen_limit, StreamCtx::on_token, &sctx, &ring_overflowed);
+    if (!sctx.conn_ok || ring_overflowed) return;
 
     if (stops.count > 0 && !sctx.hit_stop && sctx.emitted_len < parser.content_writer.length) {
         const std::string_view rem = parser.content_writer.slice().substr(sctx.emitted_len);
@@ -3967,13 +4044,19 @@ void append_lora_list(ByteWriter& bw, Engine& engine) {
     bw.append_slice("]");
 }
 
-bool path_under_root(const std::string& path, std::string_view root) {
-    if (root.empty()) return true;
-    char rp[PATH_MAX], rr[PATH_MAX];
-    const std::string root_s(root);
-    if (!::realpath(path.c_str(), rp) || !::realpath(root_s.c_str(), rr)) return false;
-    const size_t n = std::strlen(rr);
-    return std::strncmp(rp, rr, n) == 0 && (rp[n] == '/' || rp[n] == '\0' || (n == 1 && rr[0] == '/'));
+bool path_under_root(const std::string& path, std::string_view root, std::string* canonical_out = nullptr) {
+    char rp[PATH_MAX];
+    if (!::realpath(path.c_str(), rp)) return false;
+    if (!root.empty()) {
+        char rr[PATH_MAX];
+        const std::string root_s(root);
+        if (!::realpath(root_s.c_str(), rr)) return false;
+        const size_t n = std::strlen(rr);
+        const bool ok = std::strncmp(rp, rr, n) == 0 && (rp[n] == '/' || rp[n] == '\0' || (n == 1 && rr[0] == '/'));
+        if (!ok) return false;
+    }
+    if (canonical_out) *canonical_out = rp;
+    return true;
 }
 
 void handle_lora_load(int fd, std::string_view body, Engine& engine, const ServerConfig& config, char* small_buf) {
@@ -3998,12 +4081,13 @@ void handle_lora_load(int fd, std::string_view body, Engine& engine, const Serve
     }
     std::string dir(path);
     if (dir[0] != '/') dir = std::string(config.lora_root) + "/" + dir;
-    if (!path_under_root(dir, config.lora_root)) {
+    std::string canonical_dir;
+    if (!path_under_root(dir, config.lora_root, &canonical_dir)) {
         send_error_json(fd, 400, "lora_path must be an existing directory under the server's --lora-root", "invalid_request_error", small_buf, kSmallBufBytes);
         return;
     }
     std::string err;
-    if (engine.lora_load(std::string(name), dir, &err) < 0) {
+    if (engine.lora_load(std::string(name), canonical_dir, &err) < 0) {
         const int code = (err.find("already loaded") != std::string::npos) ? 409 : 400;
         send_error_json(fd, code, err.c_str(), "invalid_request_error", small_buf, kSmallBufBytes);
         return;
@@ -4050,6 +4134,10 @@ void handle_connection(
     }
     if (rr.status == HttpReadStatus::PayloadTooLarge) {
         send_error_json(fd, 413, "Request body exceeds 32 MiB static HTTP buffer", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+        return;
+    }
+    if (rr.status == HttpReadStatus::HeaderFieldsTooLarge) {
+        send_error_json(fd, 431, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
         return;
     }
     if (rr.status == HttpReadStatus::NotImplemented) {
@@ -4275,8 +4363,6 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
     SQUID_ASSERT(config.context_tokens_max >= 64);
 
     std::signal(SIGPIPE, SIG_IGN);
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
 
     auto bind_listener = [&](uint16_t bind_port) -> int {
         int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -4323,9 +4409,17 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
         }
     }
 
+    int stop_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (stop_efd < 0) {
+        if (semif_fd >= 0) ::close(semif_fd);
+        ::close(listen_fd);
+        return 1;
+    }
+
     g_stop_requested.store(false, std::memory_order_release);
-    g_listen_fd.store(listen_fd, std::memory_order_release);
-    g_semif_fd.store(semif_fd, std::memory_order_release);
+    g_stop_efd.store(stop_efd, std::memory_order_release);
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
     engine.enable_prefix_cache(config.prefix_sessions, config.session_dir, config.weights_id);
 
     ServerBuffers buffers{};
@@ -4366,25 +4460,23 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
     sock_timeout.tv_usec = 0;
 
     while (!g_stop_requested.load(std::memory_order_acquire)) {
-        pollfd pfds[2]{};
+        pollfd pfds[3]{};
         nfds_t nfds = 0;
+        pfds[nfds++] = {stop_efd, POLLIN, 0};
         pfds[nfds++] = {listen_fd, POLLIN, 0};
         if (semif_fd >= 0) pfds[nfds++] = {semif_fd, POLLIN, 0};
 
-        int ready = ::poll(pfds, nfds, g_scheduler.enabled ? -1 : 5000);
-        if (ready == 0) {
-            if (!g_scheduler.enabled && g_engine_mutex.try_lock()) {
-                engine.spill_stale_parked_sessions();
-                g_engine_mutex.unlock();
-            }
-            continue;
-        }
+        int ready = ::poll(pfds, nfds, -1);
         if (ready < 0) {
             if (g_stop_requested.load(std::memory_order_acquire)) break;
             if (errno == EINTR) continue;
             continue;
         }
-        for (nfds_t i = 0; i < nfds; ++i) {
+        if ((pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) ||
+            g_stop_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+        for (nfds_t i = 1; i < nfds; ++i) {
             if (!(pfds[i].revents & POLLIN)) continue;
             int client_fd = ::accept(pfds[i].fd, nullptr, nullptr);
             if (client_fd < 0) continue;
@@ -4396,7 +4488,14 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
             ConnSlot* slot = nullptr;
             {
                 std::lock_guard<std::mutex> g(slots_mu);
-                for (auto& sl : slots) if (!sl.in_use) { sl.in_use = true; slot = &sl; break; }
+                for (auto& sl : slots) {
+                    if (!sl.in_use) {
+                        sl.in_use = true;
+                        sl.client_fd = client_fd;
+                        slot = &sl;
+                        break;
+                    }
+                }
             }
             if (!slot) {
                 (void)send_all(client_fd,
@@ -4407,14 +4506,14 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
                 continue;
             }
             const bool on_semif = (pfds[i].fd == semif_fd);
-            slot->client_fd.store(client_fd, std::memory_order_release);
             active_conns.fetch_add(1, std::memory_order_acq_rel);
             std::thread([&, client_fd, slot, on_semif] {
                 handle_connection(client_fd, engine, tokenizer, config, buffers, batched_tok_buffers, *slot, prng_state, on_semif);
-                slot->client_fd.store(-1, std::memory_order_release);
-                ::close(client_fd);
                 {
                     std::lock_guard<std::mutex> g(slots_mu);
+                    const int cfd = slot->client_fd;
+                    slot->client_fd = -1;
+                    if (cfd >= 0) ::close(cfd);
                     slot->in_use = false;
                 }
                 active_conns.fetch_sub(1, std::memory_order_acq_rel);
@@ -4427,8 +4526,7 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
     {
         std::lock_guard<std::mutex> g(slots_mu);
         for (auto& sl : slots) {
-            const int cfd = sl.client_fd.load(std::memory_order_acquire);
-            if (cfd >= 0) (void)::shutdown(cfd, SHUT_RDWR);
+            if (sl.client_fd >= 0) (void)::shutdown(sl.client_fd, SHUT_RDWR);
         }
     }
     while (active_conns.load(std::memory_order_acquire) > 0) {
@@ -4438,10 +4536,12 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
     buffers.deinit();
     batched_tok_buffers.deinit();
     for (auto& sl : slots) sl.deinit();
-    int rem_fd = g_listen_fd.exchange(-1, std::memory_order_acq_rel);
-    if (rem_fd >= 0) ::close(rem_fd);
-    int rem_sfd = g_semif_fd.exchange(-1, std::memory_order_acq_rel);
-    if (rem_sfd >= 0) ::close(rem_sfd);
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    const int efd = g_stop_efd.exchange(-1, std::memory_order_acq_rel);
+    if (efd >= 0) ::close(efd);
+    if (listen_fd >= 0) ::close(listen_fd);
+    if (semif_fd >= 0) ::close(semif_fd);
     printf("[server] Shutdown complete.\n");
     std::fflush(stdout);
     return 0;

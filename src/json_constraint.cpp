@@ -1139,7 +1139,7 @@ void JsonMatcher::stack_allowed_bytes(const Stack& s, uint64_t mask[4], int guar
                 std::memset(&child, 0, sizeof(Frame));
                 child.kind = kValue;
                 child.node = n.items;
-                stack_allowed_bytes(t, mask, guard + 1);
+                stack_allowed_bytes(t, mask, guard);
             }
         } else if (f.st == kArrAfterValue) {
             add_ws();
@@ -1154,7 +1154,7 @@ void JsonMatcher::stack_allowed_bytes(const Stack& s, uint64_t mask[4], int guar
             std::memset(&child, 0, sizeof(Frame));
             child.kind = kValue;
             child.node = n.items;
-            stack_allowed_bytes(t, mask, guard + 1);
+            stack_allowed_bytes(t, mask, guard);
         }
         return;
     }
@@ -1200,7 +1200,7 @@ void JsonMatcher::stack_allowed_bytes(const Stack& s, uint64_t mask[4], int guar
             Stack t;
             copy_stack(t, s);
             t.depth--;
-            stack_allowed_bytes(t, mask, guard + 1);
+            stack_allowed_bytes(t, mask, guard);
         }
         return;
     }
@@ -1230,7 +1230,7 @@ void JsonMatcher::stack_allowed_bytes(const Stack& s, uint64_t mask[4], int guar
             Stack t;
             copy_stack(t, s);
             t.depth--;
-            stack_allowed_bytes(t, mask, guard + 1);
+            stack_allowed_bytes(t, mask, guard);
         }
         return;
     }

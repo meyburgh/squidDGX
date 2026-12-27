@@ -62,13 +62,13 @@ struct TokenizerScratch {
     int32_t* bpe_next = nullptr;
     uint64_t* bpe_heap = nullptr;
     PieceCacheEntry* piece_cache = nullptr;
-    const void* piece_cache_owner = nullptr;
+    uint64_t piece_cache_load_id = 0;
     uint16_t piece_cache_generation = 0;
     bool piece_cache_enabled = false;
 
     void init();
     void deinit();
-    void begin_encode(size_t text_len, const void* owner = nullptr);
+    void begin_encode(size_t text_len, uint64_t owner_load_id = 0);
 };
 
 struct Tokenizer {
@@ -83,6 +83,7 @@ struct Tokenizer {
     uint32_t vocab_count = 0;
     uint32_t merge_count = 0;
     uint32_t max_token_id = 0;
+    uint64_t load_id = 0;
 
     int32_t id_message_model = 200001;
     int32_t id_thinking = 200008;

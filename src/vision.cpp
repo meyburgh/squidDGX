@@ -140,7 +140,24 @@ bool is_blocked_sockaddr(const struct sockaddr* sa) {
         if (all_zero && (b[15] == 0 || b[15] == 1)) return true;       // :: and ::1
         if ((b[0] & 0xFEu) == 0xFCu) return true;                      // fc00::/7 (ULA)
         if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;     // fe80::/10 (link-local)
+        if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true;     // fec0::/10 (deprecated site-local)
         if (b[0] == 0xFFu) return true;                                // ff00::/8 (multicast)
+        if (b[0] == 0x20u && b[1] == 0x02u) return true;               // 2002::/16 (6to4)
+        // NAT64: 64:ff9b::/96 (RFC 6052) and 64:ff9b:1::/48 (RFC 8215)
+        if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
+            if (b[4] == 0x00u && b[5] == 0x01u) return true;           // 64:ff9b:1::/48
+            bool nat64_wk = true;
+            for (int i = 4; i < 12; ++i) {
+                if (b[i] != 0) { nat64_wk = false; break; }
+            }
+            if (nat64_wk) return true;                                 // 64:ff9b::/96
+        }
+        // IPv4-translated IPv6 ::ffff:0:0:0/96 (RFC 2765)
+        bool v4_translated = (b[8] == 0xFFu && b[9] == 0xFFu && b[10] == 0x00u && b[11] == 0x00u);
+        for (int i = 0; i < 8 && v4_translated; ++i) {
+            if (b[i] != 0) v4_translated = false;
+        }
+        if (v4_translated) return true;
         // IPv4-mapped IPv6 ::ffff:w.x.y.z
         bool v4_mapped = (b[10] == 0xFFu && b[11] == 0xFFu);
         for (int i = 0; i < 10 && v4_mapped; ++i) {
@@ -277,6 +294,7 @@ bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len) {
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dbuf);
     curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, curl_opensocket_cb);

@@ -1866,6 +1866,31 @@ static void test_json_constraint_security_and_mask_parity() {
             }
         }
     }
+
+    // 6. 8-deep anyOf inside an array: first_mask_ recursion guard must match feed()
+    {
+        squid::JsonSchema s;
+        SQUID_ASSERT(s.compile(
+            R"({"type":"array","items":{"anyOf":[{"anyOf":[{"anyOf":[{"anyOf":[{"anyOf":[{"anyOf":[{"anyOf":[{"anyOf":[{"type":"integer"}]}]}]}]}]}]}]}]}})",
+            &err));
+        const char* arr_prefixes[] = {"[", "[1,"};
+        for (const char* pfx : arr_prefixes) {
+            squid::JsonMatcher m;
+            m.init(&s);
+            SQUID_ASSERT(m.advance(pfx));
+            SQUID_ASSERT(m.accepts("5"));
+            SQUID_ASSERT(m.accepts("-"));
+            SQUID_ASSERT(!m.accepts("x"));
+            for (int b = 0; b < 256; ++b) {
+                const char ch = static_cast<char>(b);
+                const std::string_view sv(&ch, 1);
+                const bool via_accepts = m.accepts(sv);
+                squid::JsonMatcher raw(m);
+                const bool via_raw = raw.advance_in_place(sv);
+                SQUID_ASSERT(via_accepts == via_raw);
+            }
+        }
+    }
 }
 
 static void test_vram_arena_overflow_guards() {
@@ -1957,6 +1982,31 @@ static void test_bpe_long_piece_and_persistent_cache() {
         for (size_t i = 0; i < n_long; ++i) SQUID_ASSERT(out[i] == 103);
         // Should finish in a few ms (even under Valgrind, well under 2000ms vs multi-second O(L^2) stall)
         printf("[test_unit] BPE 16KiB unbroken piece: %zu tokens in %.2fms\n", n_long, ms);
+
+        // 3. Reloading Tokenizer in-place at the same address must invalidate scratch.piece_cache
+        const uint64_t load_id_1 = tok.load_id;
+        SQUID_ASSERT(load_id_1 != 0);
+        tok.deinit();
+
+        std::string j2 = "{\"added_tokens\":[],\"model\":{\"vocab\":{";
+        for (int b = 33; b <= 126; ++b) {
+            std::string k;
+            if (b == '"' || b == '\\') { k.push_back('\\'); k.push_back(static_cast<char>(b)); }
+            else k.push_back(static_cast<char>(b));
+            j2 += "\"" + k + "\":" + std::to_string(b - 33) + ",";
+        }
+        j2 += "\"ab\":200,\"cd\":201,\"abcd\":202,\"abcdabcd\":203";
+        j2 += "},\"merges\":[[\"a\",\"b\"],[\"c\",\"d\"],[\"ab\",\"cd\"],[\"abcd\",\"abcd\"]]}}";
+        int fd2 = ::open(tok_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        SQUID_ASSERT(fd2 >= 0);
+        SQUID_ASSERT(::write(fd2, j2.data(), j2.size()) == static_cast<ssize_t>(j2.size()));
+        ::close(fd2);
+
+        SQUID_ASSERT(tok.load(tmpdir));
+        SQUID_ASSERT(tok.load_id > load_id_1);
+        const size_t n_reloaded = tok.encode_into("abcdabcd", false, scratch, out.data(), out.size());
+        SQUID_ASSERT(n_reloaded == 1 && out[0] == 203);
+        SQUID_ASSERT(scratch.piece_cache_generation != gen1);
 
         scratch.deinit();
         tok.deinit();

@@ -1628,6 +1628,31 @@ void launch_prefill_local_sconv_prep_store(
         k_proj, v_proj, k_ring, v_ring, B, d_pos);
 }
 
+template <int KV_FMT>
+__global__ void __launch_bounds__(128)
+qbox_build_prefill_pages_kernel(
+    const void* __restrict__ k_cache,
+    const __half* __restrict__ k_scale,
+    int kv_cap,
+    int B,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ page_table,
+    KVPageBox* __restrict__ qbox_pages) {
+    const int kvh = blockIdx.x;
+    const int pos0 = *d_pos;
+    const int end_pos = pos0 + B;
+    if (B <= 0) return;
+    const int first_lp = pos0 >> KV_PAGE_SHIFT;
+    const int last_lp = (end_pos - 1) >> KV_PAGE_SHIFT;
+    const int lp = first_lp + blockIdx.y;
+    if (lp > last_lp) return;
+
+    const int pg_start = lp << KV_PAGE_SHIFT;
+    const int n_toks = min(KV_PAGE_SIZE, end_pos - pg_start);
+    const int phys_page = kv_phys_slot(page_table, pg_start, kv_cap) >> KV_PAGE_SHIFT;
+    qbox_build_one_page_128<KV_FMT>(k_cache, k_scale, phys_page, kvh, n_toks, qbox_pages);
+}
+
 void launch_prefill_global_sconv_prep_store(
     float* qrgs, float* k_proj, float* v_proj,
     const __half* in_k_h, const __half* in_v_h,
@@ -1639,7 +1664,8 @@ void launch_prefill_global_sconv_prep_store(
     KVFormat kv_fmt, int kv_cap,
     float* scratch_taps, __half* w_f16_scratch,
     int B, const int32_t* d_pos, cudaStream_t stream, const int32_t* page_table,
-    const LoraRowMap* lora_rm, const LoraModule* lora_kw, const LoraModule* lora_vw) {
+    const LoraRowMap* lora_rm, const LoraModule* lora_kw, const LoraModule* lora_vw,
+    KVPageBox* qbox_pages) {
     // 1. Batched cuBLAS FP16 TC dynamic tap projections ([32, 2304] x [B, 2304])
     float* k_taps = scratch_taps;
     float* v_taps = scratch_taps + (size_t)B * 32;
@@ -1657,18 +1683,31 @@ void launch_prefill_global_sconv_prep_store(
 
     // 2. 1-launch 2D-parallel fused dynamic sconv + Q/R/K clip (log-pos tau) + V RMSNorm + quantized KV store!
     dim3 grid(64, B);
+    const int max_touched_pages = (B + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 1;
     if (kv_fmt == KVFormat::FP8) {
         p_global_attn_prep_store_kernel<1><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_taps, v_taps, k_ring, v_ring,
             q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, page_table);
+        if (qbox_pages != nullptr && B > 0) {
+            qbox_build_prefill_pages_kernel<1><<<dim3(NUM_KV_HEADS, max_touched_pages), 128, 0, stream>>>(
+                k_cache, k_scale, kv_cap, B, d_pos, page_table, qbox_pages);
+        }
     } else if (kv_fmt == KVFormat::Q4) {
         p_global_attn_prep_store_kernel<2><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_taps, v_taps, k_ring, v_ring,
             q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, page_table);
+        if (qbox_pages != nullptr && B > 0) {
+            qbox_build_prefill_pages_kernel<2><<<dim3(NUM_KV_HEADS, max_touched_pages), 128, 0, stream>>>(
+                k_cache, k_scale, kv_cap, B, d_pos, page_table, qbox_pages);
+        }
     } else {
         p_global_attn_prep_store_kernel<0><<<grid, 128, 0, stream>>>(
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_taps, v_taps, k_ring, v_ring,
             q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, page_table);
+        if (qbox_pages != nullptr && B > 0) {
+            qbox_build_prefill_pages_kernel<0><<<dim3(NUM_KV_HEADS, max_touched_pages), 128, 0, stream>>>(
+                k_cache, k_scale, kv_cap, B, d_pos, page_table, qbox_pages);
+        }
     }
     p_kv_ring_commit_kernel<<<dim3((KV_DIM >> 2) / 256, 2), 256, 0, stream>>>(
         k_proj, v_proj, k_ring, v_ring, B, d_pos);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "kv_qbox.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -443,9 +444,80 @@ __device__ __forceinline__ uint4 load_kv_8elems_h2x4(
     return *reinterpret_cast<uint4*>(h);
 }
 
+// Load 1 KV element at (slot, kvh, dim) for 128-thread cooperative QBox page summarization.
+template <int KV_FMT>
+__device__ __forceinline__ float load_kv_1elem(
+    const void* __restrict__ cache, const __half* __restrict__ scales,
+    int slot, int kvh, int dim) {
+    if constexpr (KV_FMT == 0) {
+        return __bfloat162float(__ldg(
+            static_cast<const __nv_bfloat16*>(cache) + (size_t)slot * KV_DIM + kvh * HEAD_DIM + dim));
+    } else if constexpr (KV_FMT == 1) {
+        uint8_t b = __ldg(static_cast<const uint8_t*>(cache) + (size_t)slot * KV_DIM + kvh * HEAD_DIM + dim);
+        float sc = __half2float(__ldg(scales + (size_t)slot * NUM_KV_HEADS + kvh));
+        return __half2float(__low2half(cvt_e4m3x2_to_half2(static_cast<uint16_t>(b)))) * sc;
+    } else {
+        uint8_t byte = __ldg(static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64 + (dim >> 1));
+        int nib = (dim & 1) ? ((byte >> 4) & 0xFu) : (byte & 0xFu);
+        float sc = __half2float(__ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (dim >> 6)));
+        return static_cast<float>(nib - 7) * sc;
+    }
+}
+
+// 128-thread cooperative builder for one KVPageBox from `n_toks` (1..KV_PAGE_SIZE) tokens in `phys_page`.
+template <int KV_FMT>
+__device__ __forceinline__ void qbox_build_one_page_128(
+    const void* __restrict__ k_cache,
+    const __half* __restrict__ k_scale,
+    int phys_page,
+    int kvh,
+    int n_toks,
+    KVPageBox* __restrict__ qbox_pages) {
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int base_slot = phys_page << KV_PAGE_SHIFT;
+
+    float lo = 1e30f;
+    float hi = -1e30f;
+    for (int t = 0; t < n_toks; ++t) {
+        const float v = load_kv_1elem<KV_FMT>(k_cache, k_scale, base_slot + t, kvh, tid);
+        lo = fminf(lo, v);
+        hi = fmaxf(hi, v);
+    }
+    if (n_toks <= 0) { lo = 0.0f; hi = 0.0f; }
+
+    __shared__ float sm_amax[4];
+    float wm = warp_max(fmaxf(fabsf(lo), fabsf(hi)));
+    if (lane == 0) sm_amax[warp] = wm;
+    __syncthreads();
+
+    __shared__ uint16_t s_scale_bits;
+    __shared__ float s_scale_f32;
+    if (tid == 0) {
+        float amax = fmaxf(fmaxf(sm_amax[0], sm_amax[1]), fmaxf(sm_amax[2], sm_amax[3]));
+        uint16_t sb = fp16_scale_ceil(amax);
+        s_scale_bits = sb;
+        s_scale_f32 = fp16_bits_to_f32(sb);
+    }
+    __syncthreads();
+
+    KVPageBox* dst = qbox_pages + (size_t)phys_page * NUM_KV_HEADS + kvh;
+    dst->k_min[tid] = qbox_pack_lo(lo, s_scale_f32);
+    dst->k_max[tid] = qbox_pack_hi(hi, s_scale_f32);
+    if (tid == 0) {
+        dst->scale_bits = s_scale_bits;
+        dst->count = static_cast<uint16_t>(n_toks);
+        dst->pad[0] = 0u;
+        dst->pad[1] = 0u;
+        dst->pad[2] = 0u;
+    }
+}
+
 // Shared Blackwell FP16 Tensor Core (m16n8k16 + ldmatrix.x4 / ldmatrix.x2.trans) Split-K Bulk Engine!
 // TILE_T = 32 (2 slices x 16 tokens): 17.4 KB SMEM (s_k + s_v together -> ONLY 2 syncs/tile, 4-5 blocks/SM!).
 // NM = 1 (THREADS=64) for Q_CNT <= 16 (B=1..5); NM = 2 (THREADS=128) for Q_CNT <= 32 (B=6..8, DSpark).
+// When `sel_pages != nullptr`, iterates over selected logical pages [p_start .. p_end) clamped to `t_end` (tail_start).
 template <int KV_FMT, int Q_CNT, int Q_STRIDE, int THREADS>
 __device__ __forceinline__ void run_tc_bulk_splitk(
     const float* __restrict__ q_base_ptr,
@@ -458,7 +530,10 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     float* __restrict__ split_buf,
     const int32_t* __restrict__ page_table = nullptr,
     int b_out_off = 0,
-    int q_cnt_rt = Q_CNT) {
+    int q_cnt_rt = Q_CNT,
+    const int32_t* __restrict__ sel_pages = nullptr,
+    int p_start = 0,
+    int p_end = 0) {
     constexpr int NM = (Q_CNT > 16) ? 2 : 1;
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -472,7 +547,8 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     float* s_d_out = split_buf + SPLIT_D_OFF;
     float* s_o_out = split_buf + SPLIT_O_OFF;
 
-    if (t_start >= t_end) {
+    const bool empty_work = sel_pages ? (p_start >= p_end) : (t_start >= t_end);
+    if (empty_work) {
         if (tid < q_cnt_rt) {
             int gqa = tid % GQA_RATIO;
             int b = b_out_off + tid / GQA_RATIO;
@@ -557,8 +633,13 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     int k_ld_col = (lane & 8);
     int v_ld_row = t_base + (lane & 15);
 
-    for (int t0 = t_start; t0 < t_end; t0 += 32) {
-        int tile_len = min(32, t_end - t0);
+    int seg_lo = sel_pages ? p_start : 0;
+    int seg_hi = sel_pages ? p_end : 1;
+    for (int seg = seg_lo; seg < seg_hi; ++seg) {
+        int cur_start = sel_pages ? (sel_pages[seg] << KV_PAGE_SHIFT) : t_start;
+        int cur_end   = sel_pages ? min(t_end, cur_start + KV_PAGE_SIZE) : t_end;
+        for (int t0 = cur_start; t0 < cur_end; t0 += 32) {
+            int tile_len = min(32, cur_end - t0);
         // 1. Load K AND V together in one coalesced HBM burst (512 tasks: 32 tok x 16 sub)
         #pragma unroll
         for (int idx = tid; idx < 512; idx += THREADS) {
@@ -660,6 +741,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
             }
         }
         __syncthreads();
+        }
     }
 
     // 4. Reduce the 2 token-slices per M-tile (all 16 queries at once in 16.4 KB SMEM!)

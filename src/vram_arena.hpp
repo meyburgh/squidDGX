@@ -4,6 +4,7 @@
 // One contiguous cudaMalloc per lifetime, 256-byte alignment, exact Pass1==Pass2 accounting.
 
 #include "config.hpp"
+#include "kv_qbox.cuh"
 #include "tiger.hpp"
 #include "../cuda/weights.hpp"
 #include <cuda_runtime.h>
@@ -50,6 +51,23 @@ inline uint64_t kv_cache_pair_vram_bytes(uint32_t capacity_tokens, KVFormat fmt)
     }
     SQUID_ASSERT(false);
     return 0;
+}
+
+inline uint32_t qbox_num_pages_for_ctx(uint32_t context_tokens_max) {
+    const uint32_t np = (context_tokens_max + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
+    if (np == 0u) return 1u;
+    return (np > static_cast<uint32_t>(MAX_KV_PAGES)) ? static_cast<uint32_t>(MAX_KV_PAGES) : np;
+}
+
+inline uint64_t qbox_metadata_vram_bytes(uint32_t context_tokens_max, uint32_t qbox_topk) {
+    if (qbox_topk == 0u) return 0u;
+    constexpr uint64_t a = VRAM_ALIGNMENT;
+    const uint64_t np = qbox_num_pages_for_ctx(context_tokens_max);
+    const uint64_t per_visit = align_up_u64(np * NUM_KV_HEADS * sizeof(KVPageBox), a);
+    const uint64_t sel_stride = qbox_sel_capacity(qbox_topk);
+    const uint64_t sel_pages = align_up_u64(static_cast<uint64_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS * sel_stride * sizeof(int32_t), a);
+    const uint64_t sel_counts = align_up_u64(static_cast<uint64_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS * sizeof(int32_t), a);
+    return 8ULL * per_visit + sel_pages + sel_counts;
 }
 
 inline bool read_spark_available_memory(uint64_t* out_bytes) {

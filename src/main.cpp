@@ -29,10 +29,10 @@ void print_usage() {
     static constexpr std::string_view kUsage =
         "squidDGX — C++20 + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n"
         "Usage:\n"
-        "  squidDGX serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4] [--ctx 262144] [--max-tokens 65536] [--mtp 7] [--max-batch 8] [--mtp-ramp 7,1,1,1,0,0,0,0] [--prefill-chunk 1024] [--no-batch-dspark-commit] [--spec-threshold 0.75] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--prefix-sessions 3] [--no-tool-constraint] [--max-reasoning-tokens 8192] [--no-loop-guard] [--model-name inkling-2-mini] [--effort none] [--api-key KEY | --api-key-file PATH] [--lora NAME=DIR]... [--max-loras 4] [--max-lora-rank 32] [--lora-root DIR]\n"
-        "  squidDGX generate <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV | --tokens-file PATH) [--image PATH]... [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 65536] [--ctx 262144] [--lora NAME=DIR --use-lora NAME]\n"
-        "  squidDGX bench    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--ablation PATH] [--max-tokens 128] [--runs 6] [--ctx 262144]\n"
-        "  squidDGX longctx  <model_dir> [--mode nvfp4|fp8|exact] [--kv bf16|fp8|q4] [--ctx 262144]\n"
+        "  squidDGX serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4] [--ctx 262144] [--qbox-topk 0] [--max-tokens 65536] [--mtp 7] [--max-batch 8] [--mtp-ramp 7,1,1,1,0,0,0,0] [--prefill-chunk 1024] [--no-batch-dspark-commit] [--spec-threshold 0.75] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--prefix-sessions 3] [--no-tool-constraint] [--max-reasoning-tokens 8192] [--no-loop-guard] [--model-name inkling-2-mini] [--effort none] [--api-key KEY | --api-key-file PATH] [--lora NAME=DIR]... [--max-loras 4] [--max-lora-rank 32] [--lora-root DIR]\n"
+        "  squidDGX generate <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV | --tokens-file PATH) [--image PATH]... [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 65536] [--ctx 262144] [--qbox-topk 0] [--lora NAME=DIR --use-lora NAME]\n"
+        "  squidDGX bench    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--mode nvfp4] [--kv bf16] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--ablation PATH] [--max-tokens 128] [--runs 6] [--ctx 262144] [--qbox-topk 0]\n"
+        "  squidDGX longctx  <model_dir> [--mode nvfp4|fp8|exact] [--kv bf16|fp8|q4] [--ctx 262144] [--qbox-topk 0]\n"
         "  squidDGX logits   <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens-file PATH) --out FILE [--mode nvfp4] [--kv bf16] [--ctx 262144]\n"
         "  squidDGX kld      <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens-file PATH) --ref FILE [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4] [--ctx 262144]\n"
         "  squidDGX tokenize <model_dir> (--prompt TEXT | --prompt-file PATH) [--raw]\n";
@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
     uint32_t max_tokens = (command == "bench") ? 128u : 65536u;
     uint32_t runs = 6;
     uint32_t ctx = 262144u;
+    uint32_t qbox_topk = 0;
     bool ctx_explicit = false;
     bool use_graphs = true;
     bool use_prompt_lookup = true;
@@ -268,6 +269,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--ctx" && has_val()) {
             ctx = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
             ctx_explicit = true;
+        } else if (arg == "--qbox-topk" && has_val()) {
+            qbox_topk = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
         } else if (arg == "--no-graph") { use_graphs = false; }
         else if (arg == "--no-prompt-lookup") { use_prompt_lookup = false; }
         else if (arg == "--raw") { raw_prompt = true; }
@@ -451,7 +454,7 @@ int main(int argc, char** argv) {
 
     if (!ctx_explicit) {
         // Default 262K context: shrink to what fits beside the weights (24-48 GB GPUs).
-        const uint32_t fitted = squid::Engine::fit_context_tokens(&model, ctx, kv_format, max_batch_slots);
+        const uint32_t fitted = squid::Engine::fit_context_tokens(&model, ctx, kv_format, max_batch_slots, qbox_topk);
         if (fitted == 0) {
             fprintf(stderr, "[memory] Not enough GPU memory for the runtime buffers even at a 4096-token context "
                             "(try --kv q4, --max-batch 1 or --mode nvfp4)\n");
@@ -472,7 +475,7 @@ int main(int argc, char** argv) {
     }
 
     squid::Engine engine{};
-    if (!engine.init(&model, ctx, use_graphs, kv_format, max_batch_slots)) {
+    if (!engine.init(&model, ctx, use_graphs, kv_format, max_batch_slots, qbox_topk)) {
         model.deinit();
         squid::free_host(prompt_ids_buf);
         if (need_tokenizer) tokenizer.deinit();

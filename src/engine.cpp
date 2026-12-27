@@ -150,9 +150,11 @@ uint64_t compute_runtime_vram_bytes(
     KVFormat kv_format,
     bool has_dspark,
     uint64_t draft_vocab_count,
-    uint64_t dspark_ws_floats) {
+    uint64_t dspark_ws_floats,
+    uint32_t qbox_topk) {
     constexpr uint64_t a = VRAM_ALIGNMENT;
     uint64_t total = 0;
+    const uint32_t qbox_np = (qbox_topk > 0u) ? qbox_num_pages_for_ctx(context_tokens_max) : 0u;
 
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
         const bool is_glob = schedule[vi].is_global;
@@ -162,6 +164,14 @@ uint64_t compute_runtime_vram_bytes(
         total += kv_cache_pair_vram_bytes(alloc_cap, vfmt);
         total += 2 * align_up_u64(static_cast<uint64_t>(max_batch_slots) * SCONV_RING_SLOTS * KV_DIM * 4, a);
         total += 2 * align_up_u64(static_cast<uint64_t>(max_batch_slots) * SCONV_RING_SLOTS * HIDDEN * 4, a);
+        if (is_glob && qbox_topk > 0u) {
+            total += align_up_u64(static_cast<uint64_t>(qbox_np) * NUM_KV_HEADS * sizeof(KVPageBox), a);
+        }
+    }
+    if (qbox_topk > 0u) {
+        const uint32_t sel_stride = qbox_sel_capacity(qbox_topk);
+        total += align_up_u64(static_cast<uint64_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS * sel_stride * sizeof(int32_t), a);
+        total += align_up_u64(static_cast<uint64_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS * sizeof(int32_t), a);
     }
 
     if (has_dspark) {
@@ -293,7 +303,7 @@ cudaGraphExec_t end_capture_and_instantiate(cudaStream_t stream) {
 
 } // namespace
 
-uint64_t Engine::runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots) {
+uint64_t Engine::runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in) {
     SQUID_ASSERT(loaded != nullptr);
     VisitInfo sched[NUM_VISITS];
     build_visit_schedule(sched);
@@ -302,23 +312,23 @@ uint64_t Engine::runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_
     const bool has_dspark = loaded->mw.dspark.loaded;
     const uint64_t draft_vocab_count = has_dspark ? static_cast<uint64_t>(loaded->mw.dspark.draft_vocab_size) : 0;
     return compute_runtime_vram_bytes(sched, max_ctx, slots, ds_slots, kv_fmt, has_dspark, draft_vocab_count,
-                                      compute_dspark_ws_floats(loaded->mw));
+                                      compute_dspark_ws_floats(loaded->mw), qbox_topk_in);
 }
 
-uint32_t Engine::fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots) {
+uint32_t Engine::fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in) {
     constexpr uint32_t kStep = 4096;
     const uint64_t budget = device_allocatable_bytes(loaded->arena.capacity_bytes);
-    if (runtime_vram_bytes_for(loaded, max_ctx, kv_fmt, batch_slots) <= budget) return max_ctx;
+    if (runtime_vram_bytes_for(loaded, max_ctx, kv_fmt, batch_slots, qbox_topk_in) <= budget) return max_ctx;
     uint32_t lo = 0, hi = max_ctx / kStep; // invariant: lo steps fit (0 == none), hi steps do not
-    if (runtime_vram_bytes_for(loaded, hi * kStep, kv_fmt, batch_slots) <= budget) return hi * kStep;
+    if (runtime_vram_bytes_for(loaded, hi * kStep, kv_fmt, batch_slots, qbox_topk_in) <= budget) return hi * kStep;
     while (hi - lo > 1) {
         const uint32_t mid = lo + (hi - lo) / 2;
-        if (runtime_vram_bytes_for(loaded, mid * kStep, kv_fmt, batch_slots) <= budget) lo = mid; else hi = mid;
+        if (runtime_vram_bytes_for(loaded, mid * kStep, kv_fmt, batch_slots, qbox_topk_in) <= budget) lo = mid; else hi = mid;
     }
     return lo * kStep;
 }
 
-bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots) {
+bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in) {
     SQUID_ASSERT(loaded != nullptr);
     SQUID_ASSERT(max_ctx >= 64);
     SQUID_ASSERT(arena.base_ptr == nullptr);
@@ -329,6 +339,9 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
     max_dspark_slots = std::min<uint32_t>(max_batch_slots, static_cast<uint32_t>(MAX_DSPARK_SLOTS));
     use_graphs = graphs;
     kv_format = kv_fmt;
+    qbox_topk = qbox_topk_in;
+    qbox_sel_stride = qbox_sel_capacity(qbox_topk);
+    qbox_num_pages = (qbox_topk > 0u) ? qbox_num_pages_for_ctx(context_tokens_max) : 0u;
     build_visit_schedule(schedule);
     kv_pool.init(context_tokens_max);
     identity_page_table_ready = false;
@@ -339,7 +352,7 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
 
     const uint64_t runtime_bytes = compute_runtime_vram_bytes(
         schedule, context_tokens_max, max_batch_slots, max_dspark_slots,
-        kv_format, has_dspark, draft_vocab_count, dspark_ws_floats);
+        kv_format, has_dspark, draft_vocab_count, dspark_ws_floats, qbox_topk);
     if (!check_device_memory(loaded->arena.capacity_bytes, runtime_bytes)) return false;
 
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -361,6 +374,15 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
         v_ring[vi] = arena.alloc_many<float>(static_cast<uint64_t>(max_batch_slots) * SCONV_RING_SLOTS * KV_DIM);
         attn_ring[vi] = arena.alloc_many<float>(static_cast<uint64_t>(max_batch_slots) * SCONV_RING_SLOTS * HIDDEN);
         mlp_ring[vi] = arena.alloc_many<float>(static_cast<uint64_t>(max_batch_slots) * SCONV_RING_SLOTS * HIDDEN);
+        if (is_glob && qbox_topk > 0u) {
+            qbox_pages[vi] = arena.alloc_many<KVPageBox>(static_cast<uint64_t>(qbox_num_pages) * NUM_KV_HEADS);
+        } else {
+            qbox_pages[vi] = nullptr;
+        }
+    }
+    if (qbox_topk > 0u) {
+        qbox_sel_pages = arena.alloc_many<int32_t>(static_cast<uint64_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS * qbox_sel_stride);
+        qbox_sel_counts = arena.alloc_many<int32_t>(static_cast<uint64_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS);
     }
 
     if (has_dspark) {
@@ -515,9 +537,9 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
     launch_prefill_warmup_cublas(stream);
 
     const double rt_gib = static_cast<double>(arena.capacity_bytes) / (1024.0 * 1024.0 * 1024.0);
-    printf("[engine] Initialized max_ctx=%u | kv=%s | slots=%u (ds=%u) | kv_pages=%ux%d | runtime VRAM=%.2f GiB (1 arena, %u slices) | graphs=%s\n",
+    printf("[engine] Initialized max_ctx=%u | kv=%s | slots=%u (ds=%u) | kv_pages=%ux%d | qbox_topk=%u | runtime VRAM=%.2f GiB (1 arena, %u slices) | graphs=%s\n",
            context_tokens_max, kv_format_name(kv_format), max_batch_slots, max_dspark_slots,
-           kv_pool.total_pages, KV_PAGE_SIZE, rt_gib, arena.allocation_count,
+           kv_pool.total_pages, KV_PAGE_SIZE, qbox_topk, rt_gib, arena.allocation_count,
            use_graphs ? "on" : "off");
     std::fflush(stdout);
     reset();
@@ -575,6 +597,9 @@ void Engine::reset() {
         CUDA_CHECK(cudaMemsetAsync(v_ring[vi], 0, SCONV_RING_SLOTS * KV_DIM * 4, stream));
         CUDA_CHECK(cudaMemsetAsync(attn_ring[vi], 0, SCONV_RING_SLOTS * HIDDEN * 4, stream));
         CUDA_CHECK(cudaMemsetAsync(mlp_ring[vi], 0, SCONV_RING_SLOTS * HIDDEN * 4, stream));
+        if (qbox_pages[vi] != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(qbox_pages[vi], 0, static_cast<size_t>(qbox_num_pages) * NUM_KV_HEADS * sizeof(KVPageBox), stream));
+        }
     }
     if (ds_f_ring) {
         CUDA_CHECK(cudaMemsetAsync(ds_f_ring, 0, SCONV_RING_SLOTS * HIDDEN * 4, stream));
@@ -1925,7 +1950,7 @@ void Engine::prefill_chunk_batched_slot(int slot_id, const int32_t* prompt_chunk
                 k_ring[vi] + kv_ring_off, v_ring[vi] + kv_ring_off, lw.q_clip_scale, lw.rel_clip_scale,
                 k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
                 kv_format, kv_cap[vi], p_ctrl_d, p_w_f16, b_i32, &p_pos_vec[0], stream, slot_pt,
-                &lrm, &lora_layers[l].attn[3], &lora_layers[l].attn[4]);
+                &lrm, &lora_layers[l].attn[3], &lora_layers[l].attn[4], qbox_pages[vi]);
             launch_prefill_flash_attn_tc(
                 p_qrgs, lw.rel_logits_proj, k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
                 kv_format, p_attn_gated_h, kv_cap[vi], 0, b_i32, &p_pos_vec[0], stream, slot_pt);
@@ -2307,7 +2332,8 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
                 lw.k_sconv_w, lw.v_sconv_w, lw.k_sconv_proj, lw.v_sconv_proj,
                 k_ring[vi], v_ring[vi], lw.q_clip_scale, lw.rel_clip_scale,
                 k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
-                kv_format, kv_cap[vi], batch_size, d_pos, stream, nullptr, slot0_pt, lrm.active ? d_lora_dyn : nullptr);
+                kv_format, kv_cap[vi], batch_size, d_pos, stream, nullptr, slot0_pt, lrm.active ? d_lora_dyn : nullptr,
+                qbox_pages[vi]);
         } else {
             launch_mega_local_sconv_prep_store(
                 qrgs, k_proj, v_proj, lw.k_sconv_w, lw.v_sconv_w,
@@ -2323,7 +2349,12 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
             use_half_dense ? nullptr : attn_gated,
             use_half_dense ? attn_gated_h : nullptr,
             kv_cap[vi], v.is_global ? 0 : SWA_WINDOW, batch_size, d_pos, stream,
-            v.is_global ? slot0_pt : nullptr);
+            v.is_global ? slot0_pt : nullptr,
+            v.is_global ? qbox_pages[vi] : nullptr,
+            v.is_global ? qbox_sel_pages : nullptr,
+            v.is_global ? qbox_sel_counts : nullptr,
+            v.is_global ? static_cast<int>(qbox_topk) : 0,
+            v.is_global ? static_cast<int>(qbox_sel_stride) : 0);
 
         if (use_half_dense) {
             launch_linear_h(lw.w_o, attn_gated_h, o_proj, batch_size, false, stream);
@@ -2648,7 +2679,8 @@ void Engine::record_batched_target_forward(
                 lw.k_sconv_w, lw.v_sconv_w, lw.k_sconv_proj, lw.v_sconv_proj,
                 k_ring[vi], v_ring[vi], lw.q_clip_scale, lw.rel_clip_scale,
                 k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
-                kv_format, kv_cap[vi], batch_size, d_pos, stream, d_tok_meta, pt_all, lrm.active ? d_lora_dyn : nullptr);
+                kv_format, kv_cap[vi], batch_size, d_pos, stream, d_tok_meta, pt_all, lrm.active ? d_lora_dyn : nullptr,
+                qbox_pages[vi]);
         } else {
             launch_mega_local_sconv_prep_store(
                 qrgs, k_proj, v_proj, lw.k_sconv_w, lw.v_sconv_w,
@@ -2665,7 +2697,12 @@ void Engine::record_batched_target_forward(
             use_half_dense ? attn_gated_h : nullptr,
             kv_cap[vi], v.is_global ? 0 : SWA_WINDOW,
             batch_size, num_seqs, max_seq_width, d_seq_meta, d_tok_meta,
-            v.is_global ? pt_all : nullptr, stream, ctx_bucket);
+            v.is_global ? pt_all : nullptr, stream, ctx_bucket,
+            v.is_global ? qbox_pages[vi] : nullptr,
+            v.is_global ? qbox_sel_pages : nullptr,
+            v.is_global ? qbox_sel_counts : nullptr,
+            v.is_global ? static_cast<int>(qbox_topk) : 0,
+            v.is_global ? static_cast<int>(qbox_sel_stride) : 0);
 
         if (use_half_dense) {
             launch_linear_h(lw.w_o, attn_gated_h, o_proj, batch_size, false, stream);
@@ -3103,7 +3140,7 @@ void Engine::prefill_multi_slot_chunk(
                     k_ring[vi] + kv_ring_off, v_ring[vi] + kv_ring_off, lw.q_clip_scale, lw.rel_clip_scale,
                     k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
                     kv_format, kv_cap[vi], p_ctrl_d, p_w_f16, len, &p_pos_vec[pos_base[ci]], stream, slot_pt,
-                    &crm, &lora_layers[l].attn[3], &lora_layers[l].attn[4]);
+                    &crm, &lora_layers[l].attn[3], &lora_layers[l].attn[4], qbox_pages[vi]);
                 launch_prefill_flash_attn_tc(
                     p_qrgs + off * QRGS_OUT_DIM, lw.rel_logits_proj, k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi],
                     kv_format, p_attn_gated_h + off * Q_DIM, kv_cap[vi], 0, len, &p_pos_vec[pos_base[ci]], stream, slot_pt);

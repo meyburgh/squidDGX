@@ -2,10 +2,13 @@
 
 #include "engine.hpp"
 #include "json_constraint.hpp"
+#include "kv_qbox.cuh"
 #include "tiger.hpp"
 #include "tokenizer.hpp"
 #include "vram_arena.hpp"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -238,6 +241,245 @@ static void test_parked_session_defaults() {
     static_assert(squid::PARK_STAGE_BYTES == 16ULL * 1024ULL * 1024ULL);
 }
 
+static uint64_t test_splitmix64(uint64_t* state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static float test_rand_uniform(uint64_t* state) {
+    return static_cast<float>(test_splitmix64(state) >> 40) * (1.0f / 16777216.0f) * 2.0f - 1.0f;
+}
+
+static void test_qbox_fp16_scale_ceil_and_ub_soundness() {
+    // 1. Outward-rounded fp16_scale_ceil edge cases + random sweep
+    const float edge_amaxes[] = {
+        0.0f, -0.0f, 1e-12f, 1e-8f, 5.9604645e-8f, 127.0f * 5.9604645e-8f,
+        1e-4f, 0.1234567f, 1.0f, 127.0f, 127.0001f, 255.9999f, 4096.5f,
+        65504.0f, 1000000.0f, squid::QBOX_MAX_AMAX
+    };
+    for (float amax : edge_amaxes) {
+        const uint16_t bits = squid::fp16_scale_ceil(amax);
+        const float s = squid::fp16_bits_to_f32(bits);
+        SQUID_ASSERT(s > 0.0f && std::isfinite(s));
+        if (amax > 0.0f) {
+            SQUID_ASSERT(127.0f * s >= amax);
+        }
+    }
+
+    uint64_t rng = 0x123456789abcdef0ULL;
+    for (int i = 0; i < 4096; ++i) {
+        const float exp_f = test_rand_uniform(&rng) * 20.0f; // 2^-20 .. 2^20
+        const float amax = std::min(squid::QBOX_MAX_AMAX, std::ldexp(1.0f + std::fabs(test_rand_uniform(&rng)), static_cast<int>(exp_f)));
+        const uint16_t bits = squid::fp16_scale_ceil(amax);
+        const float s = squid::fp16_bits_to_f32(bits);
+        SQUID_ASSERT(s > 0.0f && 127.0f * s >= amax);
+    }
+
+    // 2. Zero upper-bound violations across random + adversarial outlier pages & queries
+    constexpr int kPages = 32;
+    constexpr int kKeysPerPage = squid::KV_PAGE_SIZE;
+    constexpr int kQueries = 48;
+    std::vector<float> page_keys(static_cast<size_t>(kKeysPerPage) * squid::HEAD_DIM);
+    std::vector<float> queries(static_cast<size_t>(kQueries) * squid::HEAD_DIM);
+
+    for (int qi = 0; qi < kQueries; ++qi) {
+        float* q = queries.data() + static_cast<size_t>(qi) * squid::HEAD_DIM;
+        for (int d = 0; d < squid::HEAD_DIM; ++d) {
+            q[d] = test_rand_uniform(&rng) * 3.0f;
+        }
+        if (qi % 4 == 1) {
+            // Adversarial large sparse spike query
+            q[qi % squid::HEAD_DIM] = 1000.0f;
+            q[(qi * 7 + 3) % squid::HEAD_DIM] = -1000.0f;
+        } else if (qi % 4 == 2) {
+            // All negative query
+            for (int d = 0; d < squid::HEAD_DIM; ++d) q[d] = -std::fabs(q[d]) - 0.1f;
+        } else if (qi % 4 == 3) {
+            // Cancellation-heavy alternating large magnitudes
+            for (int d = 0; d < squid::HEAD_DIM; ++d) q[d] = (d & 1) ? 500.0f : -500.0f;
+        }
+    }
+
+    int elem_violations = 0;
+    int ub_violations = 0;
+    for (int p = 0; p < kPages; ++p) {
+        for (int t = 0; t < kKeysPerPage; ++t) {
+            float* kt = page_keys.data() + static_cast<size_t>(t) * squid::HEAD_DIM;
+            for (int d = 0; d < squid::HEAD_DIM; ++d) {
+                float v = test_rand_uniform(&rng) * 2.0f;
+                if (p % 4 == 1 && t == (p * 13) % kKeysPerPage && (d % 16 == 0)) {
+                    v *= 5000.0f; // extreme outlier spike
+                } else if (p % 4 == 2) {
+                    v *= 1e-4f;   // tiny subnormal-adjacent keys
+                } else if (p % 4 == 3) {
+                    // Adversarial cancellation keys
+                    v = ((d & 1) ? 250.0f : -250.0f) + test_rand_uniform(&rng) * 1e-3f;
+                }
+                kt[d] = v;
+            }
+        }
+
+        squid::KVPageBox box{};
+        squid::qbox_pack_keys_page(page_keys.data(), kKeysPerPage, &box);
+        const float s = squid::fp16_bits_to_f32(box.scale_bits);
+        SQUID_ASSERT(box.count == static_cast<uint16_t>(kKeysPerPage));
+
+        for (int t = 0; t < kKeysPerPage; ++t) {
+            const float* kt = page_keys.data() + static_cast<size_t>(t) * squid::HEAD_DIM;
+            for (int d = 0; d < squid::HEAD_DIM; ++d) {
+                const float lo = static_cast<float>(box.k_min[d]) * s;
+                const float hi = static_cast<float>(box.k_max[d]) * s;
+                if (kt[d] < lo || kt[d] > hi) ++elem_violations;
+            }
+        }
+
+        for (int qi = 0; qi < kQueries; ++qi) {
+            const float* q = queries.data() + static_cast<size_t>(qi) * squid::HEAD_DIM;
+            float ub = 0.0f, mid = 0.0f;
+            squid::qbox_score_single_query(q, box, &ub, &mid);
+            SQUID_ASSERT(std::isfinite(ub) && std::isfinite(mid));
+            for (int t = 0; t < kKeysPerPage; ++t) {
+                const float* kt = page_keys.data() + static_cast<size_t>(t) * squid::HEAD_DIM;
+                float dot_f32 = 0.0f;
+                double dot_f64 = 0.0;
+                for (int d = 0; d < squid::HEAD_DIM; ++d) {
+                    dot_f32 += q[d] * kt[d];
+                    dot_f64 += static_cast<double>(q[d]) * static_cast<double>(kt[d]);
+                }
+                if (dot_f32 > ub || dot_f64 > static_cast<double>(ub)) {
+                    ++ub_violations;
+                }
+            }
+        }
+    }
+    SQUID_ASSERT(elem_violations == 0);
+    SQUID_ASSERT(ub_violations == 0);
+}
+
+static void test_qbox_dual_channel_needle_recall() {
+    constexpr int kNumPages = 1280; // > 1024 pages (327,680 tokens)
+    constexpr int kMidNeedlePage = 317;
+    constexpr int kUbNeedlePage = 911;
+    uint64_t rng = 0xdeadbeefcafebabeULL;
+
+    float q[squid::HEAD_DIM];
+    for (int d = 0; d < squid::HEAD_DIM; ++d) {
+        q[d] = (d % 2 == 0) ? 1.0f : -1.0f;
+    }
+
+    std::vector<squid::KVPageBox> boxes(kNumPages);
+    std::vector<float> keys(static_cast<size_t>(squid::KV_PAGE_SIZE) * squid::HEAD_DIM);
+
+    for (int p = 0; p < kNumPages; ++p) {
+        for (int t = 0; t < squid::KV_PAGE_SIZE; ++t) {
+            float* kt = keys.data() + static_cast<size_t>(t) * squid::HEAD_DIM;
+            for (int d = 0; d < squid::HEAD_DIM; ++d) {
+                // Background pages: zero-mean random noise; some distractor pages have wide variance
+                const float amp = (p % 17 == 0 && p != kMidNeedlePage && p != kUbNeedlePage) ? 4.0f : 0.6f;
+                kt[d] = test_rand_uniform(&rng) * amp;
+            }
+        }
+        if (p == kMidNeedlePage) {
+            // Coherent narrow-box needle: all keys aligned with q -> high Midpoint even if wide distractors beat UB
+            for (int t = 0; t < squid::KV_PAGE_SIZE; ++t) {
+                float* kt = keys.data() + static_cast<size_t>(t) * squid::HEAD_DIM;
+                for (int d = 0; d < squid::HEAD_DIM; ++d) {
+                    kt[d] = 0.8f * q[d] + test_rand_uniform(&rng) * 0.05f;
+                }
+            }
+        } else if (p == kUbNeedlePage) {
+            // Single-token outlier needle buried in a random page: midpoint ~ 0, but UB spikes strongly
+            float* kt = keys.data() + static_cast<size_t>(123) * squid::HEAD_DIM;
+            for (int d = 0; d < squid::HEAD_DIM; ++d) {
+                kt[d] = 8.0f * q[d];
+            }
+        }
+        squid::qbox_pack_keys_page(keys.data(), squid::KV_PAGE_SIZE, &boxes[p]);
+    }
+
+    std::vector<float> ub_scores(kNumPages);
+    std::vector<float> mid_scores(kNumPages);
+    for (int p = 0; p < kNumPages; ++p) {
+        squid::qbox_score_single_query(q, boxes[p], &ub_scores[p], &mid_scores[p]);
+    }
+
+    constexpr int kTopK = 32;
+    const int max_out = static_cast<int>(squid::qbox_sel_capacity(kTopK));
+    std::vector<int32_t> selected(static_cast<size_t>(max_out));
+    const int cnt = squid::qbox_select_pages_dual_channel(
+        ub_scores.data(), mid_scores.data(), kNumPages, kTopK,
+        squid::QBOX_SINK_PAGES, squid::QBOX_LOCAL_PAGES, selected.data(), max_out);
+
+    SQUID_ASSERT(cnt > 0 && cnt <= max_out);
+    bool found_mid_needle = false;
+    bool found_ub_needle = false;
+    bool found_sink = false;
+    bool found_local0 = false;
+    bool found_local1 = false;
+    for (int i = 0; i < cnt; ++i) {
+        if (i > 0) SQUID_ASSERT(selected[i] > selected[i - 1]); // strictly sorted, unique
+        if (selected[i] == kMidNeedlePage) found_mid_needle = true;
+        if (selected[i] == kUbNeedlePage) found_ub_needle = true;
+        if (selected[i] == 0) found_sink = true;
+        if (selected[i] == kNumPages - 2) found_local0 = true;
+        if (selected[i] == kNumPages - 1) found_local1 = true;
+    }
+    SQUID_ASSERT(found_mid_needle);
+    SQUID_ASSERT(found_ub_needle);
+    SQUID_ASSERT(found_sink && found_local0 && found_local1);
+
+    // Also exercise multi-pass top-K (topk = 600 > 512)
+    constexpr int kLargeTopK = 600;
+    const int large_cap = static_cast<int>(squid::qbox_sel_capacity(kLargeTopK));
+    std::vector<int32_t> large_sel(static_cast<size_t>(large_cap));
+    const int large_cnt = squid::qbox_select_pages_dual_channel(
+        ub_scores.data(), mid_scores.data(), kNumPages, kLargeTopK,
+        squid::QBOX_SINK_PAGES, squid::QBOX_LOCAL_PAGES, large_sel.data(), large_cap);
+    SQUID_ASSERT(large_cnt >= squid::QBOX_SINK_PAGES + squid::QBOX_LOCAL_PAGES + kLargeTopK / 2);
+    SQUID_ASSERT(large_cnt <= large_cap);
+    for (int i = 1; i < large_cnt; ++i) SQUID_ASSERT(large_sel[i] > large_sel[i - 1]);
+}
+
+static void test_qbox_sink_local_retention_and_vram_accounting() {
+    constexpr int kNumPages = 1024;
+    std::vector<float> ub(kNumPages, 50.0f);
+    std::vector<float> mid(kNumPages, 25.0f);
+    // Make sink page 0 and trailing local pages strongly negative
+    ub[0] = -1e6f; mid[0] = -1e6f;
+    ub[kNumPages - 1] = -1e6f; mid[kNumPages - 1] = -1e6f;
+    ub[kNumPages - 2] = -1e6f; mid[kNumPages - 2] = -1e6f;
+    ub[kNumPages - 3] = -1e6f; mid[kNumPages - 3] = -1e6f;
+
+    constexpr int kTopK = 16;
+    constexpr int kSink = 1;
+    constexpr int kLocal = 3;
+    std::vector<int32_t> out(kTopK + kSink + kLocal);
+    const int cnt = squid::qbox_select_pages_dual_channel(
+        ub.data(), mid.data(), kNumPages, kTopK, kSink, kLocal,
+        out.data(), static_cast<int>(out.size()));
+    SQUID_ASSERT(cnt >= kSink + kLocal + kTopK / 2);
+    SQUID_ASSERT(cnt <= static_cast<int>(out.size()));
+    SQUID_ASSERT(out[0] == 0);
+    SQUID_ASSERT(out[cnt - 3] == kNumPages - 3);
+    SQUID_ASSERT(out[cnt - 2] == kNumPages - 2);
+    SQUID_ASSERT(out[cnt - 1] == kNumPages - 1);
+
+    // VRAMArena QBox metadata accounting: 0 bytes when disabled, exact aligned bytes when enabled
+    SQUID_ASSERT(squid::qbox_metadata_vram_bytes(262144, 0) == 0ULL);
+    const uint64_t enabled_bytes = squid::qbox_metadata_vram_bytes(262144, 64);
+    const uint64_t expected_per_visit = squid::align_up_u64(
+        1024ULL * squid::NUM_KV_HEADS * sizeof(squid::KVPageBox), squid::VRAM_ALIGNMENT);
+    const uint64_t expected_sel = squid::align_up_u64(
+        static_cast<uint64_t>(squid::MAX_BATCH_SLOTS) * squid::NUM_KV_HEADS * squid::qbox_sel_capacity(64) * sizeof(int32_t),
+        squid::VRAM_ALIGNMENT);
+    const uint64_t expected_cnt = squid::align_up_u64(
+        static_cast<uint64_t>(squid::MAX_BATCH_SLOTS) * squid::NUM_KV_HEADS * sizeof(int32_t),
+        squid::VRAM_ALIGNMENT);
+    SQUID_ASSERT(enabled_bytes == 8ULL * expected_per_visit + expected_sel + expected_cnt);
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
@@ -245,6 +487,9 @@ int main() {
     test_json_constraint();
     test_kv_pool_and_scheduler_fairness();
     test_parked_session_defaults();
+    test_qbox_fp16_scale_ceil_and_ub_soundness();
+    test_qbox_dual_channel_needle_recall();
+    test_qbox_sink_local_retention_and_vram_accounting();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

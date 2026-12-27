@@ -4,6 +4,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -250,7 +251,7 @@ void TokenizerScratch::init() {
     bpe_next = alloc_host_zeroed<int32_t>(ENCODE_PIECE_MAX_BYTES);
     bpe_heap = alloc_host_zeroed<uint64_t>(static_cast<size_t>(ENCODE_PIECE_MAX_BYTES) * 3);
     piece_cache = alloc_host_zeroed<PieceCacheEntry>(PieceCacheEntry::kCapacity);
-    piece_cache_owner = nullptr;
+    piece_cache_load_id = 0;
     piece_cache_generation = 1;
     piece_cache_enabled = true;
 }
@@ -266,13 +267,13 @@ void TokenizerScratch::deinit() {
     *this = TokenizerScratch{};
 }
 
-void TokenizerScratch::begin_encode(size_t /*text_len*/, const void* owner) {
+void TokenizerScratch::begin_encode(size_t /*text_len*/, uint64_t owner_load_id) {
     piece_cache_enabled = (piece_cache != nullptr);
     if (!piece_cache_enabled) return;
-    // Keep piece_cache persistent across requests for the same immutable Tokenizer;
-    // only invalidate if this scratch is reused with a different Tokenizer instance.
-    if (owner != nullptr && piece_cache_owner != owner) {
-        piece_cache_owner = owner;
+    // Keep piece_cache persistent across requests for the same Tokenizer load;
+    // invalidate if this scratch is reused with a different or reloaded Tokenizer.
+    if (owner_load_id == 0 || piece_cache_load_id != owner_load_id) {
+        piece_cache_load_id = owner_load_id;
         piece_cache_generation = static_cast<uint16_t>(piece_cache_generation + 1);
         if (piece_cache_generation == 0) {
             for (size_t i = 0; i < PieceCacheEntry::kCapacity; ++i) piece_cache[i].generation = 0;
@@ -541,6 +542,9 @@ bool Tokenizer::load(std::string_view model_directory) {
     id_end_message = lookup_special("<|end_message|>", 200010);
     id_eos = lookup_special("<|content_model_end_sampling|>", 200006);
 
+    static std::atomic<uint64_t> next_load_id{1};
+    load_id = next_load_id.fetch_add(1, std::memory_order_relaxed);
+
     const double elapsed_ms = static_cast<double>(clock_monotonic_ns() - start_ns) / 1e6;
     printf("[tokenizer] Loaded %u vocab + %u merges + %u special tokens in %.1fms (arena=%.2f MiB)\n",
            vocab_count, merge_count, special_count, elapsed_ms,
@@ -575,7 +579,7 @@ size_t Tokenizer::encode_into(
     size_t output_cap) const {
     SQUID_ASSERT(byte_arena != nullptr);
     if (text.empty() || output_cap == 0) return 0;
-    scratch.begin_encode(text.size(), this);
+    scratch.begin_encode(text.size(), load_id);
     size_t out_len = 0;
     if (!parse_special || special_count == 0) {
         pretokenize_and_encode(text, scratch, output_ids, output_cap, out_len);

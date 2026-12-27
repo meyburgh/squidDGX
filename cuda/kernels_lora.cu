@@ -322,9 +322,9 @@ void launch_lora(const LoraRowMap& rm, const LoraJob* jobs, int njobs, bool x_ha
         else        launch_pdl(lora_shrink_small_kernel<false>, g, 256, stream, rm, jd, M);
         launch_expand_r<8>(y_half, rm, jd, njobs, max_n, M, stream);
     } else {        // prefill: tile rows so each A / B row is reused across 32 inputs
-        const dim3 g((max_rows + 15) / 16, (M + 31) / 32, njobs);
-        if (x_half) launch_pdl(lora_shrink_kernel<true, 32, 256, 16>, g, 256, stream, rm, jd, M);
-        else        launch_pdl(lora_shrink_kernel<false, 32, 256, 16>, g, 256, stream, rm, jd, M);
+        const dim3 g((max_rows + 7) / 8, (M + 31) / 32, njobs);
+        if (x_half) launch_pdl(lora_shrink_kernel<true, 32, 256, 8>, g, 256, stream, rm, jd, M);
+        else        launch_pdl(lora_shrink_kernel<false, 32, 256, 8>, g, 256, stream, rm, jd, M);
         launch_expand_r<32>(y_half, rm, jd, njobs, max_n, M, stream);
     }
     CUDA_CHECK(cudaGetLastError());

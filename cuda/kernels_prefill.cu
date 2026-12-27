@@ -521,9 +521,10 @@ __global__ void p_dspark_store_ctx_kv_kernel(
     __syncthreads();
 
     if (tid < 64) {
-        float freq = 1.0f / powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
+        float freq = 1.0f / __powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
         float ang = float(pos) * freq;
-        float c = cosf(ang), s = sinf(ang);
+        float s, c;
+        __sincosf(ang, &s, &c);
         float x0 = kn[tid], x1 = kn[tid + 64];
         kn[tid]      = x0 * c - x1 * s;
         kn[tid + 64] = x0 * s + x1 * c;
@@ -972,9 +973,12 @@ static void dispatch_wgemm_tm(
     constexpr int NE = (MODE == WgemmMode::Up) ? (2 * INTERMEDIATE) : HIDDEN;
     constexpr int NTILES_N = NE / WG_TN;
     constexpr int SMEM = WgCfg<FMT, K, TM>::SMEM;
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        p_wgemm_kernel<FMT, MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
-    (void)attr;
+    static const bool attr_ok = []() {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            p_wgemm_kernel<FMT, MODE, K, TM>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+        return true;
+    }();
+    (void)attr_ok;
     // Max 256 active tiles by pigeonhole bound (B<=512 w/ TR=32 or B<=2048 w/ TR=128)
     int grid = 256 * NTILES_N;
     p_wgemm_kernel<FMT, MODE, K, TM><<<grid, WG_NT, SMEM, stream>>>(

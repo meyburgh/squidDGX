@@ -244,6 +244,9 @@ QBOX_HD void qbox_pack_keys_page(const float* keys, int num_keys, KVPageBox* out
 // Overflow/underflow-safe L2 norm of a single query head [HEAD_DIM].
 QBOX_HD float qbox_query_l2(const float q[HEAD_DIM]) {
     float q_amax = 0.0f;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 4
+#endif
     for (int d = 0; d < HEAD_DIM; ++d) {
         const float aq = fabsf(q[d]);
         if (aq > q_amax) q_amax = aq;
@@ -251,6 +254,9 @@ QBOX_HD float qbox_query_l2(const float q[HEAD_DIM]) {
     if (!(q_amax > 0.0f)) return 0.0f;
     const float inv_q = 1.0f / q_amax;
     float q_scaled_sq = 0.0f;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 4
+#endif
     for (int d = 0; d < HEAD_DIM; ++d) {
         const float r = q[d] * inv_q;
         q_scaled_sq += r * r;
@@ -261,6 +267,9 @@ QBOX_HD float qbox_query_l2(const float q[HEAD_DIM]) {
 // L2 norm of coordinate-wise max(|k_min[d]|, |k_max[d]|) for one KVPageBox (unscaled int8 units).
 QBOX_HD float qbox_box_k_l2(const KVPageBox* box) {
     float k_sq = 0.0f;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 4
+#endif
     for (int d = 0; d < HEAD_DIM; ++d) {
         const float alo = fabsf(static_cast<float>(box->k_min[d]));
         const float ahi = fabsf(static_cast<float>(box->k_max[d]));
@@ -282,6 +291,9 @@ QBOX_HD void qbox_score_single_query_precomp(
     float* mid_out) {
     float ub_acc = 0.0f;
     float mid_acc = 0.0f;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 4
+#endif
     for (int d = 0; d < HEAD_DIM; ++d) {
         const float qd = q[d];
         const float lo = static_cast<float>(box->k_min[d]);
@@ -350,6 +362,9 @@ QBOX_HD void qbox_mark_topk_channel(
     // If k <= 256 (common case: topk <= 512), a single O(N log K) pass suffices.
     if (k <= kHeapCap) {
         int h_sz = 0;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int p = lo; p < hi; ++p) {
             const float v = scores[p];
             if (h_sz < k) {
@@ -392,6 +407,9 @@ QBOX_HD void qbox_mark_topk_channel(
     while (rem > 0) {
         const int batch = (rem < kHeapCap) ? rem : kHeapCap;
         int h_sz = 0;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int p = lo; p < hi; ++p) {
             if (qbox_bitset_get(chan_bits, p)) continue;
             const float v = scores[p];

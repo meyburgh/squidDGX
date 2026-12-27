@@ -23,6 +23,11 @@ struct CtrlPtr3 {
     const __nv_bfloat16* gain[3];
 };
 
+template <typename T>
+__device__ __forceinline__ T sel3(const T (&a)[3], int s) {
+    return (s == 0) ? a[0] : ((s == 1) ? a[1] : a[2]);
+}
+
 // Embed lookup + RMSNorm(embed_norm)
 __global__ void embed_norm_kernel(
     const __nv_bfloat16* __restrict__ embed,
@@ -145,7 +150,11 @@ fused_depth_norm_kernel(
     __syncthreads();
 
     __shared__ float s_val[HIDDEN];
-    __half* oh = outs_h.p[s] ? (outs_h.p[s] + (size_t)b * HIDDEN) : nullptr;
+    __half* oh_base = sel3(outs_h.p, s);
+    __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN) : nullptr;
+    const __nv_bfloat16* nw = sel3(norms.p, s);
+    float* ob_base = sel3(outs.p, s);
+    float* ob = ob_base ? (ob_base + (size_t)b * HIDDEN) : nullptr;
     if (queries) {
         const float* q = queries + (size_t)s * HIDDEN;
         const float* blk_b = blocks + (size_t)b * 4 * HIDDEN;
@@ -162,15 +171,16 @@ fused_depth_norm_kernel(
         }
         __syncthreads();
         if (tid == 0) {
-            float logits[8], mx = -1e30f;
+            float mx = -1e30f;
             for (int c = 0; c < n_cand; ++c) {
                 float dot = 0.0f;
                 for (int w = 0; w < 8; ++w) dot += partials[w][c];
-                logits[c] = dot * INV_SQRT_HIDDEN;
-                mx = fmaxf(mx, logits[c]);
+                float lg = dot * INV_SQRT_HIDDEN;
+                weights[c] = lg;
+                mx = fmaxf(mx, lg);
             }
             float den = 0.0f;
-            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(logits[c] - mx); den += weights[c]; }
+            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
             float inv_d = 1.0f / den;
             for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
         }
@@ -186,8 +196,6 @@ fused_depth_norm_kernel(
             s_val[d] = v;
             n_sq = fmaf(v, v, n_sq);
         }
-        const __nv_bfloat16* nw = norms.p[s];
-        float* ob = outs.p[s] ? (outs.p[s] + (size_t)b * HIDDEN) : nullptr;
         if (nw) {
             n_sq = warp_sum(n_sq);
             if (lane == 0) sm[warp] = n_sq;
@@ -212,8 +220,6 @@ fused_depth_norm_kernel(
             }
         }
     } else {
-        const __nv_bfloat16* nw = norms.p[s];
-        float* ob = outs.p[s] ? (outs.p[s] + (size_t)b * HIDDEN) : nullptr;
         for (int d = tid; d < HIDDEN; d += 256) {
             float v = s_partial[d];
             if (nw) v = round_bf16(v) * __bfloat162float(nw[d]);
@@ -244,10 +250,10 @@ ctrl_prep_cat_batched_kernel(
     int lane = tid & 31;
     int warp = tid >> 5;
 
-    const float* q = cp_queries.p[s];
+    const float* q = sel3(cp_queries.p, s);
     const float* sv = saved + (size_t)b * HIDDEN;
     const float* pl = prior_last + (size_t)b * HIDDEN;
-    const float* xb = xs.p[s] + (size_t)b * HIDDEN;
+    const float* xb = sel3(xs.p, s) + (size_t)b * HIDDEN;
 
     float d0 = 0.0f, d1 = 0.0f, xsq = 0.0f;
     for (int d = tid; d < HIDDEN; d += 256) {
@@ -318,7 +324,7 @@ ctrl_down_batched_kernel(
     if (row >= GATE_RANK) return;
 
     constexpr int K = 2 * HIDDEN;
-    const uint4* wr = reinterpret_cast<const uint4*>(cws.down[s] + (size_t)row * K);
+    const uint4* wr = reinterpret_cast<const uint4*>(sel3(cws.down, s) + (size_t)row * K);
 
     float acc[B_CONST];
     #pragma unroll
@@ -374,8 +380,10 @@ ctrl_up_merge_batched_kernel(
     int row = blockIdx.x * 64 + row_in_blk;
     if (row >= HIDDEN) return;
 
-    const uint4* wf = reinterpret_cast<const uint4*>(cws.forget[s] + (size_t)row * GATE_RANK);
-    const uint4* wg = reinterpret_cast<const uint4*>(cws.gain[s]   + (size_t)row * GATE_RANK);
+    const uint4* wf = reinterpret_cast<const uint4*>(sel3(cws.forget, s) + (size_t)row * GATE_RANK);
+    const uint4* wg = reinterpret_cast<const uint4*>(sel3(cws.gain, s)   + (size_t)row * GATE_RANK);
+    float* x_s = sel3(xs.p, s);
+    float* o_s = sel3(outs.p, s);
 
     uint4 f0 = __ldg(wf + sub * 2),     f1 = __ldg(wf + sub * 2 + 1);
     uint4 g0 = __ldg(wg + sub * 2),     g1 = __ldg(wg + sub * 2 + 1);
@@ -410,9 +418,9 @@ ctrl_up_merge_batched_kernel(
         ag += __shfl_xor_sync(0xffffffffu, ag, 1);
         ag += __shfl_xor_sync(0xffffffffu, ag, 2);
         if (sub == 0) {
-            float xv = xs.p[s][(size_t)b * HIDDEN + row];
+            float xv = x_s[(size_t)b * HIDDEN + row];
             float mv = msg[((size_t)s * B + b) * HIDDEN + row];
-            outs.p[s][(size_t)b * HIDDEN + row] = (1.0f - fast_tanh(af)) * xv + fast_tanh(ag) * mv;
+            o_s[(size_t)b * HIDDEN + row] = (1.0f - fast_tanh(af)) * xv + fast_tanh(ag) * mv;
         }
     }
 }
@@ -445,9 +453,10 @@ batched_rmsnorm_kernel(MutPtr3 xs, HalfPtr3 xs_h, BF16Ptr3 norms) {
     pdl_wait();
     pdl_trigger();
 
-    float* xb = xs.p[s] + (size_t)b * HIDDEN + c4;
-    __half* xhb = xs_h.p[s] ? (xs_h.p[s] + (size_t)b * HIDDEN + c4) : nullptr;
-    const __nv_bfloat16* nw = norms.p[s];
+    float* xb = sel3(xs.p, s) + (size_t)b * HIDDEN + c4;
+    __half* xhb_base = sel3(xs_h.p, s);
+    __half* xhb = xhb_base ? (xhb_base + (size_t)b * HIDDEN + c4) : nullptr;
+    const __nv_bfloat16* nw = sel3(norms.p, s);
 
     uint4 raw = ld_dep_u4(xb);
     float4 xv = *reinterpret_cast<const float4*>(&raw);
@@ -543,13 +552,13 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
     }
 
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
-    // Reuse query SMEM for QBoxSelectScratch during the tid==0 selection phase -> 0 B local-memory stack frame!
+    // Reuse query SMEM for dual-warp QBoxSelectScratch during the selection phase -> 0 B local-memory stack frame!
     __shared__ union {
         struct {
             float q[Q_CNT_MAX][HEAD_DIM];
             float q_l2[Q_CNT_MAX];
         } q;
-        QBoxSelectScratch sel;
+        QBoxSelectScratch sel[2];
     } s_work;
     __shared__ float s_ub[MAX_KV_PAGES];
     __shared__ float s_mid[MAX_KV_PAGES];
@@ -571,33 +580,147 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
     }
     __syncthreads();
 
+    // Warp-cooperative coalesced uint4 scoring: 8 lanes/page (4 pages/warp, 32 pages/block).
+    // Each lane loads 16 B of k_min and 16 B of k_max once via LDG.128 and reuses them across all qi.
     const int kv_pages_cap = max(1, kv_cap >> KV_PAGE_SHIFT);
-    for (int p = tid; p < num_bulk_pages; p += 256) {
-        const int phys_page = pt ? pt[p] : (p % kv_pages_cap);
-        const KVPageBox* box = qbox_pages + (size_t)phys_page * NUM_KV_HEADS + kvh;
-        const float scale_f32 = fp16_bits_to_f32(box->scale_bits);
-        const float k_l2 = qbox_box_k_l2(box);
-        const float c_d_s_k_l2 = QBOX_CAUCHY_C_D * (scale_f32 * k_l2);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_in_warp = lane >> 3; // 0..3
+    const int sub_lane = lane & 7;       // 0..7
+    const int d_base = sub_lane << 4;    // 0, 16, ..., 112
+
+    for (int p_base = warp * 4; p_base < num_bulk_pages; p_base += 32) {
+        const int p = p_base + group_in_warp;
+        const bool valid = (p < num_bulk_pages);
+        uint4 lo16 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 hi16 = make_uint4(0u, 0u, 0u, 0u);
+        float scale_f32 = 0.0f;
+        float k_sq = 0.0f;
+
+        if (valid) {
+            const int phys_page = pt ? pt[p] : (p % kv_pages_cap);
+            const KVPageBox* box = qbox_pages + (size_t)phys_page * NUM_KV_HEADS + kvh;
+            lo16 = __ldg(reinterpret_cast<const uint4*>(box->k_min) + sub_lane);
+            hi16 = __ldg(reinterpret_cast<const uint4*>(box->k_max) + sub_lane);
+            scale_f32 = fp16_bits_to_f32(__ldg(&box->scale_bits));
+
+            #pragma unroll 1
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t l = (w == 0) ? lo16.x : ((w == 1) ? lo16.y : ((w == 2) ? lo16.z : lo16.w));
+                const uint32_t h = (w == 0) ? hi16.x : ((w == 1) ? hi16.y : ((w == 2) ? hi16.z : hi16.w));
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float lo = static_cast<float>(static_cast<int8_t>((l >> (j * 8)) & 0xFFu));
+                    const float hi = static_cast<float>(static_cast<int8_t>((h >> (j * 8)) & 0xFFu));
+                    const float ak = fmaxf(fabsf(lo), fabsf(hi));
+                    k_sq = fmaf(ak, ak, k_sq);
+                }
+            }
+        }
+        k_sq += __shfl_xor_sync(0xffffffffu, k_sq, 4);
+        k_sq += __shfl_xor_sync(0xffffffffu, k_sq, 2);
+        k_sq += __shfl_xor_sync(0xffffffffu, k_sq, 1);
+        const float c_d_s_k_l2 = QBOX_CAUCHY_C_D * (scale_f32 * sqrtf(k_sq));
+
         float best_ub = -1e30f;
         float best_mid = -1e30f;
+        #pragma unroll 1
         for (int qi = 0; qi < q_cnt; ++qi) {
-            float ub_v = 0.0f, mid_v = 0.0f;
-            qbox_score_single_query_precomp(
-                s_work.q.q[qi], s_work.q.q_l2[qi], box, scale_f32, c_d_s_k_l2, &ub_v, &mid_v);
-            if (ub_v > best_ub) best_ub = ub_v;
-            if (mid_v > best_mid) best_mid = mid_v;
+            float ub_acc = 0.0f;
+            float mid_acc = 0.0f;
+            if (valid) {
+                const float4* q4 = reinterpret_cast<const float4*>(&s_work.q.q[qi][d_base]);
+                #pragma unroll 1
+                for (int w = 0; w < 4; ++w) {
+                    const float4 qv = q4[w];
+                    const uint32_t l = (w == 0) ? lo16.x : ((w == 1) ? lo16.y : ((w == 2) ? lo16.z : lo16.w));
+                    const uint32_t h = (w == 0) ? hi16.x : ((w == 1) ? hi16.y : ((w == 2) ? hi16.z : hi16.w));
+                    const float lo0 = static_cast<float>(static_cast<int8_t>(l & 0xFFu));
+                    const float hi0 = static_cast<float>(static_cast<int8_t>(h & 0xFFu));
+                    const float lo1 = static_cast<float>(static_cast<int8_t>((l >> 8) & 0xFFu));
+                    const float hi1 = static_cast<float>(static_cast<int8_t>((h >> 8) & 0xFFu));
+                    const float lo2 = static_cast<float>(static_cast<int8_t>((l >> 16) & 0xFFu));
+                    const float hi2 = static_cast<float>(static_cast<int8_t>((h >> 16) & 0xFFu));
+                    const float lo3 = static_cast<float>(static_cast<int8_t>((l >> 24) & 0xFFu));
+                    const float hi3 = static_cast<float>(static_cast<int8_t>((h >> 24) & 0xFFu));
+                    ub_acc = fmaf(qv.x, (qv.x >= 0.0f) ? hi0 : lo0, ub_acc);
+                    ub_acc = fmaf(qv.y, (qv.y >= 0.0f) ? hi1 : lo1, ub_acc);
+                    ub_acc = fmaf(qv.z, (qv.z >= 0.0f) ? hi2 : lo2, ub_acc);
+                    ub_acc = fmaf(qv.w, (qv.w >= 0.0f) ? hi3 : lo3, ub_acc);
+                    mid_acc = fmaf(qv.x, lo0 + hi0, mid_acc);
+                    mid_acc = fmaf(qv.y, lo1 + hi1, mid_acc);
+                    mid_acc = fmaf(qv.z, lo2 + hi2, mid_acc);
+                    mid_acc = fmaf(qv.w, lo3 + hi3, mid_acc);
+                }
+            }
+            ub_acc  += __shfl_xor_sync(0xffffffffu, ub_acc, 4);
+            ub_acc  += __shfl_xor_sync(0xffffffffu, ub_acc, 2);
+            ub_acc  += __shfl_xor_sync(0xffffffffu, ub_acc, 1);
+            mid_acc += __shfl_xor_sync(0xffffffffu, mid_acc, 4);
+            mid_acc += __shfl_xor_sync(0xffffffffu, mid_acc, 2);
+            mid_acc += __shfl_xor_sync(0xffffffffu, mid_acc, 1);
+            if (valid && sub_lane == 0) {
+                const float ub_v  = ub_acc * scale_f32 + c_d_s_k_l2 * s_work.q.q_l2[qi];
+                const float mid_v = mid_acc * (0.5f * scale_f32);
+                if (ub_v > best_ub) best_ub = ub_v;
+                if (mid_v > best_mid) best_mid = mid_v;
+            }
         }
-        s_ub[p] = best_ub;
-        s_mid[p] = best_mid;
+        if (valid && sub_lane == 0) {
+            s_ub[p] = best_ub;
+            s_mid[p] = best_mid;
+        }
+    }
+    __syncthreads();
+
+    // Parallel 2-warp Dual-Channel selection: warp 0 (tid==0) selects Channel A (UB),
+    // warp 1 (tid==32) selects Channel B (Midpoint) concurrently, then OR bitsets & compact.
+    constexpr int kBitWords = QBoxSelectScratch::kBitWords;
+    const int interior_lo = QBOX_SINK_PAGES;
+    const int interior_hi = num_bulk_pages - QBOX_LOCAL_PAGES;
+    const int k_ub = (qbox_topk + 1) / 2;
+    const int k_mid = qbox_topk - k_ub;
+
+    if (tid < kBitWords) {
+        s_work.sel[0].sel_bits[tid] = 0u;
+        s_work.sel[1].sel_bits[tid] = 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0 || tid == 32) {
+        const int ch = tid >> 5;
+        const float* ch_scores = (ch == 0) ? s_ub : s_mid;
+        const int ch_k = (ch == 0) ? k_ub : k_mid;
+        detail::qbox_mark_topk_channel(
+            ch_scores, interior_lo, interior_hi, ch_k,
+            s_work.sel[ch].sel_bits, &s_work.sel[ch]);
+    }
+    __syncthreads();
+
+    if (tid < kBitWords) {
+        s_work.sel[0].sel_bits[tid] |= s_work.sel[1].sel_bits[tid];
     }
     __syncthreads();
 
     if (tid == 0) {
+        uint32_t* sel_bits = s_work.sel[0].sel_bits;
+        for (int p = 0; p < QBOX_SINK_PAGES; ++p) detail::qbox_bitset_set(sel_bits, p);
+        for (int p = interior_hi; p < num_bulk_pages; ++p) detail::qbox_bitset_set(sel_bits, p);
+
         int32_t* dst = sel_pages_all + (size_t)out_slot * qbox_sel_stride;
-        const int cnt = qbox_select_pages_dual_channel_with_scratch(
-            s_ub, s_mid, num_bulk_pages, qbox_topk, QBOX_SINK_PAGES, QBOX_LOCAL_PAGES,
-            dst, qbox_sel_stride, &s_work.sel);
-        sel_counts_all[out_slot] = cnt;
+        int out_cnt = 0;
+        const int n_words = (num_bulk_pages + 31) >> 5;
+        #pragma unroll 1
+        for (int w = 0; w < n_words && out_cnt < qbox_sel_stride; ++w) {
+            uint32_t mask = sel_bits[w];
+            while (mask != 0u && out_cnt < qbox_sel_stride) {
+                const int bit = __ffs(mask) - 1;
+                const int p = (w << 5) + bit;
+                if (p < num_bulk_pages) dst[out_cnt++] = p;
+                mask &= (mask - 1u);
+            }
+        }
+        sel_counts_all[out_slot] = out_cnt;
     }
 }
 
@@ -2356,10 +2479,13 @@ mega_attn_post_mlp_in_kernel(
     // 2. Depth attention: load blocks[] ONCE into registers r_blk[0..3]!
     float4 qv = *reinterpret_cast<const float4*>(mlp_query + c4);
     float4 r_blk[4];
-    for (int c = 0; c < n_blocks; ++c) {
-        r_blk[c] = *reinterpret_cast<const float4*>(blk_b + (size_t)c * HIDDEN + c4);
-        float d = warp_sum(f4_dot(qv, r_blk[c]));
-        if (lane == 0) partials[warp][c] = d;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < n_blocks) {
+            r_blk[c] = *reinterpret_cast<const float4*>(blk_b + (size_t)c * HIDDEN + c4);
+            float d = warp_sum(f4_dot(qv, r_blk[c]));
+            if (lane == 0) partials[warp][c] = d;
+        }
     }
     {
         float d = warp_sum(f4_dot(qv, r_mp));
@@ -2367,18 +2493,18 @@ mega_attn_post_mlp_in_kernel(
     }
     __syncthreads();
     if (warp == 0) {
-        float logits[8];
         float mx = -1e30f;
         for (int c = 0; c < n_cand; ++c) {
             float dot = warp_sum((lane < 18) ? partials[lane][c] : 0.0f);
             if (lane == 0) {
-                logits[c] = dot * INV_SQRT_HIDDEN;
-                mx = fmaxf(mx, logits[c]);
+                float lg = dot * INV_SQRT_HIDDEN;
+                weights[c] = lg;
+                mx = fmaxf(mx, lg);
             }
         }
         if (lane == 0) {
             float den = 0.0f;
-            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(logits[c] - mx); den += weights[c]; }
+            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
             float inv_d = 1.0f / den;
             for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
         }
@@ -2388,12 +2514,15 @@ mega_attn_post_mlp_in_kernel(
     // 3. Weighted sum ENTIRELY IN REGISTERS + optional mlp_norm (+ half!)
     float wm = weights[n_blocks];
     float4 v = make_float4(wm * r_mp.x, wm * r_mp.y, wm * r_mp.z, wm * r_mp.w);
-    for (int c = 0; c < n_blocks; ++c) {
-        float wc = weights[c];
-        v.x = fmaf(wc, r_blk[c].x, v.x);
-        v.y = fmaf(wc, r_blk[c].y, v.y);
-        v.z = fmaf(wc, r_blk[c].z, v.z);
-        v.w = fmaf(wc, r_blk[c].w, v.w);
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < n_blocks) {
+            float wc = weights[c];
+            v.x = fmaf(wc, r_blk[c].x, v.x);
+            v.y = fmaf(wc, r_blk[c].y, v.y);
+            v.z = fmaf(wc, r_blk[c].z, v.z);
+            v.w = fmaf(wc, r_blk[c].w, v.w);
+        }
     }
 
     float* mo = mlp_out + (size_t)b * HIDDEN + c4;
@@ -2476,14 +2605,14 @@ ctrl_prep_cat_h_batched_kernel(
     int warp = tid >> 5;   // 0..17
     int c4 = tid << 2;
 
-    const float4 qv = *reinterpret_cast<const float4*>(cp_queries.p[s] + c4);
+    const float4 qv = *reinterpret_cast<const float4*>(sel3(cp_queries.p, s) + c4);
     const float4 sv = *reinterpret_cast<const float4*>(saved + (size_t)b * HIDDEN + c4);
     const float4 pl = *reinterpret_cast<const float4*>(prior_last + (size_t)b * HIDDEN + c4);
 
     pdl_wait();
     pdl_trigger();
 
-    uint4 xraw = ld_dep_u4(xs.p[s] + (size_t)b * HIDDEN + c4);
+    uint4 xraw = ld_dep_u4(sel3(xs.p, s) + (size_t)b * HIDDEN + c4);
     float4 xv = *reinterpret_cast<const float4*>(&xraw);
 
     float d0 = warp_sum(f4_dot(qv, sv));
@@ -2555,8 +2684,8 @@ ctrl_down_nvfp4_batched_kernel(
 
     constexpr int K = 2 * HIDDEN;
     constexpr int D_NBLK = K >> 4; // 288 = 9 * 32 EXACT!
-    const uint2* wr = reinterpret_cast<const uint2*>(cws.down_d[s] + (size_t)row * (K >> 1));
-    const uint8_t* sr = cws.down_s[s] + (size_t)row * D_NBLK;
+    const uint2* wr = reinterpret_cast<const uint2*>(sel3(cws.down_d, s) + (size_t)row * (K >> 1));
+    const uint8_t* sr = sel3(cws.down_s, s) + (size_t)row * D_NBLK;
 
     uint2 w8[9];
     uint8_t s8[9];
@@ -2596,7 +2725,7 @@ ctrl_down_nvfp4_batched_kernel(
             acc[b] = fmaf(pf.x + pf.y, sc, acc[b]);
         }
     }
-    float dgs = cws.down_gs[s];
+    float dgs = sel3(cws.down_gs, s);
     #pragma unroll
     for (int b = 0; b < B_CONST; ++b) {
         float val = warp_sum(acc[b]) * dgs;
@@ -2623,10 +2752,12 @@ ctrl_up_merge_nvfp4_batched_kernel(
     int sub = tid & 3;         // 0..3
     int row = blockIdx.x * 48 + row_in_blk;
 
-    uint2 fw8 = ld_stream_u2(reinterpret_cast<const uint2*>(cws.forget_d[s] + (size_t)row * 32) + sub);
-    uint2 gw8 = ld_stream_u2(reinterpret_cast<const uint2*>(cws.gain_d[s]   + (size_t)row * 32) + sub);
-    uint8_t fsc_u8 = ld_scale_u8(cws.forget_s[s] + (size_t)row * 4 + sub);
-    uint8_t gsc_u8 = ld_scale_u8(cws.gain_s[s]   + (size_t)row * 4 + sub);
+    uint2 fw8 = ld_stream_u2(reinterpret_cast<const uint2*>(sel3(cws.forget_d, s) + (size_t)row * 32) + sub);
+    uint2 gw8 = ld_stream_u2(reinterpret_cast<const uint2*>(sel3(cws.gain_d, s)   + (size_t)row * 32) + sub);
+    uint8_t fsc_u8 = ld_scale_u8(sel3(cws.forget_s, s) + (size_t)row * 4 + sub);
+    uint8_t gsc_u8 = ld_scale_u8(sel3(cws.gain_s, s)   + (size_t)row * 4 + sub);
+    float* x_s = sel3(xs.p, s);
+    float* o_s = sel3(outs.p, s);
 
     pdl_wait_fenced(zero);
     pdl_trigger();
@@ -2640,8 +2771,8 @@ ctrl_up_merge_nvfp4_batched_kernel(
     }
     __syncthreads();
 
-    float fsc = cvt_e4m3_to_float(fsc_u8) * cws.forget_gs[s];
-    float gsc = cvt_e4m3_to_float(gsc_u8) * cws.gain_gs[s];
+    float fsc = cvt_e4m3_to_float(fsc_u8) * sel3(cws.forget_gs, s);
+    float gsc = cvt_e4m3_to_float(gsc_u8) * sel3(cws.gain_gs, s);
 
     __half2 fh[8], gh[8];
     cvt_e2m1x8_to_half2x4(fw8.x, fh[0], fh[1], fh[2], fh[3]);
@@ -2670,13 +2801,13 @@ ctrl_up_merge_nvfp4_batched_kernel(
         ag += __shfl_xor_sync(0xffffffffu, ag, 1);
         ag += __shfl_xor_sync(0xffffffffu, ag, 2);
         if (sub == 0) {
-            float xv = ld_dep_f32(xs.p[s] + (size_t)b * HIDDEN + row);
+            float xv = ld_dep_f32(x_s + (size_t)b * HIDDEN + row);
             float mv = ld_dep_f32(msg + ((size_t)s * B_CONST + b) * HIDDEN + row);
             if (f_delta) {
                 af += f_delta[((size_t)s * B_CONST + b) * HIDDEN + row];
                 ag += g_delta[((size_t)s * B_CONST + b) * HIDDEN + row];
             }
-            outs.p[s][(size_t)b * HIDDEN + row] = (1.0f - fast_tanh(af)) * xv + fast_tanh(ag) * mv;
+            o_s[(size_t)b * HIDDEN + row] = (1.0f - fast_tanh(af)) * xv + fast_tanh(ag) * mv;
         }
     }
 }
@@ -2758,10 +2889,13 @@ mega_mlp_post_next_depth_norm_kernel(
     const float* blk_b = blocks + (size_t)b * 4 * HIDDEN;
     int n_cand = n_blocks + 1;
     float4 r_blk[4];
-    for (int c = 0; c < n_blocks; ++c) {
-        r_blk[c] = *reinterpret_cast<const float4*>(blk_b + (size_t)c * HIDDEN + c4);
-        float d = warp_sum(f4_dot(qv, r_blk[c]));
-        if (lane == 0) partials[warp][c] = d;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < n_blocks) {
+            r_blk[c] = *reinterpret_cast<const float4*>(blk_b + (size_t)c * HIDDEN + c4);
+            float d = warp_sum(f4_dot(qv, r_blk[c]));
+            if (lane == 0) partials[warp][c] = d;
+        }
     }
     {
         float d = warp_sum(f4_dot(qv, r_part));
@@ -2769,18 +2903,18 @@ mega_mlp_post_next_depth_norm_kernel(
     }
     __syncthreads();
     if (warp == 0) {
-        float logits[8];
         float mx = -1e30f;
         for (int c = 0; c < n_cand; ++c) {
             float dot = warp_sum((lane < 18) ? partials[lane][c] : 0.0f);
             if (lane == 0) {
-                logits[c] = dot * INV_SQRT_HIDDEN;
-                mx = fmaxf(mx, logits[c]);
+                float lg = dot * INV_SQRT_HIDDEN;
+                weights[c] = lg;
+                mx = fmaxf(mx, lg);
             }
         }
         if (lane == 0) {
             float den = 0.0f;
-            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(logits[c] - mx); den += weights[c]; }
+            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
             float inv_d = 1.0f / den;
             for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
         }
@@ -2790,17 +2924,21 @@ mega_mlp_post_next_depth_norm_kernel(
     // 3. Weighted sum ENTIRELY IN REGISTERS + optional RMSNorm (+ half + post_tap!)
     float wp = weights[n_blocks];
     float4 v = make_float4(wp * r_part.x, wp * r_part.y, wp * r_part.z, wp * r_part.w);
-    for (int c = 0; c < n_blocks; ++c) {
-        float wc = weights[c];
-        v.x = fmaf(wc, r_blk[c].x, v.x);
-        v.y = fmaf(wc, r_blk[c].y, v.y);
-        v.z = fmaf(wc, r_blk[c].z, v.z);
-        v.w = fmaf(wc, r_blk[c].w, v.w);
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < n_blocks) {
+            float wc = weights[c];
+            v.x = fmaf(wc, r_blk[c].x, v.x);
+            v.y = fmaf(wc, r_blk[c].y, v.y);
+            v.z = fmaf(wc, r_blk[c].z, v.z);
+            v.w = fmaf(wc, r_blk[c].w, v.w);
+        }
     }
 
-    const __nv_bfloat16* nw = norms.p[s];
-    float* ob = outs.p[s] + (size_t)b * HIDDEN + c4;
-    __half* oh = outs_h.p[s] ? (outs_h.p[s] + (size_t)b * HIDDEN + c4) : nullptr;
+    const __nv_bfloat16* nw = sel3(norms.p, s);
+    float* ob = sel3(outs.p, s) + (size_t)b * HIDDEN + c4;
+    __half* oh_base = sel3(outs_h.p, s);
+    __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN + c4) : nullptr;
     float* post_b = (s == 0 && post_tap_out) ? (post_tap_out + (size_t)b * HIDDEN + c4) : nullptr;
     if (nw) {
         float n_sq = warp_sum(f4_dot(v, v));

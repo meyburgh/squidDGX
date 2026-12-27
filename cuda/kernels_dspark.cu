@@ -125,9 +125,10 @@ __global__ void dspark_store_ctx_kv_kernel(
 
     // NeoX RoPE: pair (i, i + 64) for i in 0..63
     if (tid < 64) {
-        float freq = 1.0f / powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
+        float freq = 1.0f / __powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
         float ang = float(pos) * freq;
-        float c = cosf(ang), s = sinf(ang);
+        float s, c;
+        __sincosf(ang, &s, &c);
         float x0 = kn[tid], x1 = kn[tid + 64];
         kn[tid]      = x0 * c - x1 * s;
         kn[tid + 64] = x0 * s + x1 * c;
@@ -208,9 +209,10 @@ __global__ void dspark_block_qk_rope_kernel(
     __syncthreads();
 
     if (tid < 64) {
-        float freq = 1.0f / powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
+        float freq = 1.0f / __powf(MTP_ROPE_THETA, float(2 * tid) / float(HEAD_DIM));
         float ang = float(pos) * freq;
-        float c = cosf(ang), s = sinf(ang);
+        float s, c;
+        __sincosf(ang, &s, &c);
         float x0 = vn[tid], x1 = vn[tid + 64];
         vec[tid]      = x0 * c - x1 * s;
         vec[tid + 64] = x0 * s + x1 * c;
@@ -1204,12 +1206,31 @@ void launch_dspark_draft_batched(
     int32_t* out_draft_is_delta,
     cudaStream_t stream) {
     const DsparkWeights& dw = mw.dspark;
+    if (n_slots <= 0 || n_slots > MAX_DSPARK_SLOTS) {
+        fprintf(stderr, "launch_dspark_draft_batched: invalid n_slots=%d (max %d)\n", n_slots, MAX_DSPARK_SLOTS);
+        std::abort();
+    }
+    if (dw.unembed_draft.kind != WeightKind::NVFP4) {
+        fprintf(stderr, "launch_dspark_draft_batched: requires NVFP4 unembed_draft (got kind=%d)\n",
+                static_cast<int>(dw.unembed_draft.kind));
+        std::abort();
+    }
     const int tot_rows = n_slots * MTP_BLOCK_SIZE; // 16, 24, or 32
     int total_drafts = 0;
     int draft_off[MAX_DSPARK_SLOTS]{};
     for (int di = 0; di < n_slots; ++di) {
+        if (slots[di].num_drafts <= 0) {
+            fprintf(stderr, "launch_dspark_draft_batched: invalid slots[%d].num_drafts=%d\n",
+                    di, slots[di].num_drafts);
+            std::abort();
+        }
         draft_off[di] = total_drafts;
         total_drafts += slots[di].num_drafts;
+    }
+    if (total_drafts < 1 || total_drafts > MTP_MAX_DRAFTS) {
+        fprintf(stderr, "launch_dspark_draft_batched: total_drafts=%d out of bounds [1..%d]\n",
+                total_drafts, MTP_MAX_DRAFTS);
+        std::abort();
     }
 
     // Partition expanded DSpark workspace for up to 4 concurrent 8-row blocks (32 rows total):
@@ -1305,12 +1326,14 @@ void launch_dspark_draft_batched(
     const auto* ws_sc = dw.unembed_draft.scales;
     const float gs = dw.unembed_draft.global_scale;
     switch (total_drafts) {
+        case 1: dspark_base_logits_nvfp4_kernel<1><<<DSPARK_UNEMBED_BLOCKS, 256, 0, stream>>>(wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd); break;
         case 2: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<2>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd, 0u); break;
         case 3: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<3>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd, 0u); break;
         case 4: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<4>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd, 0u); break;
         case 5: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<5>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd, 0u); break;
         case 6: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<6>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd, 0u); break;
         case 7: launch_pdl(dspark_base_logits_nvfp4_mma_kernel<7>, dim3(DSPARK_UNEMBED_BLOCKS), 192, stream, wd, ws_sc, gs, final_norm_h, dw.fold_b, base_logits_h, Vd, 0u); break;
+        default: std::abort();
     }
 
     // 5. Run Markov RNN + fold argmax/sample per slot using precomputed base_logits_h

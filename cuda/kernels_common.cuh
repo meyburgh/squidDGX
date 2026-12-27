@@ -435,11 +435,12 @@ __device__ __forceinline__ void load_kv_4elems(
     } else {
         uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(
             static_cast<const uint8_t*>(cache) + (size_t)slot * (KV_DIM >> 1) + kvh * 64 + (d_off >> 1)));
-        float sc = __half2float(__ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (d_off >> 6)));
-        float v[4];
-        kv_d4_dequant_quad(raw, sc, v);
-        out0 = make_float2(v[0], v[1]);
-        out1 = make_float2(v[2], v[3]);
+        __half sc = __ldg(scales + (size_t)slot * KV_Q4_SCALES_PER_TOK + kvh * 2 + (d_off >> 6));
+        __half2 hsc_cf = __hmul2(__half2half2(sc), __floats2half2_rn(0.5f, 0.25f));
+        __half2 h01, h23;
+        kv_d4_dequant_quad_h2(raw, __low2half2(hsc_cf), __high2half2(hsc_cf), &h01, &h23);
+        out0 = __half22float2(h01);
+        out1 = __half22float2(h23);
     }
 }
 
@@ -537,10 +538,38 @@ __device__ __forceinline__ void qbox_build_one_page_128(
 
     float lo = 1e30f;
     float hi = -1e30f;
-    for (int t = 0; t < n_toks; ++t) {
-        const float v = load_kv_1elem<KV_FMT>(k_cache, k_scale, base_slot + t, kvh, tid);
-        lo = fminf(lo, v);
-        hi = fmaxf(hi, v);
+    if constexpr (KV_FMT == 3) {
+        const int lane4 = tid & 3;
+        const int quad_leader = lane & ~3;
+        const int quad_byte_off = kvh * 64 + ((tid & ~3) >> 1);
+        const int scale_off = kvh * 2 + (tid >> 6);
+        for (int t = 0; t < n_toks; ++t) {
+            const int slot = base_slot + t;
+            uint32_t p01 = 0u, p23 = 0u;
+            if (lane4 == 0) {
+                uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(
+                    static_cast<const uint8_t*>(k_cache) + (size_t)slot * (KV_DIM >> 1) + quad_byte_off));
+                __half sc = __ldg(k_scale + (size_t)slot * KV_Q4_SCALES_PER_TOK + scale_off);
+                __half2 hsc_cf = __hmul2(__half2half2(sc), __floats2half2_rn(0.5f, 0.25f));
+                __half2 h01, h23;
+                kv_d4_dequant_quad_h2(raw, __low2half2(hsc_cf), __high2half2(hsc_cf), &h01, &h23);
+                p01 = *reinterpret_cast<const uint32_t*>(&h01);
+                p23 = *reinterpret_cast<const uint32_t*>(&h23);
+            }
+            const uint32_t s01 = __shfl_sync(0xffffffffu, p01, quad_leader);
+            const uint32_t s23 = __shfl_sync(0xffffffffu, p23, quad_leader);
+            const uint32_t pair = (lane4 < 2) ? s01 : s23;
+            const __half2 hp = *reinterpret_cast<const __half2*>(&pair);
+            const float v = __half2float((lane4 & 1) ? __high2half(hp) : __low2half(hp));
+            lo = fminf(lo, v);
+            hi = fmaxf(hi, v);
+        }
+    } else {
+        for (int t = 0; t < n_toks; ++t) {
+            const float v = load_kv_1elem<KV_FMT>(k_cache, k_scale, base_slot + t, kvh, tid);
+            lo = fminf(lo, v);
+            hi = fmaxf(hi, v);
+        }
     }
     if (n_toks <= 0 || !(lo <= hi)) { lo = 0.0f; hi = 0.0f; }
 

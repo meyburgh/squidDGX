@@ -34,6 +34,7 @@ struct ServerConfig {
     bool raw_thinking = false;
     bool keep_history_thinking = false;
     std::string_view lora_root = "";     // when set, runtime-loaded adapters must live under this directory
+    std::string_view session_dir = "";   // when set, parked sessions persist atomically across restarts
 };
 
 // Builds a weights identity that changes iff the served weights change:

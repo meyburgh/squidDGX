@@ -3,6 +3,7 @@
 // TigerStyle C++20 Inference Engine calling Blackwell CUDA kernels directly (zero FFI).
 
 #include "config.hpp"
+#include "direct_io_uring.hpp"
 #include "kernels.hpp"
 #include "vision.hpp"
 #include "vram_arena.hpp"
@@ -277,6 +278,9 @@ struct ParkedSession {
     size_t global_kv_bytes = 0;
     size_t global_kv_cap = 0;
     int disk_fd = -1;
+    DirectIoFile disk_file{};
+    bool has_checksum = false;
+    uint8_t data_sha256[32]{};
     LocalStateCheckpoint checkpoints[PREFIX_CHECKPOINT_COUNT]{};
 };
 constexpr uint32_t PARKED_SESSIONS_MAX = 8;
@@ -300,6 +304,10 @@ struct PrefixCache {
     size_t side_shield_bytes = 0;
     uint8_t* disk_stage_buf = nullptr;
     size_t disk_stage_bytes = 0;
+    DirectIoRing disk_io{};
+    cudaEvent_t disk_h2d_events[2]{};
+    std::string session_dir;
+    std::string model_id;
 };
 
 // Guards Engine::lora_slots (name, loaded, refs) against concurrent load/unload/acquire.
@@ -552,7 +560,8 @@ struct Engine {
     static uint32_t fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots);
     void deinit();
     void reset();
-    void enable_prefix_cache(uint32_t parked_sessions = 3);
+    void enable_prefix_cache(uint32_t parked_sessions = 3, std::string_view session_dir = "", std::string_view model_id = "");
+    uint32_t reload_persistent_sessions();
     uint32_t spill_stale_parked_sessions(uint64_t timeout_ns = PARK_DISK_SPILL_NS);
 
     // Continuous batching & Paged KV API
@@ -625,7 +634,7 @@ private:
     void restore_local_state_checkpoint(size_t slot_idx);
     void copy_global_kv_shield(uint32_t token_count, bool save_d2h);
     void copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h);
-    bool copy_global_kv_from_disk(int fd, uint32_t token_count, off_t* out_end_off);
+    bool copy_global_kv_from_disk(DirectIoFile& file, uint32_t token_count, uint64_t* out_end_off, Sha256State* out_sha = nullptr);
     bool spill_parked_session_to_disk(uint32_t slot);
     void park_live_session(int32_t exclude_slot);
     void restore_parked_session(uint32_t slot, bool keep_parked = false);

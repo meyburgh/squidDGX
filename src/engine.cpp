@@ -3,6 +3,7 @@
 #include "tiger.hpp"
 #include "lora.hpp"
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -178,7 +179,7 @@ uint64_t compute_runtime_vram_bytes(
         for (int ml = 0; ml < MTP_LAYERS; ++ml) {
             const bool is_loc = is_mtp_local_layer(ml);
             const uint32_t cap = is_loc ? (SWA_WINDOW + MTP_BLOCK_SIZE)
-                                        : (context_tokens_max > 524288 ? 65536u : context_tokens_max);
+                                        : dspark_global_kv_cap(context_tokens_max);
             const uint32_t alloc_cap = is_loc ? (cap * max_dspark_slots) : cap;
             const KVFormat lfmt = is_loc ? KVFormat::BF16 : kv_format;
             total += kv_cache_pair_vram_bytes(alloc_cap, lfmt);
@@ -253,23 +254,6 @@ uint64_t compute_runtime_vram_bytes(
     }
     total += align_up_u64(compute_prefill_pool_layout().total_bytes, a);
     return total;
-}
-
-struct GlobalKVBytes {
-    size_t data;
-    size_t scale;
-};
-
-GlobalKVBytes global_kv_bytes_for_tokens(KVFormat fmt, uint32_t token_count) {
-    const size_t tc = token_count;
-    switch (fmt) {
-        case KVFormat::BF16: return {tc * KV_DIM * 2, 0};
-        case KVFormat::FP8:  return {tc * KV_DIM, tc * NUM_KV_HEADS * 2};
-        case KVFormat::Q4:
-        case KVFormat::Q4D4: return {tc * (KV_DIM / 2), tc * KV_Q4_SCALES_PER_TOK * 2};
-    }
-    SQUID_ASSERT(false);
-    return {0, 0};
 }
 
 struct AblationSlice {
@@ -390,7 +374,7 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
         for (int ml = 0; ml < MTP_LAYERS; ++ml) {
             const bool is_loc = is_mtp_local_layer(ml);
             const uint32_t cap = is_loc ? (SWA_WINDOW + MTP_BLOCK_SIZE)
-                                        : (context_tokens_max > 524288 ? 65536u : context_tokens_max);
+                                        : dspark_global_kv_cap(context_tokens_max);
             const uint32_t alloc_cap = is_loc ? (cap * max_dspark_slots) : cap;
             const KVFormat lfmt = is_loc ? KVFormat::BF16 : kv_format;
             ds_kv_cap[ml] = static_cast<int>(cap);
@@ -626,6 +610,8 @@ void Engine::release_live_prefix_cache(bool park_first) {
     pc.session_len = 0;
     pc.session_use_mtp = false;
     pc.session_adapter_uid = 0;
+    pc.session_adapter_name.clear();
+    std::memset(pc.session_adapter_fingerprint, 0, sizeof(pc.session_adapter_fingerprint));
     pc.gpu_live_at_pos = -1;
     for (size_t s = 0; s < PREFIX_CHECKPOINT_COUNT; ++s) {
         pc.checkpoints[s].valid = false;
@@ -771,6 +757,10 @@ void free_pinned(void* p) {
 void Engine::deinit_prefix_cache() {
     if (!prefix_cache.enabled) return;
     if (!prefix_cache.session_dir.empty()) {
+        if (prefix_cache.parked_count > 0 && prefix_cache.session_len >= PARK_MIN_TOKENS &&
+            identity_page_table_ready) {
+            park_live_session(-1);
+        }
         for (uint32_t i = 0; i < prefix_cache.parked_count; ++i) {
             const ParkedSession& ps = prefix_cache.parked[i];
             if (ps.valid && !ps.on_disk && ps.len > 0 && ps.global_kv) {
@@ -813,6 +803,8 @@ void Engine::deinit_prefix_cache() {
         ps.use_mtp = false;
         ps.on_disk = false;
         ps.adapter_uid = 0;
+        ps.adapter_name.clear();
+        std::memset(ps.adapter_fingerprint, 0, sizeof(ps.adapter_fingerprint));
         ps.last_used = 0;
         ps.parked_ns = 0;
         ps.len = 0;
@@ -830,6 +822,8 @@ void Engine::deinit_prefix_cache() {
     prefix_cache.session_len = 0;
     prefix_cache.session_use_mtp = false;
     prefix_cache.session_adapter_uid = 0;
+    prefix_cache.session_adapter_name.clear();
+    std::memset(prefix_cache.session_adapter_fingerprint, 0, sizeof(prefix_cache.session_adapter_fingerprint));
     prefix_cache.gpu_live_at_pos = -1;
 }
 
@@ -854,13 +848,13 @@ size_t Engine::compute_local_state_bytes() const {
 }
 
 size_t Engine::compute_global_kv_prefix_bytes(uint32_t token_count) const {
-    const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, token_count);
-    size_t total = 0;
+    uint32_t num_global = 0;
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
-        if (schedule[vi].is_global) total += 2 * sz.data + 2 * sz.scale;
+        if (schedule[vi].is_global) ++num_global;
     }
-    if (ds_f_ring != nullptr) total += 2 * sz.data + 2 * sz.scale;
-    return total;
+    return compute_global_kv_prefix_bytes_for_config(
+        kv_format, token_count, num_global,
+        ds_f_ring != nullptr, static_cast<uint32_t>(ds_kv_cap[1]));
 }
 
 void Engine::save_local_state_checkpoint(size_t slot_idx, uint32_t pos) {
@@ -1062,11 +1056,11 @@ bool Engine::copy_global_kv_from_disk(DirectIoFile& file, uint32_t token_count, 
                 break;
             }
         }
-        if (out_sha) out_sha->update(stage[b], chunks[i].len);
         CUDA_CHECK(cudaMemcpyAsync(chunks[i].dev, stage[b], chunks[i].len, cudaMemcpyHostToDevice, stream));
         if (pc.disk_h2d_events[b]) {
             CUDA_CHECK(cudaEventRecord(pc.disk_h2d_events[b], stream));
         }
+        if (out_sha) out_sha->update(stage[b], chunks[i].len);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (!ok) return false;
@@ -1092,7 +1086,14 @@ bool Engine::spill_parked_session_to_disk(uint32_t slot) {
         m.use_mtp = ps.use_mtp ? 1u : 0u;
         m.has_dspark = (ds_f_ring != nullptr) ? 1u : 0u;
         m.num_tokens = ps.len;
+        m.has_adapter = (ps.adapter_uid != 0) ? 1u : 0u;
         m.adapter_uid = ps.adapter_uid;
+        if (m.has_adapter) {
+            const size_t an_len = std::min(ps.adapter_name.size(), kSessionAdapterNameBytes - 1);
+            if (an_len > 0) std::memcpy(m.adapter_name, ps.adapter_name.data(), an_len);
+            m.adapter_name[an_len] = '\0';
+            std::memcpy(m.adapter_fingerprint, ps.adapter_fingerprint, 32);
+        }
         m.global_kv_bytes = ps.global_kv_bytes;
         m.local_state_bytes = pc.local_state_bytes;
         m.last_used = ps.last_used;
@@ -1176,6 +1177,29 @@ uint32_t Engine::reload_persistent_sessions() {
     if (!pc.enabled || pc.session_dir.empty() || pc.parked_count == 0) return 0;
     if (!pc.disk_io.is_initialized() && !pc.disk_io.init(true)) return 0;
 
+    // Snapshot currently loaded LoRA adapters (name + SHA-256 weight fingerprint + live UID)
+    // so reload_persistent_sessions verifies cryptographic identity instead of process-local UIDs.
+    std::vector<std::string> adapter_names;
+    std::vector<std::array<uint8_t, 32>> adapter_fps;
+    std::vector<uint64_t> adapter_uids;
+    if (lora_max > 0) {
+        std::lock_guard<std::mutex> lk(lora_slots_mutex());
+        for (int a = 0; a < lora_max; ++a) {
+            if (!lora_slots[a].loaded) continue;
+            adapter_names.push_back(lora_slots[a].name);
+            std::array<uint8_t, 32> fp{};
+            std::memcpy(fp.data(), lora_slots[a].fingerprint, 32);
+            adapter_fps.push_back(fp);
+            adapter_uids.push_back(lora_slots[a].uid);
+        }
+    }
+    std::vector<SessionAdapterIdentity> loaded_adapters(adapter_names.size());
+    for (size_t i = 0; i < adapter_names.size(); ++i) {
+        loaded_adapters[i].name = adapter_names[i];
+        loaded_adapters[i].fingerprint = adapter_fps[i].data();
+        loaded_adapters[i].live_uid = adapter_uids[i];
+    }
+
     SessionExpectedMeta expected{};
     expected.kv_format = static_cast<uint8_t>(kv_format);
     expected.model_id = pc.model_id;
@@ -1184,6 +1208,8 @@ uint32_t Engine::reload_persistent_sessions() {
     expected.context_tokens_max = context_tokens_max;
     expected.min_tokens = PARK_MIN_TOKENS;
     expected.allow_nonzero_adapter = (lora_max > 0);
+    expected.loaded_adapters = loaded_adapters.empty() ? nullptr : loaded_adapters.data();
+    expected.loaded_adapter_count = loaded_adapters.size();
 
     uint32_t loaded = 0;
     for (uint32_t slot = 0; slot < pc.parked_count; ++slot) {
@@ -1191,10 +1217,11 @@ uint32_t Engine::reload_persistent_sessions() {
         std::vector<int32_t> tokens;
         DirectIoFile df;
         std::string err;
+        uint64_t matched_adapter_uid = 0;
 
         // First probe manifest/data; verify exact global_kv_bytes after reading num_tokens
         if (!load_and_verify_session(pc.disk_io, pc.session_dir.c_str(), slot, expected, 0,
-                                     &m, &tokens, &df, &err)) {
+                                     &m, &tokens, &df, &err, &matched_adapter_uid)) {
             if (err != "manifest not found") {
                 fprintf(stderr, "[cache] rejected persistent session slot %u: %s\n", slot, err.c_str());
             }
@@ -1219,7 +1246,15 @@ uint32_t Engine::reload_persistent_sessions() {
         ps.global_kv_bytes = static_cast<size_t>(m.global_kv_bytes);
         ps.global_kv_cap = 0;
         ps.use_mtp = (m.use_mtp != 0);
-        ps.adapter_uid = m.adapter_uid;
+        ps.adapter_uid = matched_adapter_uid;
+        if (m.has_adapter != 0) {
+            const size_t alen = ::strnlen(m.adapter_name, kSessionAdapterNameBytes);
+            ps.adapter_name.assign(m.adapter_name, alen);
+            std::memcpy(ps.adapter_fingerprint, m.adapter_fingerprint, 32);
+        } else {
+            ps.adapter_name.clear();
+            std::memset(ps.adapter_fingerprint, 0, sizeof(ps.adapter_fingerprint));
+        }
         ps.last_used = (m.last_used > 0) ? m.last_used : (++pc.use_clock);
         if (ps.last_used > pc.use_clock) pc.use_clock = ps.last_used;
         ps.parked_ns = clock_monotonic_ns();
@@ -1276,25 +1311,20 @@ void Engine::park_live_session(int32_t exclude_slot) {
     }
     if (slot < 0) return;
     ParkedSession& ps = pc.parked[slot];
-    ps.disk_file.close();
-    ps.disk_fd = -1;
-    ps.has_checksum = false;
-    if (!pc.session_dir.empty()) {
-        (void)remove_session_files(pc.session_dir.c_str(), static_cast<uint32_t>(slot));
-    }
-    ps.on_disk = false;
     const uint32_t len = pc.session_len;
     const size_t kv_bytes = compute_global_kv_prefix_bytes(len);
-    if (ps.tokens_cap < len) {
-        if (ps.tokens) free_host(ps.tokens);
-        ps.tokens_cap = std::min(context_tokens_max, len + len / 4 + 1024);
-        ps.tokens = alloc_host_zeroed<int32_t>(ps.tokens_cap);
-    }
+
+    // Allocate pinned global_kv BEFORE closing/unlinking any existing persistent disk files for `slot`,
+    // so an OOM failure preserves the prior on-disk session intact.
     if (ps.global_kv_cap < kv_bytes) {
-        free_pinned(ps.global_kv);
-        ps.global_kv_cap = compute_global_kv_prefix_bytes(std::min(context_tokens_max, len + len / 4 + 1024));
-        ps.global_kv = alloc_pinned_bytes(ps.global_kv_cap);
-        while (!ps.global_kv) {
+        const size_t new_cap = compute_global_kv_prefix_bytes(std::min(context_tokens_max, len + len / 4 + 1024));
+        if (!ps.on_disk && ps.global_kv) {
+            free_pinned(ps.global_kv);
+            ps.global_kv = nullptr;
+            ps.global_kv_cap = 0;
+        }
+        uint8_t* new_kv = alloc_pinned_bytes(new_cap);
+        while (!new_kv) {
             // Memory pressure: spill oldest in-RAM parked session to disk and retry.
             int32_t spill_idx = -1;
             for (uint32_t i = 0; i < pc.parked_count; ++i) {
@@ -1306,14 +1336,29 @@ void Engine::park_live_session(int32_t exclude_slot) {
                 }
             }
             if (spill_idx < 0 || !spill_parked_session_to_disk(static_cast<uint32_t>(spill_idx))) break;
-            ps.global_kv = alloc_pinned_bytes(ps.global_kv_cap);
+            new_kv = alloc_pinned_bytes(new_cap);
         }
-        if (!ps.global_kv) {  // out of pinned memory: give up on this slot
-            ps.global_kv_cap = 0;
-            ps.valid = false;
+        if (!new_kv) {  // out of pinned memory: preserve any existing on-disk session in `slot`
+            if (!ps.on_disk) ps.valid = false;
             fprintf(stderr, "[cache] could not pin %.1f MiB to park a conversation\n", static_cast<double>(kv_bytes) / 1048576.0);
             return;
         }
+        ps.global_kv = new_kv;
+        ps.global_kv_cap = new_cap;
+    }
+
+    ps.disk_file.close();
+    ps.disk_fd = -1;
+    ps.has_checksum = false;
+    if (!pc.session_dir.empty()) {
+        (void)remove_session_files(pc.session_dir.c_str(), static_cast<uint32_t>(slot));
+    }
+    ps.on_disk = false;
+
+    if (ps.tokens_cap < len) {
+        if (ps.tokens) free_host(ps.tokens);
+        ps.tokens_cap = std::min(context_tokens_max, len + len / 4 + 1024);
+        ps.tokens = alloc_host_zeroed<int32_t>(ps.tokens_cap);
     }
     const uint64_t t0 = clock_monotonic_ns();
     std::memcpy(ps.tokens, pc.session_tokens, static_cast<size_t>(len) * sizeof(int32_t));
@@ -1332,6 +1377,8 @@ void Engine::park_live_session(int32_t exclude_slot) {
     ps.global_kv_bytes = kv_bytes;
     ps.use_mtp = pc.session_use_mtp;
     ps.adapter_uid = pc.session_adapter_uid;
+    ps.adapter_name = pc.session_adapter_name;
+    std::memcpy(ps.adapter_fingerprint, pc.session_adapter_fingerprint, 32);
     ps.valid = true;
     ps.on_disk = false;
     ps.last_used = ++pc.use_clock;
@@ -1395,6 +1442,9 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
             ps.disk_fd = -1;
             ps.on_disk = false;
             ps.has_checksum = false;
+            if (!pc.session_dir.empty()) {
+                (void)remove_session_files(pc.session_dir.c_str(), slot);
+            }
         } else {
             ps.disk_file.drop_cache();
             ps.parked_ns = clock_monotonic_ns();
@@ -1413,6 +1463,8 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
     pc.session_len = ps.len;
     pc.session_use_mtp = ps.use_mtp;
     pc.session_adapter_uid = ps.adapter_uid;
+    pc.session_adapter_name = ps.adapter_name;
+    std::memcpy(pc.session_adapter_fingerprint, ps.adapter_fingerprint, 32);
     pc.gpu_live_at_pos = -1;
     ps.valid = keep_parked;
     printf("[cache] restored parked conversation (%u tokens) from slot %u%s in %.1f ms\n", ps.len, slot,
@@ -1723,7 +1775,9 @@ GenerateStats Engine::generate_with_hint(
         std::memcpy(prefix_cache.session_tokens + start_pos, prompt + start_pos, (prompt_len - start_pos) * sizeof(int32_t));
         prefix_cache.session_len = prompt_len;
         prefix_cache.session_use_mtp = use_mtp;
-        prefix_cache.session_adapter_uid = active_adapter_uid(0);
+        active_adapter_info(0, &prefix_cache.session_adapter_uid,
+                            &prefix_cache.session_adapter_name,
+                            prefix_cache.session_adapter_fingerprint);
         prefix_cache.gpu_live_at_pos = static_cast<int32_t>(prompt_len);
         for (size_t s = 0; s < PREFIX_CHECKPOINT_COUNT; ++s) {
             if (prefix_cache.checkpoints[s].valid && prefix_cache.checkpoints[s].pos > prompt_len) {
@@ -3961,6 +4015,16 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     CUDA_CHECK(cudaMemcpyAsync(d_lora_scale + slot, &data.scale, sizeof(float), cudaMemcpyHostToDevice, lora_stream));
     CUDA_CHECK(cudaStreamSynchronize(lora_stream));
     CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&capture_mode));
+    uint8_t adapter_fp[32]{};
+    {
+        Sha256State fp_sha;
+        fp_sha.init();
+        fp_sha.update(data.file.data(), data.file.size());
+        fp_sha.update(&data.rank, sizeof(data.rank));
+        fp_sha.update(&data.alpha, sizeof(data.alpha));
+        fp_sha.update(&data.scale, sizeof(data.scale));
+        fp_sha.finish(adapter_fp);
+    }
     {
         std::lock_guard<std::mutex> lk(lora_slots_mutex());
         LoraAdapterSlot& s = lora_slots[slot];
@@ -3969,6 +4033,7 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
         s.alpha = data.alpha;
         s.scale = data.scale;
         s.uid = lora_next_uid++;
+        std::memcpy(s.fingerprint, adapter_fp, 32);
         s.refs = 0;
         s.loaded = true;
     }
@@ -4023,6 +4088,20 @@ uint64_t Engine::active_adapter_uid(int slot) const {
     if (lora_max == 0 || h_slot_adapter == nullptr) return 0;
     const int a = h_slot_adapter[slot];
     return a < 0 ? 0 : lora_slots[a].uid;
+}
+
+void Engine::active_adapter_info(int slot, uint64_t* out_uid, std::string* out_name, uint8_t out_fp[32]) const {
+    if (out_uid) *out_uid = 0;
+    if (out_name) out_name->clear();
+    if (out_fp) std::memset(out_fp, 0, 32);
+    if (lora_max == 0 || h_slot_adapter == nullptr) return;
+    const int a = h_slot_adapter[slot];
+    if (a < 0) return;
+    std::lock_guard<std::mutex> lk(lora_slots_mutex());
+    if (!lora_slots[a].loaded) return;
+    if (out_uid) *out_uid = lora_slots[a].uid;
+    if (out_name) *out_name = lora_slots[a].name;
+    if (out_fp) std::memcpy(out_fp, lora_slots[a].fingerprint, 32);
 }
 
 void Engine::select_graph_variant(bool lora) {

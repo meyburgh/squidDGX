@@ -558,7 +558,7 @@ int main(int argc, char** argv) {
                 scfg.weights_id = weights_id_buf;
                 printf("[server] weights_id=%s (%.1fs)\n", weights_id_buf, (squid::clock_monotonic_ns() - t0) / 1e9);
             } else {
-                fprintf(stderr, "[server] WARNING: failed to fingerprint weights; weights_id=%.*s\n",
+                fprintf(stderr, "[server] WARNING: failed to fingerprint weights; persistent session reload will fail closed (weights_id=%.*s)\n",
                         static_cast<int>(scfg.weights_id.size()), scfg.weights_id.data());
             }
         }

@@ -293,16 +293,19 @@ uint64_t Engine::runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_
     VisitInfo sched[NUM_VISITS];
     build_visit_schedule(sched);
     const uint32_t slots = std::clamp<uint32_t>(batch_slots, 1u, static_cast<uint32_t>(MAX_BATCH_SLOTS));
-    const uint32_t ds_slots = std::min<uint32_t>(slots, static_cast<uint32_t>(MAX_DSPARK_SLOTS));
+    uint32_t ds_slots = std::min<uint32_t>(slots, static_cast<uint32_t>(MAX_DSPARK_SLOTS));
+    if (dspark_global_kv_cap(max_ctx) < max_ctx) ds_slots = 1;
     const bool has_dspark = loaded->mw.dspark.loaded;
     const uint64_t draft_vocab_count = has_dspark ? static_cast<uint64_t>(loaded->mw.dspark.draft_vocab_size) : 0;
     return compute_runtime_vram_bytes(sched, max_ctx, slots, ds_slots, kv_fmt, has_dspark, draft_vocab_count,
                                       compute_dspark_ws_floats(loaded->mw), qbox_clamp_topk(qbox_topk_in));
 }
 
-uint32_t Engine::fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in) {
+uint32_t Engine::fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in, uint64_t extra_reserve_bytes) {
     constexpr uint32_t kStep = 4096;
-    const uint64_t budget = device_allocatable_bytes(loaded->arena.capacity_bytes);
+    const uint64_t raw_budget = device_allocatable_bytes(loaded->arena.capacity_bytes);
+    if (extra_reserve_bytes >= raw_budget) return 0;
+    const uint64_t budget = raw_budget - extra_reserve_bytes;
     if (runtime_vram_bytes_for(loaded, max_ctx, kv_fmt, batch_slots, qbox_topk_in) <= budget) return max_ctx;
     uint32_t lo = 0, hi = max_ctx / kStep; // invariant: lo steps fit (0 == none), hi steps do not
     if (runtime_vram_bytes_for(loaded, hi * kStep, kv_fmt, batch_slots, qbox_topk_in) <= budget) return hi * kStep;
@@ -322,6 +325,11 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
     context_tokens_max = max_ctx;
     max_batch_slots = std::clamp<uint32_t>(batch_slots, 1u, static_cast<uint32_t>(MAX_BATCH_SLOTS));
     max_dspark_slots = std::min<uint32_t>(max_batch_slots, static_cast<uint32_t>(MAX_DSPARK_SLOTS));
+    // When DSpark's global KV cache is clamped below context_tokens_max (> 524K ctx),
+    // it falls back to unpaged ring indexing, so disable multi-slot DSpark to prevent slot collisions.
+    if (dspark_global_kv_cap(context_tokens_max) < context_tokens_max) {
+        max_dspark_slots = 1;
+    }
     use_graphs = graphs;
     kv_format = kv_fmt;
     qbox_topk = qbox_clamp_topk(qbox_topk_in);
@@ -692,6 +700,21 @@ void Engine::alloc_kv_pair(uint32_t cap_tokens, KVFormat fmt, void** k_out, void
     }
 }
 
+namespace {
+// Prefix-cache and parked-conversation buffers are pinned: full DMA bandwidth without staged copies.
+uint8_t* alloc_pinned_bytes(size_t n) {
+    void* p = nullptr;
+    if (cudaMallocHost(&p, n) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(p);
+}
+void free_pinned(void* p) {
+    if (p) CUDA_CHECK(cudaFreeHost(p));
+}
+} // namespace
+
 void Engine::enable_prefix_cache(uint32_t parked_sessions, std::string_view session_dir, std::string_view model_id) {
     SQUID_ASSERT(model != nullptr);
     if (prefix_cache.enabled) return;
@@ -706,11 +729,15 @@ void Engine::enable_prefix_cache(uint32_t parked_sessions, std::string_view sess
     prefix_cache.local_state_bytes = local_bytes;
     prefix_cache.session_tokens = alloc_host_zeroed<int32_t>(context_tokens_max);
     for (size_t i = 0; i < PREFIX_CHECKPOINT_COUNT; ++i) {
-        prefix_cache.checkpoints[i].data = alloc_host_zeroed<uint8_t>(local_bytes);
+        prefix_cache.checkpoints[i].data = alloc_pinned_bytes(local_bytes);
+        SQUID_ASSERT(prefix_cache.checkpoints[i].data != nullptr);
+        std::memset(prefix_cache.checkpoints[i].data, 0, local_bytes);
         prefix_cache.checkpoints[i].pos = 0;
         prefix_cache.checkpoints[i].valid = false;
     }
-    prefix_cache.side_shield_buf = alloc_host_zeroed<uint8_t>(shield_bytes);
+    prefix_cache.side_shield_buf = alloc_pinned_bytes(shield_bytes);
+    SQUID_ASSERT(prefix_cache.side_shield_buf != nullptr);
+    std::memset(prefix_cache.side_shield_buf, 0, shield_bytes);
     prefix_cache.side_shield_bytes = shield_bytes;
     prefix_cache.session_len = 0;
     prefix_cache.gpu_live_at_pos = -1;
@@ -738,22 +765,6 @@ void Engine::enable_prefix_cache(uint32_t parked_sessions, std::string_view sess
     std::fflush(stdout);
 }
 
-namespace {
-// Parked-conversation buffers are pinned: the first copy into fresh pageable memory page-faults
-// through gigabytes (seconds); pinned memory copies at full bandwidth from the first use.
-uint8_t* alloc_pinned_bytes(size_t n) {
-    void* p = nullptr;
-    if (cudaMallocHost(&p, n) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    return static_cast<uint8_t*>(p);
-}
-void free_pinned(void* p) {
-    if (p) CUDA_CHECK(cudaFreeHost(p));
-}
-} // namespace
-
 void Engine::deinit_prefix_cache() {
     if (!prefix_cache.enabled) return;
     if (!prefix_cache.session_dir.empty()) {
@@ -771,10 +782,10 @@ void Engine::deinit_prefix_cache() {
     free_host(prefix_cache.session_tokens);
     prefix_cache.session_tokens = nullptr;
     for (size_t i = 0; i < PREFIX_CHECKPOINT_COUNT; ++i) {
-        free_host(prefix_cache.checkpoints[i].data);
+        free_pinned(prefix_cache.checkpoints[i].data);
         prefix_cache.checkpoints[i] = LocalStateCheckpoint{};
     }
-    free_host(prefix_cache.side_shield_buf);
+    free_pinned(prefix_cache.side_shield_buf);
     prefix_cache.side_shield_buf = nullptr;
     prefix_cache.side_shield_bytes = 0;
     free_pinned(prefix_cache.disk_stage_buf);
@@ -1126,13 +1137,12 @@ bool Engine::spill_parked_session_to_disk(uint32_t slot) {
 
         ps.disk_file.close();
         ps.disk_fd = -1;
+        std::string saved_data_path;
         if (!save_session_atomic(pc.disk_io, pc.session_dir.c_str(), slot, m,
-                                 ps.tokens, ps.global_kv, ckpt_ptrs, ps.data_sha256)) {
+                                 ps.tokens, ps.global_kv, ckpt_ptrs, ps.data_sha256, &saved_data_path)) {
             return false;
         }
-        char data_path[1024];
-        std::snprintf(data_path, sizeof(data_path), "%s/session_%u.data", pc.session_dir.c_str(), slot);
-        if (!ps.disk_file.open(data_path, true, false, true, 0600)) {
+        if (!ps.disk_file.open(saved_data_path.c_str(), true, false, true, 0600)) {
             return false;
         }
         ps.disk_fd = ps.disk_file.fd();
@@ -1811,17 +1821,17 @@ GenerateStats Engine::generate_with_hint(
     if (first_tok == EOS_TOKEN || stats.generated_tokens >= max_new_tokens) return stats;
 
     const bool use_adaptive = use_mtp && use_graphs && num_drafts == static_cast<uint32_t>(MTP_MAX_DRAFTS) && spec_threshold > 0.0f;
+    h_decode_result->tokens[0] = first_tok;
     if (!use_mtp) {
-        CUDA_CHECK(cudaMemcpyAsync(d_tokens, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_tokens, &h_decode_result->tokens[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         ensure_b1_graph();
     } else if (use_adaptive) {
-        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &h_decode_result->tokens[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         ensure_adaptive_graphs();
     } else {
-        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &first_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &h_decode_result->tokens[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         ensure_spec_graph(num_drafts);
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
 
     // --- DECODE ---
     int32_t prev_fed_tok = first_tok;
@@ -1846,8 +1856,8 @@ GenerateStats Engine::generate_with_hint(
                 const int32_t chosen = apply_constraint(tok, lm_logits);
                 if (chosen != tok) {
                     tok = chosen;
-                    CUDA_CHECK(cudaMemcpyAsync(d_tokens, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    h_decode_result->tokens[0] = tok;
+                    CUDA_CHECK(cudaMemcpyAsync(d_tokens, &h_decode_result->tokens[0], sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 }
             }
             prev_fed_tok = tok;
@@ -3169,7 +3179,7 @@ int32_t Engine::prefill_slot_chunk(
     select_graph_variant(slot_uses_lora(slot_id));
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
     SQUID_ASSERT(chunk_len > 0);
-    const bool ok_kv = ensure_slot_kv(slot_id, start_pos + chunk_len + 16u);
+    const bool ok_kv = ensure_slot_kv(slot_id, std::min<uint32_t>(start_pos + chunk_len + 16u, context_tokens_max));
     SQUID_ASSERT(ok_kv);
 
     const bool commit_ds = use_mtp && model->mw.dspark.loaded && static_cast<uint32_t>(slot_id) < max_dspark_slots;
@@ -3270,7 +3280,7 @@ void Engine::prefill_multi_slot_chunk(
 
     for (int ci = 0; ci < num_chunks; ++ci) {
         const auto& c = chunks[ci];
-        const bool ok_kv = ensure_slot_kv(c.slot_id, c.start_pos + c.chunk_len + 16u);
+        const bool ok_kv = ensure_slot_kv(c.slot_id, std::min<uint32_t>(c.start_pos + c.chunk_len + 16u, context_tokens_max));
         SQUID_ASSERT(ok_kv);
         std::memcpy(h_tokens + offsets[ci], c.prompt_tokens, static_cast<size_t>(c.chunk_len) * sizeof(int32_t));
         pos_base[ci] = pos_cnt;
@@ -3608,7 +3618,7 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
     bool* draft_in_flight, bool* sample_cfg_uploaded) {
     select_graph_variant(slot_uses_lora(0));
     SingleAdaptiveStepOut out{};
-    const bool ok_kv = ensure_slot_kv(0, static_cast<uint32_t>(pos) + MTP_BLOCK_SIZE + 8u);
+    const bool ok_kv = ensure_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(pos) + MTP_BLOCK_SIZE + 8u, context_tokens_max));
     SQUID_ASSERT(ok_kv);
 
     if (!*sample_cfg_uploaded) {
@@ -3684,7 +3694,7 @@ void Engine::step_batch_decode(
         const auto& s = slots[si];
         const int32_t w = static_cast<int32_t>(1u + s.drafts_k);
         SQUID_ASSERT(total_B + w <= MTP_BLOCK_SIZE);
-        const bool ok_kv = ensure_slot_kv(s.slot_id, static_cast<uint32_t>(s.pos + w) + 8u);
+        const bool ok_kv = ensure_slot_kv(s.slot_id, std::min<uint32_t>(static_cast<uint32_t>(s.pos + w) + 8u, context_tokens_max));
         SQUID_ASSERT(ok_kv);
 
         if (s.drafts_k > 0) any_spec = true;
@@ -3874,6 +3884,44 @@ void for_each_lora_module(LoraLayerModules (&layers)[NUM_LAYERS], Fn&& fn) {
 size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
 } // namespace
 
+uint64_t Engine::lora_vram_bytes_for(int max_adapters, int max_rank) {
+    if (max_adapters <= 0 || max_adapters > LORA_MAX_ADAPTERS ||
+        max_rank <= 0 || max_rank > 64 || (max_rank % 8) != 0) {
+        return 0ULL;
+    }
+    const int R = max_rank <= 8 ? 8 : max_rank <= 16 ? 16 : max_rank <= 32 ? 32 : 64;
+    LoraLayerModules tmp_layers[NUM_LAYERS]{};
+    for (int l = 0; l < NUM_LAYERS; ++l) {
+        LoraLayerModules& lm = tmp_layers[l];
+        lora_set_dims(lm.attn[0], HIDDEN, QRGS_OUT_DIM, {Q_DIM, Q_DIM + R_DIM, 2 * Q_DIM + R_DIM, QRGS_OUT_DIM});
+        lora_set_dims(lm.attn[1], HIDDEN, KV_DIM, {KV_DIM});
+        lora_set_dims(lm.attn[2], HIDDEN, KV_DIM, {KV_DIM});
+        if (is_global_layer(l)) {
+            lora_set_dims(lm.attn[3], HIDDEN, NUM_KV_HEADS * CONV_TAPS, {NUM_KV_HEADS * CONV_TAPS});
+            lora_set_dims(lm.attn[4], HIDDEN, NUM_KV_HEADS * CONV_TAPS, {NUM_KV_HEADS * CONV_TAPS});
+        }
+        lora_set_dims(lm.o, Q_DIM, HIDDEN, {HIDDEN});
+        if (l >= LOOP_START && l < LOOP_END) {
+            for (int s = 0; s < 4; ++s) {
+                lora_set_dims(lm.ctrl_down[s], 2 * HIDDEN, GATE_RANK, {GATE_RANK});
+                lora_set_dims(lm.ctrl_forget[s], GATE_RANK, HIDDEN, {HIDDEN});
+                lora_set_dims(lm.ctrl_gain[s], GATE_RANK, HIDDEN, {HIDDEN});
+            }
+        }
+    }
+    size_t total = 0;
+    for_each_lora_module(tmp_layers, [&](int, LoraModule& m) {
+        if (m.K == 0) return;
+        total += align256(static_cast<size_t>(max_adapters) * m.nseg * R * m.K * 2);
+        total += align256(static_cast<size_t>(max_adapters) * m.N * R * 2);
+    });
+    const size_t tmp_floats = static_cast<size_t>(LORA_MAX_JOBS) * PREFILL_BATCH_MAX * LORA_MAX_SEGS * R;
+    const size_t extra = align256(tmp_floats * 4) + align256(PREFILL_BATCH_MAX * 4) + align256(MAX_BATCH_SLOTS * 4) +
+                         align256(LORA_MAX_ADAPTERS * 4) + align256(MTP_BLOCK_SIZE * 64 * 4) +
+                         2 * align256(3 * MTP_BLOCK_SIZE * HIDDEN * 4);
+    return static_cast<uint64_t>(total + extra);
+}
+
 bool Engine::init_lora(int max_adapters, int max_rank, std::string* err) {
     SQUID_ASSERT(model != nullptr && lora_max == 0);
     if (max_adapters <= 0) return true;
@@ -3976,7 +4024,7 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     {
         std::lock_guard<std::mutex> lk(lora_slots_mutex());
         for (int a = 0; a < lora_max; ++a) {
-            if (lora_slots[a].loaded && lora_slots[a].name == name) { *err = "an adapter named '" + name + "' is already loaded"; return -1; }
+            if (lora_slots[a].name == name) { *err = "an adapter named '" + name + "' is already loaded"; return -1; }
         }
         for (int a = 0; a < lora_max; ++a) {
             if (!lora_slots[a].loaded && lora_slots[a].name.empty()) { slot = a; break; }

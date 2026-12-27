@@ -459,9 +459,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (max_loras < 0) max_loras = (lora_spec_count > 0) ? std::max<int>(4, static_cast<int>(lora_spec_count)) : 0;
+    const uint64_t lora_reserve_bytes = (max_loras > 0) ? squid::Engine::lora_vram_bytes_for(max_loras, max_lora_rank) : 0ULL;
+
     if (!ctx_explicit) {
-        // Default 262K context: shrink to what fits beside the weights (24-48 GB GPUs).
-        const uint32_t fitted = squid::Engine::fit_context_tokens(&model, ctx, kv_format, max_batch_slots, qbox_topk);
+        // Default 262K context: shrink to what fits beside the weights + LoRA arena (24-48 GB GPUs).
+        const uint32_t fitted = squid::Engine::fit_context_tokens(&model, ctx, kv_format, max_batch_slots, qbox_topk, lora_reserve_bytes);
         if (fitted == 0) {
             fprintf(stderr, "[memory] Not enough GPU memory for the runtime buffers even at a 4096-token context "
                             "(try --kv q4, --kv q4d4, --max-batch 1 or --mode nvfp4)\n");
@@ -473,6 +476,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Prompt length %zu exceeds the %u-token context that fits in GPU memory\n",
                         prompt_len, ctx);
                 model.deinit();
+                for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
                 squid::free_host(prompt_ids_buf);
                 if (need_tokenizer) tokenizer.deinit();
                 squid::free_host(prompt_file_buf);
@@ -484,6 +488,7 @@ int main(int argc, char** argv) {
     squid::Engine engine{};
     if (!engine.init(&model, ctx, use_graphs, kv_format, max_batch_slots, qbox_topk)) {
         model.deinit();
+        for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
         squid::free_host(prompt_ids_buf);
         if (need_tokenizer) tokenizer.deinit();
         squid::free_host(prompt_file_buf);
@@ -492,7 +497,6 @@ int main(int argc, char** argv) {
     engine.spec_threshold = spec_threshold;
     engine.use_prompt_lookup = use_prompt_lookup;
 
-    if (max_loras < 0) max_loras = (lora_spec_count > 0) ? std::max<int>(4, static_cast<int>(lora_spec_count)) : 0;
     if (max_loras > 0) {
         std::string err;
         bool ok = engine.init_lora(max_loras, max_lora_rank, &err);
@@ -515,6 +519,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[lora] %s\n", err.c_str());
             engine.deinit();
             model.deinit();
+            for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
             squid::free_host(prompt_ids_buf);
             if (need_tokenizer) tokenizer.deinit();
             squid::free_host(prompt_file_buf);
@@ -522,6 +527,12 @@ int main(int argc, char** argv) {
         }
     } else if (!use_lora.empty()) {
         fprintf(stderr, "--use-lora needs --lora NAME=PATH\n");
+        engine.deinit();
+        model.deinit();
+        for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
+        squid::free_host(prompt_ids_buf);
+        if (need_tokenizer) tokenizer.deinit();
+        squid::free_host(prompt_file_buf);
         return 1;
     }
     engine.sample_params = {temperature, top_p, top_k, seed != 0 ? seed : squid::clock_monotonic_ns()};

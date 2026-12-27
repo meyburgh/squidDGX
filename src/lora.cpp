@@ -227,26 +227,41 @@ bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string
             !parse_int_list(t["data_offsets"], &offs) || offs.size() != 2) {
             *err = name + ": bad shape or data_offsets"; return false;
         }
-        const long long elems = rt.shape[0] * rt.shape[1];
-        const long long bytes = elems * (is_f32 ? 4 : 2);
-        if (rt.shape[0] <= 0 || rt.shape[1] <= 0 || offs[0] < 0 || offs[1] - offs[0] != bytes ||
-            data_base + static_cast<size_t>(offs[1]) > f.size() || ((data_base + static_cast<size_t>(offs[0])) & 1u)) {
+        if (rt.shape[0] <= 0 || rt.shape[1] <= 0 || offs[0] < 0 || offs[1] < offs[0]) {
+            *err = name + ": data out of range"; return false;
+        }
+        const uint64_t d0 = static_cast<uint64_t>(rt.shape[0]);
+        const uint64_t d1 = static_cast<uint64_t>(rt.shape[1]);
+        const uint64_t elem_bytes = is_f32 ? 4ULL : 2ULL;
+        if (d0 > (UINT64_MAX / elem_bytes) / d1) {
+            *err = name + ": tensor shape overflow"; return false;
+        }
+        const uint64_t elems = d0 * d1;
+        const uint64_t bytes = elems * elem_bytes;
+        const uint64_t off0 = static_cast<uint64_t>(offs[0]);
+        const uint64_t off1 = static_cast<uint64_t>(offs[1]);
+        if (off1 - off0 != bytes || off1 > static_cast<uint64_t>(f.size() - data_base) ||
+            ((data_base + static_cast<size_t>(off0)) & 1u)) {
             *err = name + ": data out of range"; return false;
         }
         if (is_f32) {
-            // Round-to-nearest-even F32 -> BF16.
+            // Round-to-nearest-even F32 -> BF16 (preserving NaNs without wrapping 0x7fffffff -> -0.0).
             std::vector<uint16_t> bf(static_cast<size_t>(elems));
-            const uint8_t* src = f.data() + data_base + offs[0];
-            for (long long i = 0; i < elems; ++i) {
+            const uint8_t* src = f.data() + data_base + static_cast<size_t>(off0);
+            for (uint64_t i = 0; i < elems; ++i) {
                 uint32_t u;
                 std::memcpy(&u, src + 4 * i, 4);
-                const uint32_t lsb = (u >> 16) & 1u;
-                bf[static_cast<size_t>(i)] = static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
+                if ((u & 0x7fffffffu) > 0x7f800000u) {
+                    bf[static_cast<size_t>(i)] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+                } else {
+                    const uint32_t lsb = (u >> 16) & 1u;
+                    bf[static_cast<size_t>(i)] = static_cast<uint16_t>((u + 0x7fffu + lsb) >> 16);
+                }
             }
             out->converted.push_back(std::move(bf));
             rt.data = out->converted.back().data();
         } else {
-            rt.data = reinterpret_cast<const uint16_t*>(f.data() + data_base + offs[0]);
+            rt.data = reinterpret_cast<const uint16_t*>(f.data() + data_base + static_cast<size_t>(off0));
         }
         std::string key = name;
         bool is_a = false;

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -675,7 +676,7 @@ bool DirectIoRing::submit_sqe(uint8_t opcode, int fd, void* buf, uint32_t len, u
 
 int DirectIoRing::enter_ring(uint32_t to_submit, uint32_t min_complete, unsigned flags) {
 #if SQUID_HAS_IO_URING
-    if (!iouring_active_) return 0;
+    if (!iouring_active_) return -1;
     int r = 0;
     do {
         ++enter_calls_;
@@ -684,7 +685,7 @@ int DirectIoRing::enter_ring(uint32_t to_submit, uint32_t min_complete, unsigned
     return r;
 #else
     (void)to_submit; (void)min_complete; (void)flags;
-    return 0;
+    return -1;
 #endif
 }
 
@@ -717,8 +718,9 @@ int DirectIoRing::reap_cqes() {
 
 bool DirectIoRing::wait_slot(uint32_t slot, int32_t* out_res) {
 #if SQUID_HAS_IO_URING
-    if (slot >= kDirectIoFixedSlots) return false;
+    if (!iouring_active_ || slot >= kDirectIoFixedSlots) return false;
     while (!slot_completed_[slot]) {
+        if (!iouring_active_) return false;
         if (reap_cqes() > 0 && slot_completed_[slot]) break;
         if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
             reset_ring_to_fallback();
@@ -1281,11 +1283,30 @@ namespace {
 
 constexpr char kSessionMagic[8] = {'S', 'Q', 'D', 'S', 'E', 'S', 'S', '1'};
 
-void format_session_paths(const char* dir, uint32_t slot,
-                          char* data_path, size_t data_cap,
-                          char* manifest_path, size_t manifest_cap) {
-    std::snprintf(data_path, data_cap, "%s/session_%u.data", dir, slot);
+void format_session_manifest_path(const char* dir, uint32_t slot, char* manifest_path, size_t manifest_cap) {
     std::snprintf(manifest_path, manifest_cap, "%s/session_%u.manifest", dir, slot);
+}
+
+void format_session_data_path(const char* dir, uint32_t slot, uint64_t generation, char* data_path, size_t data_cap) {
+    if (generation == 0) {
+        std::snprintf(data_path, data_cap, "%s/session_%u.data", dir, slot);
+    } else {
+        std::snprintf(data_path, data_cap, "%s/session_%u_%llu.data",
+                      dir, slot, static_cast<unsigned long long>(generation));
+    }
+}
+
+bool read_existing_manifest_generation(const char* manifest_path, uint64_t* out_gen) {
+    const int fd = ::open(manifest_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    SessionManifest old_m{};
+    const bool ok = pread_buffered_exact(fd, reinterpret_cast<uint8_t*>(&old_m), sizeof(old_m), 0, false) &&
+                    std::memcmp(old_m.magic, kSessionMagic, sizeof(kSessionMagic)) == 0 &&
+                    old_m.version == kSessionManifestVersion;
+    ::close(fd);
+    if (!ok) return false;
+    *out_gen = old_m.data_generation;
+    return true;
 }
 
 } // namespace
@@ -1345,21 +1366,31 @@ bool save_session_atomic(
     const int32_t* tokens,
     const uint8_t* global_kv,
     const uint8_t* const* ckpt_ptrs,
-    uint8_t out_data_sha256[32]) {
+    uint8_t out_data_sha256[32],
+    std::string* out_data_path) {
     if (!session_dir || !*session_dir || !tokens || !global_kv || meta_in.num_tokens == 0 || meta_in.global_kv_bytes == 0) {
         return false;
     }
     if (!ensure_directory(session_dir)) return false;
 
-    char data_path[1024], manifest_path[1024];
+    char manifest_path[1024], new_data_path[1024];
     char tmp_data[1088], tmp_manifest[1088];
-    format_session_paths(session_dir, slot, data_path, sizeof(data_path), manifest_path, sizeof(manifest_path));
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-    std::snprintf(tmp_data, sizeof(tmp_data), "%s/.session_%u.data.tmp.%lu", session_dir, slot, pid);
-    std::snprintf(tmp_manifest, sizeof(tmp_manifest), "%s/.session_%u.manifest.tmp.%lu", session_dir, slot, pid);
+    format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));
 
-    // 1. Write data payload (global_kv + valid checkpoints) atomically via DirectIoFile + DirectIoRing,
-    //    hashing chunks inline during pwrite_exact (single DRAM pass).
+    uint64_t prev_gen = 0;
+    const bool has_prev = read_existing_manifest_generation(manifest_path, &prev_gen);
+    const uint64_t new_gen = std::max<uint64_t>(has_prev ? (prev_gen + 1ULL) : 1ULL,
+                                                meta_in.data_generation > prev_gen ? meta_in.data_generation : 1ULL);
+    format_session_data_path(session_dir, slot, new_gen, new_data_path, sizeof(new_data_path));
+
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+    std::snprintf(tmp_data, sizeof(tmp_data), "%s/.session_%u_%llu.data.tmp.%lu",
+                  session_dir, slot, static_cast<unsigned long long>(new_gen), pid);
+    std::snprintf(tmp_manifest, sizeof(tmp_manifest), "%s/.session_%u_%llu.manifest.tmp.%lu",
+                  session_dir, slot, static_cast<unsigned long long>(new_gen), pid);
+
+    // 1. Write data payload (global_kv + valid checkpoints) to a generation-tagged temp file via
+    //    DirectIoFile + DirectIoRing, hashing chunks inline during pwrite_exact (single DRAM pass).
     DirectIoFile df;
     if (!df.open(tmp_data, false, true, true, 0600)) return false;
 
@@ -1396,11 +1427,12 @@ bool save_session_atomic(
     df.drop_cache();
     df.close();
 
-    // 2. Build manifest with data_sha256 and manifest_sha256
+    // 2. Build manifest referencing new_gen with data_sha256 and manifest_sha256
     SessionManifest m = meta_in;
     std::memcpy(m.magic, kSessionMagic, sizeof(kSessionMagic));
     m.version = kSessionManifestVersion;
     m.checkpoint_count = kSessionCheckpointSlots;
+    m.data_generation = new_gen;
     m.data_total_bytes = off;
     data_sha.finish(m.data_sha256);
     if (out_data_sha256) std::memcpy(out_data_sha256, m.data_sha256, 32);
@@ -1424,19 +1456,29 @@ bool save_session_atomic(
         return false;
     }
 
-    // 4. Atomic rename data first, then manifest, then fsync directory (checked)
-    if (::rename(tmp_data, data_path) != 0) {
+    // 4. Move new data file into its generation-tagged name (never overwrites live data file),
+    //    then atomically rename tmp_manifest -> manifest_path as the sole commit point.
+    if (::rename(tmp_data, new_data_path) != 0) {
         (void)::unlink(tmp_manifest);
         (void)::unlink(tmp_data);
         return false;
     }
     if (::rename(tmp_manifest, manifest_path) != 0) {
         (void)::unlink(tmp_manifest);
+        (void)::unlink(new_data_path);
         return false;
     }
     if (!fsync_directory(session_dir)) {
         return false;
     }
+
+    // 5. Unlink superseded data file now that the new manifest is durably committed.
+    if (has_prev && prev_gen != new_gen) {
+        char old_data_path[1024];
+        format_session_data_path(session_dir, slot, prev_gen, old_data_path, sizeof(old_data_path));
+        (void)::unlink(old_data_path);
+    }
+    if (out_data_path) *out_data_path = new_data_path;
     return true;
 }
 
@@ -1459,8 +1501,8 @@ bool load_and_verify_session(
         return fail("invalid arguments");
     }
 
-    char data_path[1024], manifest_path[1024];
-    format_session_paths(session_dir, slot, data_path, sizeof(data_path), manifest_path, sizeof(manifest_path));
+    char manifest_path[1024];
+    format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));
 
     const int mfd = ::open(manifest_path, O_RDONLY | O_CLOEXEC);
     if (mfd < 0) return fail("manifest not found");
@@ -1589,7 +1631,9 @@ bool load_and_verify_session(
         return fail("data_total_bytes inconsistent with manifest");
     }
 
-    // Open and verify data file SHA-256
+    // Open and verify generation-tagged data file SHA-256
+    char data_path[1024];
+    format_session_data_path(session_dir, slot, m.data_generation, data_path, sizeof(data_path));
     DirectIoFile df;
     if (!df.open(data_path, true, false, true, 0600)) {
         return fail("data file missing or unreadable");
@@ -1613,11 +1657,48 @@ bool load_and_verify_session(
 
 bool remove_session_files(const char* session_dir, uint32_t slot) {
     if (!session_dir || !*session_dir) return false;
-    char data_path[1024], manifest_path[1024];
-    format_session_paths(session_dir, slot, data_path, sizeof(data_path), manifest_path, sizeof(manifest_path));
+    char manifest_path[1024];
+    format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));
+
+    uint64_t gen = 0;
+    const bool has_gen = read_existing_manifest_generation(manifest_path, &gen);
     const int r1 = ::unlink(manifest_path);
-    const int r2 = ::unlink(data_path);
-    return (r1 == 0 || errno == ENOENT) && (r2 == 0 || errno == ENOENT);
+    bool ok = (r1 == 0 || errno == ENOENT);
+
+    if (has_gen) {
+        char data_path[1024];
+        format_session_data_path(session_dir, slot, gen, data_path, sizeof(data_path));
+        const int r2 = ::unlink(data_path);
+        ok = ok && (r2 == 0 || errno == ENOENT);
+    }
+
+    // Also unlink any legacy or orphan generation-tagged data files for this slot
+    char legacy_data[1024];
+    format_session_data_path(session_dir, slot, 0, legacy_data, sizeof(legacy_data));
+    const int r_leg = ::unlink(legacy_data);
+    ok = ok && (r_leg == 0 || errno == ENOENT);
+
+    char prefix[64];
+    const int plen = std::snprintf(prefix, sizeof(prefix), "session_%u_", slot);
+    if (plen > 0 && static_cast<size_t>(plen) < sizeof(prefix)) {
+        if (DIR* dp = ::opendir(session_dir)) {
+            while (struct dirent* de = ::readdir(dp)) {
+                const std::string_view name(de->d_name);
+                if (name.size() > static_cast<size_t>(plen) + 5 &&
+                    name.compare(0, static_cast<size_t>(plen), prefix) == 0 &&
+                    name.compare(name.size() - 5, 5, ".data") == 0) {
+                    char full[1024];
+                    const int n = std::snprintf(full, sizeof(full), "%s/%s", session_dir, de->d_name);
+                    if (n > 0 && static_cast<size_t>(n) < sizeof(full)) {
+                        const int rc = ::unlink(full);
+                        ok = ok && (rc == 0 || errno == ENOENT);
+                    }
+                }
+            }
+            ::closedir(dp);
+        }
+    }
+    return ok;
 }
 
 } // namespace squid

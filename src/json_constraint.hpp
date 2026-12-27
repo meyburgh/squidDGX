@@ -102,6 +102,7 @@ public:
     void init(const JsonSchema* schema);
     void init(const JsonSchema* schema, int32_t root);
     bool advance(std::string_view bytes);              // false => rejected (state unchanged)
+    bool advance_in_place(std::string_view bytes);     // false => rejected (state may be modified)
     bool accepts(std::string_view bytes) const;
     bool can_end() const;                              // the bytes so far form a complete document
 
@@ -109,10 +110,14 @@ private:
     const JsonSchema* schema_ = nullptr;
     uint8_t n_ = 0;
     bool started_ = false;
+    bool mask_valid_ = false;
+    uint64_t first_mask_[4] = {0, 0, 0, 0};
     Stack stacks_[kMaxStacks];   // only [0, n_) are meaningful
 
     bool step_byte(uint8_t c);
     void feed(const Stack& s, uint8_t c, Stack* out, int& n_out, int depth_guard) const;
+    void compute_first_mask();
+    void stack_allowed_bytes(const Stack& s, uint64_t mask[4], int guard) const;
     static void copy_stack(Stack& dst, const Stack& src);
     bool stack_can_end(const Stack& s) const;
 };

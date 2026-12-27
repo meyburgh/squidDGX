@@ -41,20 +41,33 @@ inline uint32_t next_utf8(std::string_view s, size_t& pos) {
     const size_t n = s.size();
     const uint32_t c0 = p[pos++];
     if (c0 < 0x80) return c0;
-    if ((c0 & 0xE0) == 0xC0 && pos < n) {
-        const uint32_t c1 = p[pos++];
-        return ((c0 & 0x1F) << 6) | (c1 & 0x3F);
-    }
-    if ((c0 & 0xF0) == 0xE0 && pos + 1 < n) {
-        const uint32_t c1 = p[pos++];
-        const uint32_t c2 = p[pos++];
-        return ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
-    }
-    if ((c0 & 0xF8) == 0xF0 && pos + 2 < n) {
-        const uint32_t c1 = p[pos++];
-        const uint32_t c2 = p[pos++];
-        const uint32_t c3 = p[pos++];
-        return ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+    if (c0 >= 0xC2 && c0 <= 0xDF && pos < n) {
+        const uint32_t c1 = p[pos];
+        if ((c1 & 0xC0) == 0x80) {
+            ++pos;
+            return ((c0 & 0x1F) << 6) | (c1 & 0x3F);
+        }
+    } else if ((c0 & 0xF0) == 0xE0 && pos + 1 < n) {
+        const uint32_t c1 = p[pos];
+        const uint32_t c2 = p[pos + 1];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+            const uint32_t cp = ((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                pos += 2;
+                return cp;
+            }
+        }
+    } else if (c0 >= 0xF0 && c0 <= 0xF4 && pos + 2 < n) {
+        const uint32_t c1 = p[pos];
+        const uint32_t c2 = p[pos + 1];
+        const uint32_t c3 = p[pos + 2];
+        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+            const uint32_t cp = ((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+            if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                pos += 3;
+                return cp;
+            }
+        }
     }
     return c0;
 }
@@ -233,25 +246,39 @@ void TokenizerScratch::init() {
     codepoints = alloc_host_zeroed<uint32_t>(SCRATCH_CODEPOINTS_MAX);
     byte_offsets = alloc_host_zeroed<uint32_t>(SCRATCH_CODEPOINTS_MAX + 1);
     bpe_ids = alloc_host_zeroed<int32_t>(ENCODE_PIECE_MAX_BYTES);
+    bpe_prev = alloc_host_zeroed<int32_t>(ENCODE_PIECE_MAX_BYTES);
+    bpe_next = alloc_host_zeroed<int32_t>(ENCODE_PIECE_MAX_BYTES);
+    bpe_heap = alloc_host_zeroed<uint64_t>(static_cast<size_t>(ENCODE_PIECE_MAX_BYTES) * 3);
     piece_cache = alloc_host_zeroed<PieceCacheEntry>(PieceCacheEntry::kCapacity);
-    piece_cache_generation = 0;
-    piece_cache_enabled = false;
+    piece_cache_owner = nullptr;
+    piece_cache_generation = 1;
+    piece_cache_enabled = true;
 }
 
 void TokenizerScratch::deinit() {
     free_host(piece_cache);
+    free_host(bpe_heap);
+    free_host(bpe_next);
+    free_host(bpe_prev);
     free_host(codepoints);
     free_host(byte_offsets);
     free_host(bpe_ids);
     *this = TokenizerScratch{};
 }
 
-void TokenizerScratch::begin_encode(size_t text_len) {
-    piece_cache_enabled = text_len >= PieceCacheEntry::kMinInputBytes;
+void TokenizerScratch::begin_encode(size_t /*text_len*/, const void* owner) {
+    piece_cache_enabled = (piece_cache != nullptr);
     if (!piece_cache_enabled) return;
-    piece_cache_generation = static_cast<uint16_t>(piece_cache_generation + 1);
-    if (piece_cache_generation == 0) {
-        for (size_t i = 0; i < PieceCacheEntry::kCapacity; ++i) piece_cache[i].generation = 0;
+    // Keep piece_cache persistent across requests for the same immutable Tokenizer;
+    // only invalidate if this scratch is reused with a different Tokenizer instance.
+    if (owner != nullptr && piece_cache_owner != owner) {
+        piece_cache_owner = owner;
+        piece_cache_generation = static_cast<uint16_t>(piece_cache_generation + 1);
+        if (piece_cache_generation == 0) {
+            for (size_t i = 0; i < PieceCacheEntry::kCapacity; ++i) piece_cache[i].generation = 0;
+            piece_cache_generation = 1;
+        }
+    } else if (piece_cache_generation == 0) {
         piece_cache_generation = 1;
     }
 }
@@ -351,11 +378,15 @@ bool Tokenizer::load(std::string_view model_directory) {
                     }
                     if (ok && aid >= 0 && content_len > 0) {
                         const uint32_t uid = static_cast<uint32_t>(aid);
-                        SQUID_ASSERT(uid < VOCAB_ID_CAPACITY);
+                        if (uid >= VOCAB_ID_CAPACITY || content_len > UINT16_MAX ||
+                            byte_arena_used + content_len > BYTE_ARENA_CAPACITY ||
+                            special_count >= SPECIAL_TOKENS_MAX) {
+                            ok = false;
+                            break;
+                        }
                         const uint32_t off = store_arena_bytes(std::string_view(unescape_b, content_len));
                         id_to_slice[uid] = {off, static_cast<uint16_t>(content_len), 1};
                         if (uid > max_token_id) max_token_id = uid;
-                        SQUID_ASSERT(special_count < SPECIAL_TOKENS_MAX);
                         special_tokens[special_count++] = {off, static_cast<uint16_t>(content_len), aid};
                     }
                 } else {
@@ -385,12 +416,16 @@ bool Tokenizer::load(std::string_view model_directory) {
                         if (!parse_json_string(data, pos, unescape_a, sizeof(unescape_a), &tok_str)) { ok = false; break; }
                         skip_ws(data, pos);
                         if (pos < data.size() && data[pos] == ':') ++pos;
-                        const int32_t id = static_cast<int32_t>(parse_i64(data, pos));
-                        SQUID_ASSERT(id >= 0);
+                        const int64_t raw_id = parse_i64(data, pos);
+                        if (raw_id < 0 || raw_id >= static_cast<int64_t>(VOCAB_ID_CAPACITY)) { ok = false; break; }
+                        const int32_t id = static_cast<int32_t>(raw_id);
                         const uint32_t uid = static_cast<uint32_t>(id);
-                        SQUID_ASSERT(uid < VOCAB_ID_CAPACITY);
 
                         const std::string_view raw = decode_byte_level(tok_str, raw_a, sizeof(raw_a));
+                        if (raw.size() > UINT16_MAX || byte_arena_used + raw.size() > BYTE_ARENA_CAPACITY) {
+                            ok = false;
+                            break;
+                        }
                         const uint32_t off = store_arena_bytes(raw);
                         id_to_slice[uid] = {off, static_cast<uint16_t>(raw.size()), 0};
                         if (uid > max_token_id) max_token_id = uid;
@@ -478,7 +513,7 @@ bool Tokenizer::load(std::string_view model_directory) {
     ::munmap(mapped_raw, file_bytes);
     ::close(fd);
 
-    if (!ok) {
+    if (!ok || vocab_count == 0) {
         deinit();
         return false;
     }
@@ -511,7 +546,6 @@ bool Tokenizer::load(std::string_view model_directory) {
            vocab_count, merge_count, special_count, elapsed_ms,
            static_cast<double>(byte_arena_used) / (1024.0 * 1024.0));
     std::fflush(stdout);
-    SQUID_ASSERT(vocab_count > 0);
     return true;
 }
 
@@ -541,7 +575,7 @@ size_t Tokenizer::encode_into(
     size_t output_cap) const {
     SQUID_ASSERT(byte_arena != nullptr);
     if (text.empty() || output_cap == 0) return 0;
-    scratch.begin_encode(text.size());
+    scratch.begin_encode(text.size(), this);
     size_t out_len = 0;
     if (!parse_special || special_count == 0) {
         pretokenize_and_encode(text, scratch, output_ids, output_cap, out_len);
@@ -780,39 +814,148 @@ void Tokenizer::encode_bpe_piece(
     size_t ids_len = piece.size();
     for (size_t idx = 0; idx < ids_len; ++idx) ids[idx] = byte_to_id[p[idx]];
 
-    for (size_t step = 0; ids_len >= 2 && step < piece.size(); ++step) {
-        uint32_t best_rank = UINT32_MAX;
-        int32_t best_merged = -1;
-        size_t best_idx = 0;
+    auto lookup_pair = [&](int32_t a, int32_t b) -> const MergeHashSlot* {
+        const uint64_t pair_key = (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
+                                   static_cast<uint64_t>(static_cast<uint32_t>(b));
+        return lookup_merge(pair_key);
+    };
 
+    if (ids_len <= 64) {
+        // Fast stack-local cached adjacent pair ranks: O(L) merge-table lookups.
+        uint32_t ranks[64];
+        int32_t merged[64];
         for (size_t i = 0; i + 1 < ids_len; ++i) {
-            const uint64_t pair_key = (static_cast<uint64_t>(static_cast<uint32_t>(ids[i])) << 32) |
-                                       static_cast<uint64_t>(static_cast<uint32_t>(ids[i + 1]));
-            if (const MergeHashSlot* entry = lookup_merge(pair_key)) {
-                if (entry->rank < best_rank) {
-                    best_rank = entry->rank;
-                    best_merged = entry->merged_id;
+            if (const MergeHashSlot* entry = lookup_pair(ids[i], ids[i + 1])) {
+                ranks[i] = entry->rank;
+                merged[i] = entry->merged_id;
+            } else {
+                ranks[i] = UINT32_MAX;
+                merged[i] = -1;
+            }
+        }
+        while (ids_len >= 2) {
+            uint32_t best_rank = UINT32_MAX;
+            size_t best_idx = 0;
+            for (size_t i = 0; i + 1 < ids_len; ++i) {
+                if (ranks[i] < best_rank) {
+                    best_rank = ranks[i];
                     best_idx = i;
                 }
             }
-        }
-        if (best_rank == UINT32_MAX) break;
+            if (best_rank == UINT32_MAX) break;
 
-        const int32_t target_a = ids[best_idx];
-        const int32_t target_b = ids[best_idx + 1];
-        size_t write_idx = best_idx;
-        size_t read_idx = best_idx;
-        ids[write_idx++] = best_merged;
-        read_idx += 2;
-        while (read_idx < ids_len) {
-            if (read_idx + 1 < ids_len && ids[read_idx] == target_a && ids[read_idx + 1] == target_b) {
-                ids[write_idx++] = best_merged;
-                read_idx += 2;
-            } else {
-                ids[write_idx++] = ids[read_idx++];
+            const int32_t target_a = ids[best_idx];
+            const int32_t target_b = ids[best_idx + 1];
+            const int32_t best_merged = merged[best_idx];
+            size_t write_idx = best_idx;
+            size_t read_idx = best_idx;
+            ids[write_idx++] = best_merged;
+            read_idx += 2;
+            while (read_idx < ids_len) {
+                if (read_idx + 1 < ids_len && ids[read_idx] == target_a && ids[read_idx + 1] == target_b) {
+                    ids[write_idx++] = best_merged;
+                    read_idx += 2;
+                } else {
+                    ids[write_idx++] = ids[read_idx++];
+                }
+            }
+            ids_len = write_idx;
+            // Recompute only adjacent ranks from (best_idx > 0 ? best_idx - 1 : 0) onward,
+            // or simply refresh affected pairs. Since ids_len <= 64, shifting untouched ranks
+            // is even faster when only 1 occurrence merged, so refresh touched window:
+            const size_t start_fix = (best_idx > 0) ? (best_idx - 1) : 0;
+            for (size_t i = start_fix; i + 1 < ids_len; ++i) {
+                if (const MergeHashSlot* entry = lookup_pair(ids[i], ids[i + 1])) {
+                    ranks[i] = entry->rank;
+                    merged[i] = entry->merged_id;
+                } else {
+                    ranks[i] = UINT32_MAX;
+                    merged[i] = -1;
+                }
             }
         }
-        SQUID_ASSERT(write_idx < ids_len);
+    } else {
+        // Large piece (L > 64): O(L log L) doubly-linked list + binary min-heap.
+        // Heap element packs (rank << 32) | pos so smallest rank wins, and leftmost pos breaks ties.
+        int32_t* prev = scratch.bpe_prev;
+        int32_t* next = scratch.bpe_next;
+        uint64_t* heap = scratch.bpe_heap;
+        const size_t heap_cap = static_cast<size_t>(ENCODE_PIECE_MAX_BYTES) * 3;
+        size_t heap_sz = 0;
+
+        auto heap_push = [&](uint64_t val) {
+            SQUID_ASSERT(heap_sz < heap_cap);
+            size_t idx = heap_sz++;
+            while (idx > 0) {
+                const size_t parent = (idx - 1) >> 1;
+                if (heap[parent] <= val) break;
+                heap[idx] = heap[parent];
+                idx = parent;
+            }
+            heap[idx] = val;
+        };
+
+        auto heap_pop = [&]() -> uint64_t {
+            const uint64_t top = heap[0];
+            const uint64_t last = heap[--heap_sz];
+            size_t idx = 0;
+            for (;;) {
+                const size_t left = (idx << 1) + 1;
+                if (left >= heap_sz) break;
+                const size_t right = left + 1;
+                size_t smallest = (right < heap_sz && heap[right] < heap[left]) ? right : left;
+                if (last <= heap[smallest]) break;
+                heap[idx] = heap[smallest];
+                idx = smallest;
+            }
+            if (heap_sz > 0) heap[idx] = last;
+            return top;
+        };
+
+        const int32_t n = static_cast<int32_t>(ids_len);
+        for (int32_t i = 0; i < n; ++i) {
+            prev[i] = i - 1;
+            next[i] = (i + 1 < n) ? (i + 1) : -1;
+        }
+        for (int32_t i = 0; i + 1 < n; ++i) {
+            if (const MergeHashSlot* entry = lookup_pair(ids[i], ids[i + 1])) {
+                heap_push((static_cast<uint64_t>(entry->rank) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(i)));
+            }
+        }
+
+        while (heap_sz > 0) {
+            const uint64_t key = heap_pop();
+            const uint32_t rank = static_cast<uint32_t>(key >> 32);
+            const int32_t i = static_cast<int32_t>(key & 0xFFFFFFFFULL);
+            if (ids[i] < 0) continue;
+            const int32_t j = next[i];
+            if (j < 0 || ids[j] < 0) continue;
+            const MergeHashSlot* entry = lookup_pair(ids[i], ids[j]);
+            if (!entry || entry->rank != rank) continue;
+
+            ids[i] = entry->merged_id;
+            ids[j] = -1;
+            const int32_t nxt = next[j];
+            next[i] = nxt;
+            if (nxt >= 0) prev[nxt] = i;
+
+            const int32_t prv = prev[i];
+            if (prv >= 0) {
+                if (const MergeHashSlot* pe = lookup_pair(ids[prv], ids[i])) {
+                    heap_push((static_cast<uint64_t>(pe->rank) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(prv)));
+                }
+            }
+            if (nxt >= 0) {
+                if (const MergeHashSlot* ne = lookup_pair(ids[i], ids[nxt])) {
+                    heap_push((static_cast<uint64_t>(ne->rank) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(i)));
+                }
+            }
+        }
+
+        size_t write_idx = 0;
+        for (int32_t cur = 0; cur >= 0; cur = next[cur]) {
+            ids[write_idx++] = ids[cur];
+        }
         ids_len = write_idx;
     }
 
@@ -979,7 +1122,7 @@ bool parse_json_string(std::string_view data, size_t& pos, char* out_buf, size_t
     size_t out_len = 0;
     bool overflowed = false;
     while (pos < data.size()) {
-        const size_t plain_len = json_plain_prefix<false>(data.substr(pos));
+        const size_t plain_len = json_plain_prefix<true>(data.substr(pos));
         if (!overflowed && plain_len > 0) {
             const size_t take = std::min(plain_len, out_cap - out_len);
             std::memcpy(out_buf + out_len, data.data() + pos, take);
@@ -994,38 +1137,40 @@ bool parse_json_string(std::string_view data, size_t& pos, char* out_buf, size_t
             *out_view = std::string_view(out_buf, out_len);
             return true;
         }
+        if (static_cast<uint8_t>(c) < 0x20) return false;
         if (pos >= data.size()) return false;
         const char esc = data[pos++];
-        if (overflowed) {
-            if (esc == 'u' && pos + 4 <= data.size()) pos += 4;
-            continue;
-        }
         if (esc == 'u') {
             uint32_t cp = 0;
             if (!parse_hex4(data, pos, &cp)) return false;
             pos += 4;
-            if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= data.size() && data[pos] == '\\' && data[pos + 1] == 'u') {
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if (pos + 6 > data.size() || data[pos] != '\\' || data[pos + 1] != 'u') return false;
                 uint32_t lo = 0;
-                if (!parse_hex4(data, pos + 2, &lo)) return false;
-                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                    pos += 6;
-                }
+                if (!parse_hex4(data, pos + 2, &lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                pos += 6;
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                return false;
             }
-            if (!append_utf8_codepoint(out_buf, out_cap, out_len, cp)) overflowed = true;
-        } else if (out_len == out_cap) {
-            overflowed = true;
+            if (!overflowed && !append_utf8_codepoint(out_buf, out_cap, out_len, cp)) overflowed = true;
         } else {
-            char ch = esc;
+            char ch = 0;
             switch (esc) {
-                case 'b': ch = 0x08; break;
-                case 'f': ch = 0x0c; break;
-                case 'n': ch = '\n'; break;
-                case 'r': ch = '\r'; break;
-                case 't': ch = '\t'; break;
-                default: break;
+                case '"':  ch = '"'; break;
+                case '\\': ch = '\\'; break;
+                case '/':  ch = '/'; break;
+                case 'b':  ch = 0x08; break;
+                case 'f':  ch = 0x0c; break;
+                case 'n':  ch = '\n'; break;
+                case 'r':  ch = '\r'; break;
+                case 't':  ch = '\t'; break;
+                default:   return false;
             }
-            out_buf[out_len++] = ch;
+            if (!overflowed) {
+                if (out_len == out_cap) overflowed = true;
+                else out_buf[out_len++] = ch;
+            }
         }
     }
     return false;
@@ -1038,14 +1183,30 @@ int64_t parse_i64(std::string_view data, size_t& pos) {
         neg = true;
         ++pos;
     }
-    int64_t val = 0;
-    for (uint32_t digits = 0; pos < data.size() && digits < 20; ++digits) {
+    constexpr uint64_t kMaxPos = static_cast<uint64_t>(INT64_MAX);
+    constexpr uint64_t kMaxNeg = kMaxPos + 1ULL;
+    const uint64_t limit = neg ? kMaxNeg : kMaxPos;
+    uint64_t val = 0;
+    bool overflow = false;
+    while (pos < data.size()) {
         const char c = data[pos];
         if (c < '0' || c > '9') break;
-        val = val * 10 + static_cast<int64_t>(c - '0');
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (!overflow) {
+            if (val > (limit - d) / 10ULL) {
+                overflow = true;
+                val = limit;
+            } else {
+                val = val * 10ULL + d;
+            }
+        }
         ++pos;
     }
-    return neg ? -val : val;
+    if (neg) {
+        if (val >= kMaxNeg) return INT64_MIN;
+        return -static_cast<int64_t>(val);
+    }
+    return static_cast<int64_t>(val);
 }
 
 void skip_json_value(std::string_view data, size_t& pos) {

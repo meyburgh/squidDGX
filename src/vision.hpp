@@ -27,7 +27,8 @@ struct PreprocessedImage {
 // Decode & preprocess raw image file bytes (PNG, JPEG, WebP, GIF, BMP, ...).
 bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& out);
 
-// Load & preprocess an image from a data: URI, file:// path, plain file path, or http(s):// URL.
-bool preprocess_image_source(std::string_view src, PreprocessedImage& out);
+// Load & preprocess an image from a data: URI, http(s):// URL, or (when allow_local_files=true)
+// a file:// path or plain local file path. Local file reads are disabled by default for HTTP safety.
+bool preprocess_image_source(std::string_view src, PreprocessedImage& out, bool allow_local_files = false);
 
 } // namespace squid

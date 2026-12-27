@@ -27,8 +27,11 @@ struct JVal {
 };
 
 struct JParser {
+    static constexpr uint32_t kMaxVals = 65536;
+    static constexpr size_t kMaxStrBytes = 1024 * 1024;
     std::string_view in;
     size_t p = 0;
+    uint32_t val_count = 0;
     bool ok = true;
 
     void ws() { while (p < in.size() && (in[p] == ' ' || in[p] == '\t' || in[p] == '\n' || in[p] == '\r')) ++p; }
@@ -59,6 +62,8 @@ struct JParser {
         while (p < in.size()) {
             const char c = in[p++];
             if (c == '"') return true;
+            if (static_cast<uint8_t>(c) < 0x20) return false;
+            if (o.size() >= kMaxStrBytes) return false;
             if (c != '\\') { o.push_back(c); continue; }
             if (p >= in.size()) return false;
             const char e = in[p++];
@@ -74,11 +79,14 @@ struct JParser {
                 case 'u': {
                     uint32_t cp = 0;
                     if (!hex4(&cp)) return false;
-                    if (cp >= 0xD800 && cp < 0xDC00 && p + 6 <= in.size() && in[p] == '\\' && in[p + 1] == 'u') {
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (p + 6 > in.size() || in[p] != '\\' || in[p + 1] != 'u') return false;
                         p += 2;
                         uint32_t lo = 0;
-                        if (!hex4(&lo)) return false;
+                        if (!hex4(&lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        return false;
                     }
                     put_utf8(o, cp);
                     break;
@@ -89,7 +97,7 @@ struct JParser {
         return false;
     }
     bool val(JVal& v, int depth) {
-        if (depth > 64) return false;
+        if (depth > 64 || ++val_count > kMaxVals) return false;
         ws();
         if (p >= in.size()) return false;
         const char c = in[p];
@@ -131,7 +139,26 @@ struct JParser {
         if (in.substr(p, 4) == "null") { v.t = JVal::Null; p += 4; return true; }
         if (c == '-' || (c >= '0' && c <= '9')) {
             const size_t st = p;
-            while (p < in.size() && (in[p] == '-' || in[p] == '+' || in[p] == '.' || in[p] == 'e' || in[p] == 'E' || (in[p] >= '0' && in[p] <= '9'))) ++p;
+            if (in[p] == '-') ++p;
+            if (p >= in.size()) return false;
+            if (in[p] == '0') {
+                ++p;
+            } else if (in[p] >= '1' && in[p] <= '9') {
+                while (p < in.size() && in[p] >= '0' && in[p] <= '9') ++p;
+            } else {
+                return false;
+            }
+            if (p < in.size() && in[p] == '.') {
+                ++p;
+                if (p >= in.size() || in[p] < '0' || in[p] > '9') return false;
+                while (p < in.size() && in[p] >= '0' && in[p] <= '9') ++p;
+            }
+            if (p < in.size() && (in[p] == 'e' || in[p] == 'E')) {
+                ++p;
+                if (p < in.size() && (in[p] == '+' || in[p] == '-')) ++p;
+                if (p >= in.size() || in[p] < '0' || in[p] > '9') return false;
+                while (p < in.size() && in[p] >= '0' && in[p] <= '9') ++p;
+            }
             v.t = JVal::Num; v.s = std::string(in.substr(st, p - st));
             return true;
         }
@@ -190,10 +217,16 @@ uint8_t type_bits(std::string_view t) {
 }
 
 struct Compiler {
+    static constexpr size_t kMaxNodes = 16384;
     JsonSchema& sch;
     std::unordered_map<std::string, int32_t> defs;
+    bool overflow = false;
 
     int32_t new_node() {
+        if (sch.nodes.size() >= kMaxNodes) {
+            overflow = true;
+            return kJsAnyNode;
+        }
         sch.nodes.emplace_back();
         return static_cast<int32_t>(sch.nodes.size() - 1);
     }
@@ -205,6 +238,7 @@ struct Compiler {
             for (const auto& kv : d->obj) {
                 // Reserve the slot first so recursive refs inside the def resolve to it.
                 const int32_t idx = new_node();
+                if (overflow) return;
                 defs[std::string(key) + "/" + kv.first] = idx;
             }
         }
@@ -212,24 +246,28 @@ struct Compiler {
             const JVal* d = v.get(key);
             if (!d || d->t != JVal::Obj) continue;
             for (const auto& kv : d->obj) {
+                if (overflow) return;
                 const int32_t target = defs[std::string(key) + "/" + kv.first];
                 const int32_t body = compile(kv.second, 0);
+                if (overflow) return;
                 sch.nodes[static_cast<size_t>(target)].ref = body;
             }
         }
     }
 
     int32_t compile(const JVal& v, int depth) {
-        if (depth > 64) return kJsAnyNode;
+        if (overflow || depth > 64) return kJsAnyNode;
         if (v.t == JVal::Bool) {
             if (v.s == "true") return kJsAnyNode;
             const int32_t idx = new_node();
+            if (overflow) return kJsAnyNode;
             sch.nodes[static_cast<size_t>(idx)].types = 0;
             return idx;
         }
         if (v.t != JVal::Obj) return kJsAnyNode;
 
         const int32_t idx = new_node();
+        if (overflow) return kJsAnyNode;
         if (const JVal* r = v.get("$ref"); r && r->t == JVal::Str) {
             sch.nodes[static_cast<size_t>(idx)].ref_path = r->s;
             return idx;
@@ -239,13 +277,17 @@ struct Compiler {
             const JVal* a = v.get(key);
             if (a && a->t == JVal::Arr && !a->arr.empty()) {
                 std::vector<int32_t> alts;
-                for (const auto& m : a->arr) alts.push_back(compile(m, depth + 1));
+                for (const auto& m : a->arr) {
+                    alts.push_back(compile(m, depth + 1));
+                    if (overflow) return kJsAnyNode;
+                }
                 sch.nodes[static_cast<size_t>(idx)].alts = std::move(alts);
                 return idx;
             }
         }
         if (const JVal* a = v.get("allOf"); a && a->t == JVal::Arr && a->arr.size() == 1) {
             const int32_t inner = compile(a->arr[0], depth + 1);
+            if (overflow) return kJsAnyNode;
             sch.nodes[static_cast<size_t>(idx)].ref = inner;
             return idx;
         }
@@ -379,7 +421,49 @@ constexpr uint64_t kFnvInit = 1469598103934665603ULL;
 inline bool is_ws(uint8_t c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
 inline bool is_digit(uint8_t c) { return c >= '0' && c <= '9'; }
 inline bool is_hex(uint8_t c) { return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+inline uint32_t hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return static_cast<uint32_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint32_t>(c - 'a' + 10);
+    return static_cast<uint32_t>(c - 'A' + 10);
+}
 inline uint64_t fnv(uint64_t h, uint8_t c) { return (h ^ c) * 1099511628211ULL; }
+
+// Hash a decoded Unicode code point in the exact canonical JSON-encoded form produced by encode_json_string().
+inline uint64_t fnv_canonical_cp(uint64_t h, uint32_t cp) {
+    switch (cp) {
+        case '"':  h = fnv(h, '\\'); return fnv(h, '"');
+        case '\\': h = fnv(h, '\\'); return fnv(h, '\\');
+        case '\n': h = fnv(h, '\\'); return fnv(h, 'n');
+        case '\r': h = fnv(h, '\\'); return fnv(h, 'r');
+        case '\t': h = fnv(h, '\\'); return fnv(h, 't');
+        case '\b': h = fnv(h, '\\'); return fnv(h, 'b');
+        case '\f': h = fnv(h, '\\'); return fnv(h, 'f');
+        default: break;
+    }
+    if (cp < 0x20) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        h = fnv(h, '\\');
+        h = fnv(h, 'u');
+        h = fnv(h, '0');
+        h = fnv(h, '0');
+        h = fnv(h, static_cast<uint8_t>(kHex[cp >> 4]));
+        return fnv(h, static_cast<uint8_t>(kHex[cp & 15]));
+    }
+    if (cp < 0x80) return fnv(h, static_cast<uint8_t>(cp));
+    if (cp < 0x800) {
+        h = fnv(h, static_cast<uint8_t>(0xC0 | (cp >> 6)));
+        return fnv(h, static_cast<uint8_t>(0x80 | (cp & 0x3F)));
+    }
+    if (cp < 0x10000) {
+        h = fnv(h, static_cast<uint8_t>(0xE0 | (cp >> 12)));
+        h = fnv(h, static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)));
+        return fnv(h, static_cast<uint8_t>(0x80 | (cp & 0x3F)));
+    }
+    h = fnv(h, static_cast<uint8_t>(0xF0 | (cp >> 18)));
+    h = fnv(h, static_cast<uint8_t>(0x80 | ((cp >> 12) & 0x3F)));
+    h = fnv(h, static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F)));
+    return fnv(h, static_cast<uint8_t>(0x80 | (cp & 0x3F)));
+}
 
 // Number states: 0 start, 1 after '-', 2 after leading '0', 3 int digits, 4 after '.',
 // 5 frac digits, 6 after e/E, 7 after exp sign, 8 exp digits. Complete: 2, 3, 5, 8.
@@ -427,6 +511,11 @@ bool JsonSchema::compile(std::string_view schema_json, std::string* err) {
         if (err) *err = "response_format schema is not valid JSON";
         return false;
     }
+    jp.ws();
+    if (jp.p != schema_json.size()) {
+        if (err) *err = "response_format schema has trailing characters";
+        return false;
+    }
     if (v.t != JVal::Obj && v.t != JVal::Bool) {
         if (err) *err = "response_format schema must be a JSON object";
         return false;
@@ -435,6 +524,13 @@ bool JsonSchema::compile(std::string_view schema_json, std::string* err) {
     root = kJsAnyNode;
     if (v.t == JVal::Obj) c.collect_defs(v);
     root = c.compile(v, 0);
+    if (c.overflow) {
+        nodes.clear();
+        nodes.emplace_back();
+        root = kJsAnyNode;
+        if (err) *err = "response_format schema exceeds maximum node limit";
+        return false;
+    }
     c.resolve_refs(0, root);
     return true;
 }
@@ -450,14 +546,32 @@ int32_t JsonSchema::add_tool(std::string_view name, std::string_view parameters_
     int32_t params = kJsAnyNode;
     JParser jp{parameters_json};
     JVal v;
+    bool parsed_obj = false;
     if (!parameters_json.empty() && jp.val(v, 0) && v.t == JVal::Obj) {
+        jp.ws();
+        parsed_obj = (jp.p == parameters_json.size());
+    }
+    if (parsed_obj) {
         Compiler c{*this, {}};
         c.collect_defs(v);
         params = c.compile(v, 0);
-        c.resolve_refs(first, params);
+        if (c.overflow) {
+            nodes.resize(first);
+            params = kJsAnyNode;
+        } else {
+            c.resolve_refs(first, params);
+        }
         // Tool parameters are always an object, even when the schema leaves "type" out.
-        JsonSchemaNode& pn = nodes[static_cast<size_t>(resolve(params))];
-        if (pn.alts.empty() && pn.literals.empty() && (pn.types & kJsObj)) pn.types = kJsObj;
+        // Never mutate node 0 (kJsAnyNode): allocate a fresh kJsObj node instead.
+        const int32_t resolved = resolve(params);
+        if (resolved == kJsAnyNode) {
+            nodes.emplace_back();
+            params = static_cast<int32_t>(nodes.size() - 1);
+            nodes[static_cast<size_t>(params)].types = kJsObj;
+        } else {
+            JsonSchemaNode& pn = nodes[static_cast<size_t>(resolved)];
+            if (pn.alts.empty() && pn.literals.empty() && (pn.types & kJsObj)) pn.types = kJsObj;
+        }
     } else {
         nodes.emplace_back();
         params = static_cast<int32_t>(nodes.size() - 1);
@@ -531,6 +645,8 @@ JsonMatcher& JsonMatcher::operator=(const JsonMatcher& o) {
     schema_ = o.schema_;
     n_ = o.n_;
     started_ = o.started_;
+    mask_valid_ = o.mask_valid_;
+    std::memcpy(first_mask_, o.first_mask_, sizeof(first_mask_));
     for (int i = 0; i < n_; ++i) copy_stack(stacks_[i], o.stacks_[i]);
     return *this;
 }
@@ -548,6 +664,7 @@ void JsonMatcher::init(const JsonSchema* schema, int32_t root) {
     std::memset(&s.f[0], 0, sizeof(Frame));
     s.f[0].kind = kValue;
     s.f[0].node = root;
+    compute_first_mask();
 }
 
 void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int guard) const {
@@ -688,7 +805,8 @@ void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int g
                 if (c == ',') {
                     if (n.additional == kJsForbidden) {
                         bool more = false;
-                        for (size_t i = 0; i < n.prop_keys.size(); ++i) {
+                        const size_t cnt = std::min<size_t>(n.prop_keys.size(), 256);
+                        for (size_t i = 0; i < cnt; ++i) {
                             if (i >= 64 || !((f.seen >> i) & 1ULL)) { more = true; break; }
                         }
                         if (!more) return;
@@ -736,6 +854,14 @@ void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int g
         }
         case kStr: {
             if (f.st == 0) {
+                if (f.pad > 0) {
+                    // Inside a multi-byte UTF-8 sequence: require continuation byte 10xxxxxx.
+                    if ((c & 0xC0) != 0x80) return;
+                    f.pad--;
+                    if (f.aux == 1) f.h = fnv(f.h, c);
+                    emit(true);
+                    return;
+                }
                 if (c == '"') {
                     if (f.aux == 1) {
                         const JsonSchemaNode& on = sch.nodes[static_cast<size_t>(f.node)];
@@ -752,28 +878,95 @@ void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int g
                     return;
                 }
                 if (c < 0x20) return;
-                // Count code points: a lead byte or an escape's backslash starts one.
-                if (f.aux == 0 && (c == '\\' || (c & 0xC0) != 0x80)) {
+                uint8_t need_cont = 0;
+                if (c >= 0x80) {
+                    if (c >= 0xC2 && c <= 0xDF) need_cont = 1;
+                    else if (c >= 0xE0 && c <= 0xEF) need_cont = 2;
+                    else if (c >= 0xF0 && c <= 0xF4) need_cont = 3;
+                    else return; // reject lone continuation bytes (0x80..0xBF), overlong, or >U+10FFFF
+                }
+                if (f.aux == 0) {
                     if (f.a >= sch.nodes[static_cast<size_t>(f.node)].max_len) return;
                     f.a++;
                 }
-                f.h = fnv(f.h, c);
-                if (c == '\\') f.st = 1;
+                f.pad = need_cont;
+                if (c == '\\') {
+                    f.st = 1;
+                } else if (f.aux == 1) {
+                    f.h = fnv(f.h, c);
+                }
                 emit(true);
                 return;
             }
             if (f.st == 1) {
-                if (c == 'u') { f.st = 2; }
-                else if (c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't') { f.st = 0; }
-                else return;
-                f.h = fnv(f.h, c);
+                if (c == 'u') {
+                    f.st = 2;
+                    f.b = 0;
+                } else if (c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't') {
+                    f.st = 0;
+                    if (f.aux == 1) {
+                        if (c == '/') {
+                            f.h = fnv(f.h, '/');
+                        } else {
+                            f.h = fnv(f.h, '\\');
+                            f.h = fnv(f.h, c);
+                        }
+                    }
+                } else {
+                    return;
+                }
                 emit(true);
                 return;
             }
-            if (!is_hex(c)) return;
-            f.h = fnv(f.h, c);
-            f.st = (f.st >= 5) ? 0 : static_cast<uint8_t>(f.st + 1);
-            emit(true);
+            if (f.st >= 2 && f.st <= 5) {
+                if (!is_hex(c)) return;
+                f.b = (f.b << 4) | static_cast<int32_t>(hex_val(c));
+                if (f.st < 5) {
+                    f.st++;
+                } else {
+                    const uint32_t cp = static_cast<uint32_t>(f.b);
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        // High surrogate: must be followed by \uXXXX low surrogate.
+                        f.seen = cp;
+                        f.st = 6;
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        return; // lone low surrogate
+                    } else {
+                        if (f.aux == 1) f.h = fnv_canonical_cp(f.h, cp);
+                        f.st = 0;
+                    }
+                }
+                emit(true);
+                return;
+            }
+            if (f.st == 6) {
+                if (c != '\\') return;
+                f.st = 7;
+                emit(true);
+                return;
+            }
+            if (f.st == 7) {
+                if (c != 'u') return;
+                f.st = 8;
+                f.b = 0;
+                emit(true);
+                return;
+            }
+            if (f.st >= 8 && f.st <= 11) {
+                if (!is_hex(c)) return;
+                f.b = (f.b << 4) | static_cast<int32_t>(hex_val(c));
+                if (f.st < 11) {
+                    f.st++;
+                } else {
+                    const uint32_t lo = static_cast<uint32_t>(f.b);
+                    if (lo < 0xDC00 || lo > 0xDFFF) return;
+                    const uint32_t full_cp = 0x10000u + ((static_cast<uint32_t>(f.seen) - 0xD800u) << 10) + (lo - 0xDC00u);
+                    if (f.aux == 1) f.h = fnv_canonical_cp(f.h, full_cp);
+                    f.st = 0;
+                }
+                emit(true);
+                return;
+            }
             return;
         }
         case kNum: {
@@ -803,14 +996,20 @@ void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int g
             bool any_next = false;
             bool all_complete = true;
             int32_t complete_idx = -1;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                if (!get_bit(f.set, i)) continue;
-                const std::string& cs = cands[i];
-                if (f.a < cs.size() && static_cast<uint8_t>(cs[f.a]) == c) {
-                    set_bit(nb, i);
-                    any_next = true;
-                    if (cs.size() != f.a + 1) all_complete = false;
-                    else if (complete_idx < 0) complete_idx = static_cast<int32_t>(i);
+            for (uint32_t w = 0; w < 4; ++w) {
+                uint64_t bits = f.set[w];
+                while (bits) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                    bits &= (bits - 1);
+                    const uint32_t i = (w << 6) | bit;
+                    if (i >= cnt) break;
+                    const std::string& cs = cands[i];
+                    if (f.a < cs.size() && static_cast<uint8_t>(cs[f.a]) == c) {
+                        nb[w] |= (1ULL << bit);
+                        any_next = true;
+                        if (cs.size() != f.a + 1) all_complete = false;
+                        else if (complete_idx < 0) complete_idx = static_cast<int32_t>(i);
+                    }
                 }
             }
             if (any_next) {
@@ -825,8 +1024,15 @@ void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int g
             }
             // No candidate continues: a candidate that is already complete ends here (numbers).
             int32_t done_idx = -1;
-            for (uint32_t i = 0; i < cnt; ++i) {
-                if (get_bit(f.set, i) && cands[i].size() == f.a) { done_idx = static_cast<int32_t>(i); break; }
+            for (uint32_t w = 0; w < 4 && done_idx < 0; ++w) {
+                uint64_t bits = f.set[w];
+                while (bits) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                    bits &= (bits - 1);
+                    const uint32_t i = (w << 6) | bit;
+                    if (i >= cnt) break;
+                    if (cands[i].size() == f.a) { done_idx = static_cast<int32_t>(i); break; }
+                }
             }
             if (done_idx < 0 || f.aux == 1) return;
             pop_value();
@@ -838,6 +1044,207 @@ void JsonMatcher::feed(const Stack& in, uint8_t c, Stack* out, int& n_out, int g
     }
 }
 
+void JsonMatcher::stack_allowed_bytes(const Stack& s, uint64_t mask[4], int guard) const {
+    if (guard > 8 || s.done || s.depth == 0) return;
+    const JsonSchema& sch = *schema_;
+    const Frame& f = s.f[s.depth - 1];
+
+    auto add_ws = [&]() {
+        if (s.depth == 1 && s.f[0].kind == kValue) return;
+        if ((s.ws & 0x3FFF) < kWsSpaceCap) {
+            set_bit(mask, ' ');
+            set_bit(mask, '\t');
+        }
+        if (!(s.ws & kWsNewline)) {
+            set_bit(mask, '\n');
+            set_bit(mask, '\r');
+        } else if (s.ws & 0x4000) {
+            set_bit(mask, '\n');
+        }
+    };
+
+    switch (f.kind) {
+    case kValue: {
+        add_ws();
+        const int32_t ni = sch.resolve(f.node);
+        const JsonSchemaNode& n = sch.nodes[static_cast<size_t>(ni)];
+        if (!n.alts.empty()) {
+            for (const int32_t alt : n.alts) {
+                Stack t;
+                copy_stack(t, s);
+                t.f[t.depth - 1].node = alt;
+                stack_allowed_bytes(t, mask, guard + 1);
+            }
+            return;
+        }
+        if (!n.literals.empty()) {
+            const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(n.literals.size(), 256));
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (!n.literals[i].empty()) set_bit(mask, static_cast<uint8_t>(n.literals[i][0]));
+            }
+            return;
+        }
+        if (n.types & kJsObj) set_bit(mask, '{');
+        if (n.types & kJsArr) set_bit(mask, '[');
+        if (n.types & kJsStr) set_bit(mask, '"');
+        if (n.types & (kJsInt | kJsNum)) {
+            set_bit(mask, '-');
+            for (uint32_t c = '0'; c <= '9'; ++c) set_bit(mask, c);
+        }
+        if (n.types & kJsBool) { set_bit(mask, 't'); set_bit(mask, 'f'); }
+        if (n.types & kJsNull) set_bit(mask, 'n');
+        return;
+    }
+    case kObj: {
+        const JsonSchemaNode& n = sch.nodes[static_cast<size_t>(f.node)];
+        if (f.st == kObjStart || f.st == kObjNeedKey) {
+            add_ws();
+            if (f.st == kObjStart && (n.required & ~f.seen) == 0) set_bit(mask, '}');
+            if (n.additional != kJsForbidden) {
+                if (s.depth < kMaxDepth) set_bit(mask, '"');
+            } else if (s.depth < kMaxDepth) {
+                const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(n.prop_keys.size(), 256));
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    if (i >= 64 || !((f.seen >> i) & 1ULL)) { set_bit(mask, '"'); break; }
+                }
+            }
+        } else if (f.st == kObjColon) {
+            add_ws();
+            if (s.depth < kMaxDepth) set_bit(mask, ':');
+        } else if (f.st == kObjAfterValue) {
+            add_ws();
+            if ((n.required & ~f.seen) == 0) set_bit(mask, '}');
+            if (n.additional != kJsForbidden) {
+                set_bit(mask, ',');
+            } else {
+                const size_t cnt = std::min<size_t>(n.prop_keys.size(), 256);
+                for (size_t i = 0; i < cnt; ++i) {
+                    if (i >= 64 || !((f.seen >> i) & 1ULL)) { set_bit(mask, ','); break; }
+                }
+            }
+        }
+        return;
+    }
+    case kArr: {
+        const JsonSchemaNode& n = sch.nodes[static_cast<size_t>(f.node)];
+        if (f.st == kArrStart) {
+            add_ws();
+            if (n.min_items == 0) set_bit(mask, ']');
+            if (n.max_items > 0 && s.depth < kMaxDepth) {
+                Stack t;
+                copy_stack(t, s);
+                t.f[t.depth - 1].st = kArrAfterValue;
+                t.f[t.depth - 1].a = 1;
+                Frame& child = t.f[t.depth++];
+                std::memset(&child, 0, sizeof(Frame));
+                child.kind = kValue;
+                child.node = n.items;
+                stack_allowed_bytes(t, mask, guard + 1);
+            }
+        } else if (f.st == kArrAfterValue) {
+            add_ws();
+            if (f.a < n.max_items) set_bit(mask, ',');
+            if (f.a >= n.min_items) set_bit(mask, ']');
+        } else if (s.depth < kMaxDepth) {
+            Stack t;
+            copy_stack(t, s);
+            t.f[t.depth - 1].st = kArrAfterValue;
+            t.f[t.depth - 1].a++;
+            Frame& child = t.f[t.depth++];
+            std::memset(&child, 0, sizeof(Frame));
+            child.kind = kValue;
+            child.node = n.items;
+            stack_allowed_bytes(t, mask, guard + 1);
+        }
+        return;
+    }
+    case kStr: {
+        if (f.st == 0) {
+            if (f.pad > 0) {
+                // Continuation bytes 0x80..0xBF
+                mask[2] |= ~0ULL;
+            } else {
+                if (f.aux == 1 || f.a >= sch.nodes[static_cast<size_t>(f.node)].min_len) {
+                    set_bit(mask, '"');
+                }
+                if (f.aux == 1 || f.a < sch.nodes[static_cast<size_t>(f.node)].max_len) {
+                    // Printable ASCII 0x20..0x7F (excluding '"' which was handled above)
+                    mask[0] |= 0xFFFFFFFF00000000ULL & ~(1ULL << '"');
+                    mask[1] |= ~0ULL;
+                    // Valid UTF-8 lead bytes: 0xC2..0xF4 (bits 2..52 of word 3)
+                    mask[3] |= 0x001FFFFFFFFFFFFCULL;
+                }
+            }
+        } else if (f.st == 1) {
+            for (uint8_t ec : {'"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'}) set_bit(mask, ec);
+        } else if ((f.st >= 2 && f.st <= 5) || (f.st >= 8 && f.st <= 11)) {
+            for (uint32_t c = '0'; c <= '9'; ++c) set_bit(mask, c);
+            for (uint32_t c = 'a'; c <= 'f'; ++c) set_bit(mask, c);
+            for (uint32_t c = 'A'; c <= 'F'; ++c) set_bit(mask, c);
+        } else if (f.st == 6) {
+            set_bit(mask, '\\');
+        } else if (f.st == 7) {
+            set_bit(mask, 'u');
+        }
+        return;
+    }
+    case kNum: {
+        if (f.a < kNumMaxLen) {
+            static constexpr uint8_t kNumChars[] = {'-', '+', '.', 'e', 'E', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
+            const bool int_only = (f.aux == 1);
+            for (uint8_t nc : kNumChars) {
+                if (num_next(f.st, nc, int_only) >= 0) set_bit(mask, nc);
+            }
+        }
+        if (num_complete(f.st) && s.depth > 1) {
+            Stack t;
+            copy_stack(t, s);
+            t.depth--;
+            stack_allowed_bytes(t, mask, guard + 1);
+        }
+        return;
+    }
+    case kLit: {
+        const uint32_t li = static_cast<uint32_t>(f.b);
+        if (f.a < kLitLen[li]) set_bit(mask, static_cast<uint8_t>(kLits[li][f.a]));
+        return;
+    }
+    case kLitSet: {
+        const JsonSchemaNode& n = sch.nodes[static_cast<size_t>(f.node)];
+        const std::vector<std::string>& cands = (f.aux == 1) ? n.prop_keys : n.literals;
+        const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(cands.size(), 256));
+        bool any_complete = false;
+        for (uint32_t w = 0; w < 4; ++w) {
+            uint64_t bits = f.set[w];
+            while (bits) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                bits &= (bits - 1);
+                const uint32_t i = (w << 6) | bit;
+                if (i >= cnt) break;
+                const std::string& cs = cands[i];
+                if (f.a < cs.size()) set_bit(mask, static_cast<uint8_t>(cs[f.a]));
+                else if (cs.size() == f.a) any_complete = true;
+            }
+        }
+        if (any_complete && f.aux == 0 && s.depth > 1) {
+            Stack t;
+            copy_stack(t, s);
+            t.depth--;
+            stack_allowed_bytes(t, mask, guard + 1);
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+void JsonMatcher::compute_first_mask() {
+    std::memset(first_mask_, 0, sizeof(first_mask_));
+    for (int i = 0; i < n_; ++i) stack_allowed_bytes(stacks_[i], first_mask_, 0);
+    mask_valid_ = true;
+}
+
 bool JsonMatcher::stack_can_end(const Stack& s) const {
     if (s.done) return true;
     // Only a root-level number or numeric literal can end without a closing byte.
@@ -847,7 +1254,16 @@ bool JsonMatcher::stack_can_end(const Stack& s) const {
     if (f.kind == kLitSet && f.aux == 0) {
         const JsonSchemaNode& n = schema_->nodes[static_cast<size_t>(f.node)];
         const uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(n.literals.size(), 256));
-        for (uint32_t i = 0; i < cnt; ++i) if (get_bit(f.set, i) && n.literals[i].size() == f.a) return true;
+        for (uint32_t w = 0; w < 4; ++w) {
+            uint64_t bits = f.set[w];
+            while (bits) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                bits &= (bits - 1);
+                const uint32_t i = (w << 6) | bit;
+                if (i >= cnt) break;
+                if (n.literals[i].size() == f.a) return true;
+            }
+        }
     }
     return false;
 }
@@ -859,8 +1275,10 @@ bool JsonMatcher::can_end() const {
 
 bool JsonMatcher::accepts(std::string_view bytes) const {
     if (bytes.empty()) return false;
+    const uint8_t c0 = static_cast<uint8_t>(bytes[0]);
+    if (mask_valid_ && !((first_mask_[c0 >> 6] >> (c0 & 63)) & 1ULL)) return false;
     JsonMatcher tmp(*this);
-    return tmp.advance(bytes);
+    return tmp.advance_in_place(bytes);
 }
 
 bool JsonMatcher::step_byte(uint8_t c) {
@@ -868,22 +1286,43 @@ bool JsonMatcher::step_byte(uint8_t c) {
     int n_out = 0;
     for (int i = 0; i < n_; ++i) feed(stacks_[i], c, out, n_out, 0);
     if (n_out == 0) return false;
-    if (n_out > kMaxStacks) n_out = kMaxStacks;
-    for (int i = 0; i < n_out; ++i) copy_stack(stacks_[i], out[i]);
-    n_ = static_cast<uint8_t>(n_out);
+    // Deduplicate identical stacks before clamping to kMaxStacks.
+    int unique = 0;
+    for (int i = 0; i < n_out && unique < kMaxStacks; ++i) {
+        bool dup = false;
+        for (int j = 0; j < unique; ++j) {
+            if (stacks_[j].depth == out[i].depth &&
+                stacks_[j].ws == out[i].ws &&
+                stacks_[j].done == out[i].done &&
+                std::memcmp(stacks_[j].f, out[i].f, sizeof(Frame) * out[i].depth) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) copy_stack(stacks_[unique++], out[i]);
+    }
+    n_ = static_cast<uint8_t>(unique);
+    return true;
+}
+
+bool JsonMatcher::advance_in_place(std::string_view bytes) {
+    if (bytes.empty()) return false;
+    mask_valid_ = false;
+    for (const char ch : bytes) {
+        if (!step_byte(static_cast<uint8_t>(ch))) return false;
+    }
+    started_ = true;
     return true;
 }
 
 bool JsonMatcher::advance(std::string_view bytes) {
     if (bytes.empty()) return false;
     JsonMatcher backup(*this);
-    for (const char ch : bytes) {
-        if (!step_byte(static_cast<uint8_t>(ch))) {
-            *this = backup;
-            return false;
-        }
+    if (!advance_in_place(bytes)) {
+        *this = backup;
+        return false;
     }
-    started_ = true;
+    compute_first_mask();
     return true;
 }
 

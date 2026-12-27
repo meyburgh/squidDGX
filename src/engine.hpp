@@ -351,6 +351,9 @@ struct Engine {
     uint32_t max_dspark_slots = 1;
     bool use_graphs = true;
     KVFormat kv_format = KVFormat::BF16;
+    uint32_t qbox_topk = 0;
+    uint32_t qbox_sel_stride = 0;
+    uint32_t qbox_num_pages = 0;
     int32_t current_position = 0;
     VisitInfo schedule[NUM_VISITS]{};
     KVPagePool kv_pool{};
@@ -405,6 +408,9 @@ struct Engine {
     float* v_ring[NUM_VISITS]{};
     float* attn_ring[NUM_VISITS]{};
     float* mlp_ring[NUM_VISITS]{};
+    KVPageBox* qbox_pages[NUM_VISITS]{};
+    int32_t* qbox_sel_pages = nullptr;
+    int32_t* qbox_sel_counts = nullptr;
 
     // DSpark KV caches and f_ring
     int ds_kv_cap[MTP_LAYERS]{};
@@ -552,12 +558,12 @@ struct Engine {
     void lora_o(const LoraRowMap& rm, int layer, const void* x, bool x_half, float* y, int M);
     LoraCtrlHook lora_ctrl_hook(const LoraRowMap* rm, int layer, int first_stream, int n_streams) const;
 
-    bool init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots = 1);
+    bool init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots = 1, uint32_t qbox_topk_in = 0);
     // Runtime arena bytes init() would allocate for this context/KV/slot configuration.
-    static uint64_t runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots);
+    static uint64_t runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0);
     // Largest context <= max_ctx (multiple of 4096 tokens, >= 4096) whose runtime arena fits in the
     // device memory left after weights; 0 if even 4096 tokens does not fit.
-    static uint32_t fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots);
+    static uint32_t fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0);
     void deinit();
     void reset();
     void enable_prefix_cache(uint32_t parked_sessions = 3, std::string_view session_dir = "", std::string_view model_id = "");

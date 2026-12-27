@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "kv_qbox.cuh"
 #include "weights.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -235,7 +236,12 @@ void launch_relative_attention_gated(
     int window,                         // 1024 for local, 0 for global
     int B, const int32_t* d_pos,
     cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    const KVPageBox* qbox_pages = nullptr,
+    int32_t* qbox_sel_pages = nullptr,
+    int32_t* qbox_sel_counts = nullptr,
+    int qbox_topk = 0,
+    int qbox_sel_stride = 0);
 
 // Multi-sequence batched Relative Attention (continuous batching, paged global KV + per-slot local SWA):
 // Processes `num_seqs` independent sequences (total `B` tokens, each sequence up to `max_seq_width` tokens)
@@ -260,7 +266,12 @@ void launch_relative_attention_gated_batched(
     const BatchTokenMeta* d_tok_meta,
     const int32_t* d_page_table,        // [MAX_BATCH_SLOTS * MAX_KV_PAGES] when window == 0
     cudaStream_t stream,
-    int ctx_bucket = 2);
+    int ctx_bucket = 2,
+    const KVPageBox* qbox_pages = nullptr,
+    int32_t* qbox_sel_pages = nullptr,
+    int32_t* qbox_sel_counts = nullptr,
+    int qbox_topk = 0,
+    int qbox_sel_stride = 0);
 
 // 64-block parallel half-warp NVFP4 MoE Router + Fused Top-8 & ExpertGroups + Free moe_down zeroing!
 void launch_route_topk_nvfp4(
@@ -331,7 +342,8 @@ void launch_mega_global_sconv_prep_store(
     cudaStream_t stream,
     const BatchTokenMeta* tok_meta = nullptr,
     const int32_t* page_table = nullptr,
-    const float* dyn_delta = nullptr);
+    const float* dyn_delta = nullptr,
+    KVPageBox* qbox_pages = nullptr);
 
 // MEGA-FUSION 5: Fuses mlp_post_res(vi-1) [with optional deterministic 8-slot reduction!] + pre_tap + next attn_in_depth_norm(vi) (+ post_tap)!
 void launch_mega_mlp_post_next_depth_norm(
@@ -614,7 +626,8 @@ void launch_prefill_global_sconv_prep_store(
     const int32_t* page_table = nullptr,
     const LoraRowMap* lora_rm = nullptr,
     const LoraModule* lora_kw = nullptr,
-    const LoraModule* lora_vw = nullptr);
+    const LoraModule* lora_vw = nullptr,
+    KVPageBox* qbox_pages = nullptr);
 
 void launch_prefill_flash_attn_tc(
     const float* qrgs,

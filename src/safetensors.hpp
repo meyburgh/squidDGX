@@ -42,15 +42,16 @@ struct SafetensorsFile {
 
     const uint8_t* data_ptr(const TensorInfo* info) const {
         SQUID_ASSERT(mapped_ptr != nullptr && info != nullptr);
-        const uint64_t start = data_base_offset + info->data_offset;
-        const uint64_t end = start + info->byte_length;
-        SQUID_ASSERT(end >= start && end <= file_bytes);
-        return mapped_ptr + start;
+        SQUID_ASSERT(data_base_offset <= file_bytes);
+        const uint64_t avail = file_bytes - data_base_offset;
+        SQUID_ASSERT(info->data_offset <= avail);
+        SQUID_ASSERT(info->byte_length <= avail - info->data_offset);
+        return mapped_ptr + (data_base_offset + info->data_offset);
     }
 
 private:
-    void insert_tensor(std::string_view header, const TensorInfo& info);
-    void parse_header(std::string_view header);
+    bool insert_tensor(std::string_view header, const TensorInfo& info);
+    bool parse_header(std::string_view header);
 };
 
 } // namespace squid

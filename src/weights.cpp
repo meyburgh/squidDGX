@@ -19,6 +19,36 @@ namespace squid {
 
 namespace {
 
+inline uint16_t bf16_amax_bits_aligned(const uint8_t* src_bf16, size_t bytes, uint16_t cur_max) {
+    const size_t n = bytes / 2;
+    const auto* p = reinterpret_cast<const uint16_t*>(src_bf16);
+    uint16_t m = cur_max;
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t a = static_cast<uint16_t>(p[i] & 0x7FFFu);
+        if (a <= 0x7F80u && a > m) m = a;
+    }
+    return m;
+}
+
+inline uint16_t bf16_amax_bits_unaligned(const uint8_t* src_bf16, size_t bytes) {
+    const size_t n = bytes / 2;
+    uint16_t m = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, src_bf16 + i * 2, 2);
+        const uint16_t a = static_cast<uint16_t>(bits & 0x7FFFu);
+        if (a <= 0x7F80u && a > m) m = a;
+    }
+    return m;
+}
+
+inline float bf16_bits_to_f32(uint16_t bits) {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 struct PinnedUploader {
     static constexpr size_t kChunkBytes = 16 * 1024 * 1024;
     uint8_t* bufs[2] = {nullptr, nullptr};
@@ -47,7 +77,8 @@ struct PinnedUploader {
         }
     }
 
-    void upload(void* dst_dev, const uint8_t* src_host, size_t total_bytes, const SafetensorsFile* drop_sf) {
+    void upload(void* dst_dev, const uint8_t* src_host, size_t total_bytes, const SafetensorsFile* drop_sf,
+                uint16_t* accum_bf16_amax_bits = nullptr) {
         auto* dst_u8 = static_cast<uint8_t*>(dst_dev);
         size_t off = 0;
         while (off < total_bytes) {
@@ -58,6 +89,9 @@ struct PinnedUploader {
                 in_flight[s] = false;
             }
             std::memcpy(bufs[s], src_host + off, n);
+            if (accum_bf16_amax_bits) {
+                *accum_bf16_amax_bits = bf16_amax_bits_aligned(bufs[s], n, *accum_bf16_amax_bits);
+            }
             if (drop_sf && n >= 2 * 1024 * 1024) {
                 // Release private process PTEs to keep RSS low WITHOUT evicting OS page cache!
                 const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(src_host) + off;
@@ -77,18 +111,20 @@ struct PinnedUploader {
     }
 };
 
-void upload_raw(PinnedUploader& up, const SafetensorsFile& sf, std::string_view name, void* dst_dev, uint64_t expected_bytes) {
+void upload_raw(PinnedUploader& up, const SafetensorsFile& sf, std::string_view name, void* dst_dev,
+                uint64_t expected_bytes, uint16_t* accum_bf16_amax_bits = nullptr) {
     const TensorInfo* info = sf.lookup(name);
     SQUID_ASSERT(info->byte_length == expected_bytes);
     const uint8_t* ptr = sf.data_ptr(info);
-    up.upload(dst_dev, ptr, static_cast<size_t>(info->byte_length), &sf);
+    up.upload(dst_dev, ptr, static_cast<size_t>(info->byte_length), &sf, accum_bf16_amax_bits);
 }
 
-size_t stage_layer_raw(PinnedUploader& up, const SafetensorsFile& sf, uint32_t layer_idx, const char* suffix, uint8_t* dst_dev, uint64_t expected_bytes) {
+size_t stage_layer_raw(PinnedUploader& up, const SafetensorsFile& sf, uint32_t layer_idx, const char* suffix,
+                       uint8_t* dst_dev, uint64_t expected_bytes, uint16_t* accum_bf16_amax_bits = nullptr) {
     char name_buf[128];
     int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.%s", layer_idx, suffix);
     SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
-    upload_raw(up, sf, std::string_view(name_buf, static_cast<size_t>(n)), dst_dev, expected_bytes);
+    upload_raw(up, sf, std::string_view(name_buf, static_cast<size_t>(n)), dst_dev, expected_bytes, accum_bf16_amax_bits);
     return static_cast<size_t>(expected_bytes);
 }
 
@@ -172,13 +208,16 @@ bool try_load_draft_vocab(std::string_view model_directory, QuantMode quant_mode
         }
         ::close(fd);
         if (got == want_bytes) {
+            uint8_t* seen = alloc_host_zeroed<uint8_t>(VOCAB_UNPADDED);
             bool all_valid = true;
             for (size_t i = 0; i < count; ++i) {
-                if (ids[i] < 0 || ids[i] >= VOCAB_UNPADDED) {
+                if (ids[i] < 0 || ids[i] >= VOCAB_UNPADDED || seen[ids[i]] != 0) {
                     all_valid = false;
                     break;
                 }
+                seen[ids[i]] = 1;
             }
+            free_host(seen);
             if (all_valid) {
                 *out_ids = ids;
                 *out_count = static_cast<uint32_t>(count);
@@ -362,7 +401,8 @@ float* upload_f32(VRAMArena& arena, PinnedUploader& up, const SafetensorsFile& s
     return dst;
 }
 
-LinearWeight pack_linear(VRAMArena& arena, const void* src_bf16_dev, uint32_t rows, uint32_t cols, WeightKind kind, float* d_amax) {
+LinearWeight pack_linear(VRAMArena& arena, const void* src_bf16_dev, uint32_t rows, uint32_t cols, WeightKind kind,
+                         float* d_amax, float precomputed_amax = -1.0f) {
     SQUID_ASSERT(rows > 0 && cols > 0 && (cols % 16) == 0);
     LinearWeight lw{};
     lw.kind = kind;
@@ -386,8 +426,16 @@ LinearWeight pack_linear(VRAMArena& arena, const void* src_bf16_dev, uint32_t ro
         case WeightKind::NVFP4: {
             lw.data = arena.alloc_raw(static_cast<uint64_t>(rows) * (cols / 2));
             lw.scales = arena.alloc_many<uint8_t>(static_cast<uint64_t>(rows) * (cols / 16));
-            lw.global_scale = pack_bf16_to_nvfp4(src_bf16_dev, lw.data, lw.scales, d_amax,
-                                                static_cast<int32_t>(rows), static_cast<int32_t>(cols));
+            if (precomputed_amax >= 0.0f) {
+                const float gscale = std::max(precomputed_amax / (448.0f * 6.0f), 1e-12f);
+                lw.global_scale = gscale;
+                launch_pack_bf16_to_nvfp4_with_scale(
+                    src_bf16_dev, lw.data, lw.scales, gscale,
+                    static_cast<int32_t>(rows), static_cast<int32_t>(cols), nullptr);
+            } else {
+                lw.global_scale = pack_bf16_to_nvfp4(src_bf16_dev, lw.data, lw.scales, d_amax,
+                                                    static_cast<int32_t>(rows), static_cast<int32_t>(cols));
+            }
             break;
         }
     }
@@ -441,15 +489,8 @@ LinearWeight pack_linear_chunked(
             auto* dst_s = arena.alloc_many<uint8_t>(static_cast<uint64_t>(rows) * (cols / 16));
             lw.data = dst_w;
             lw.scales = dst_s;
-            CUDA_CHECK(cudaMemsetAsync(d_amax, 0, sizeof(float), nullptr));
-            for (uint32_t r0 = 0; r0 < rows; ) {
-                const uint32_t rc = std::min(kChunkRows, rows - r0);
-                up.upload(d_stage, src_host_bf16 + static_cast<size_t>(r0) * row_bytes, static_cast<size_t>(rc) * row_bytes, drop_sf);
-                launch_bf16_amax_accum(d_stage, static_cast<size_t>(rc) * cols, d_amax, nullptr);
-                r0 += rc;
-            }
-            float h_amax = 0.0f;
-            CUDA_CHECK(cudaMemcpy(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost));
+            // Compute amax on CPU to eliminate Pass 1 H2D upload, MADV_DONTNEED re-faults, and sync D2H stall.
+            const float h_amax = bf16_bits_to_f32(bf16_amax_bits_unaligned(src_host_bf16, src_bytes));
             const float gscale = std::max(h_amax / (448.0f * 6.0f), 1e-12f);
             lw.global_scale = gscale;
             for (uint32_t r0 = 0; r0 < rows; ) {
@@ -465,6 +506,7 @@ LinearWeight pack_linear_chunked(
                     nullptr);
                 r0 += rc;
             }
+            (void)d_amax;
             break;
         }
     }
@@ -496,14 +538,18 @@ ExpertBank load_expert_bank(
         eb.scales = arena.alloc_many<uint8_t>(s_bytes);
 
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.data, w_bytes);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.scales, s_bytes);
 
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_amax", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         const TensorInfo* ainfo = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
         const uint8_t* amax_raw = sf.data_ptr(ainfo);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_outer_scale_denominator", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         const TensorInfo* dinfo = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
         const uint8_t* denom_raw = sf.data_ptr(dinfo);
         SQUID_ASSERT(ainfo->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * 4);
@@ -511,6 +557,7 @@ ExpertBank load_expert_bank(
 
         float denom = 1.0f;
         std::memcpy(&denom, denom_raw, 4);
+        SQUID_ASSERT(std::isfinite(denom) && denom != 0.0f);
         const float inv_denom = 1.0f / denom;
         float h_scales[NUM_EXPERTS];
         for (int e = 0; e < NUM_EXPERTS; ++e) {
@@ -527,8 +574,10 @@ ExpertBank load_expert_bank(
         eb.data = arena.alloc_many<uint8_t>(w_bytes);
         eb.scales = arena.alloc_many<uint8_t>(s_bytes);
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.data, w_bytes);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.scales, s_bytes);
     } else {
         eb.is_nvfp4 = true;
@@ -538,11 +587,13 @@ ExpertBank load_expert_bank(
         const size_t per_exp_nv_s = static_cast<size_t>(rows) * (cols / 16);
 
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         const TensorInfo* w_info = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
         SQUID_ASSERT(w_info->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * per_exp_mx_w);
         const uint8_t* w_ptr = sf.data_ptr(w_info);
 
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
         const TensorInfo* s_info = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
         SQUID_ASSERT(s_info->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * per_exp_mx_s);
         const uint8_t* s_ptr = sf.data_ptr(s_info);
@@ -678,10 +729,12 @@ bool LoadedModel::load(
     for (int l = 1; l < NUM_LAYERS; ++l) {
         uint64_t elems = is_global_layer(l) ? (3ULL * HIDDEN) : static_cast<uint64_t>(HIDDEN);
         int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.attn_res.attn_queries.%d", l - 1);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
         mw.attn_queries[l - 1] = upload_f32(arena, up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), elems);
     }
     for (int l = 0; l < NUM_LAYERS; ++l) {
         int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.attn_res.mlp_queries.%d", l);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
         mw.mlp_queries[l] = upload_f32(arena, up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), HIDDEN);
     }
     mw.output_query = upload_f32(arena, up, sf_main, "model.llm.attn_res.output_query", HIDDEN);
@@ -702,19 +755,25 @@ bool LoadedModel::load(
 
         auto* stage_u8 = static_cast<uint8_t*>(d_stage);
         {
+            uint16_t amax_bits = 0;
+            uint16_t* amax_ptr = (dense_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
             size_t off = 0;
-            off += stage_layer_raw(up, sf_main, l, "attn.wq_du.weight", stage_u8 + off, static_cast<uint64_t>(Q_DIM) * HIDDEN * 2);
-            off += stage_layer_raw(up, sf_main, l, "attn.wr_du.weight", stage_u8 + off, static_cast<uint64_t>(R_DIM) * HIDDEN * 2);
-            off += stage_layer_raw(up, sf_main, l, "attn.gate_attn.weight", stage_u8 + off, static_cast<uint64_t>(Q_DIM) * HIDDEN * 2);
-            off += stage_layer_raw(up, sf_main, l, "attn.attn_sink_proj.weight", stage_u8 + off, static_cast<uint64_t>(NUM_HEADS) * HIDDEN * 2);
+            off += stage_layer_raw(up, sf_main, l, "attn.wq_du.weight", stage_u8 + off, static_cast<uint64_t>(Q_DIM) * HIDDEN * 2, amax_ptr);
+            off += stage_layer_raw(up, sf_main, l, "attn.wr_du.weight", stage_u8 + off, static_cast<uint64_t>(R_DIM) * HIDDEN * 2, amax_ptr);
+            off += stage_layer_raw(up, sf_main, l, "attn.gate_attn.weight", stage_u8 + off, static_cast<uint64_t>(Q_DIM) * HIDDEN * 2, amax_ptr);
+            off += stage_layer_raw(up, sf_main, l, "attn.attn_sink_proj.weight", stage_u8 + off, static_cast<uint64_t>(NUM_HEADS) * HIDDEN * 2, amax_ptr);
             SQUID_ASSERT(off == static_cast<size_t>(QRGS_OUT_DIM) * HIDDEN * 2);
-            lw.w_qrgs = pack_linear(arena, d_stage, QRGS_OUT_DIM, HIDDEN, dense_kind, d_amax);
+            lw.w_qrgs = pack_linear(arena, d_stage, QRGS_OUT_DIM, HIDDEN, dense_kind, d_amax,
+                                    amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
         }
         {
+            uint16_t amax_bits = 0;
+            uint16_t* amax_ptr = (dense_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
             const uint64_t kv_bytes = static_cast<uint64_t>(KV_DIM) * HIDDEN * 2;
-            (void)stage_layer_raw(up, sf_main, l, "attn.wk_dv.weight", stage_u8, kv_bytes);
-            (void)stage_layer_raw(up, sf_main, l, "attn.wv_dv.weight", stage_u8 + kv_bytes, kv_bytes);
-            lw.w_kv = pack_linear(arena, d_stage, 2 * KV_DIM, HIDDEN, dense_kind, d_amax);
+            (void)stage_layer_raw(up, sf_main, l, "attn.wk_dv.weight", stage_u8, kv_bytes, amax_ptr);
+            (void)stage_layer_raw(up, sf_main, l, "attn.wv_dv.weight", stage_u8 + kv_bytes, kv_bytes, amax_ptr);
+            lw.w_kv = pack_linear(arena, d_stage, 2 * KV_DIM, HIDDEN, dense_kind, d_amax,
+                                  amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
 
             lw.w_k = lw.w_kv;
             lw.w_k.rows = KV_DIM;
@@ -736,8 +795,11 @@ bool LoadedModel::load(
             }
         }
         {
-            (void)stage_layer_raw(up, sf_main, l, "attn.wo_ud.weight", stage_u8, static_cast<uint64_t>(HIDDEN) * Q_DIM * 2);
-            lw.w_o = pack_linear(arena, d_stage, HIDDEN, Q_DIM, dense_kind, d_amax);
+            uint16_t amax_bits = 0;
+            uint16_t* amax_ptr = (dense_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
+            (void)stage_layer_raw(up, sf_main, l, "attn.wo_ud.weight", stage_u8, static_cast<uint64_t>(HIDDEN) * Q_DIM * 2, amax_ptr);
+            lw.w_o = pack_linear(arena, d_stage, HIDDEN, Q_DIM, dense_kind, d_amax,
+                                 amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
         }
 
         if (lw.is_global) {
@@ -760,35 +822,46 @@ bool LoadedModel::load(
             static constexpr const char* kStems[4] = {"attn", "k", "v", "mlp"};
             for (int s = 0; s < 4; ++s) {
                 if (quant_mode == QuantMode::NVFP4) {
+                    uint16_t amax_bits = 0;
                     int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.down_weight", l, kStems[s]);
-                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(GATE_RANK) * 2 * HIDDEN * 2);
-                    lw.ctrl[s].down_nvfp4 = pack_linear(arena, d_stage, GATE_RANK, 2 * HIDDEN, WeightKind::NVFP4, d_amax);
+                    SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
+                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(GATE_RANK) * 2 * HIDDEN * 2, &amax_bits);
+                    lw.ctrl[s].down_nvfp4 = pack_linear(arena, d_stage, GATE_RANK, 2 * HIDDEN, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
 
+                    amax_bits = 0;
                     n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.forget_weight", l, kStems[s]);
-                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2);
-                    lw.ctrl[s].forget_nvfp4 = pack_linear(arena, d_stage, HIDDEN, GATE_RANK, WeightKind::NVFP4, d_amax);
+                    SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
+                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2, &amax_bits);
+                    lw.ctrl[s].forget_nvfp4 = pack_linear(arena, d_stage, HIDDEN, GATE_RANK, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
 
+                    amax_bits = 0;
                     n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.gain_weight", l, kStems[s]);
-                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2);
-                    lw.ctrl[s].gain_nvfp4 = pack_linear(arena, d_stage, HIDDEN, GATE_RANK, WeightKind::NVFP4, d_amax);
+                    SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
+                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2, &amax_bits);
+                    lw.ctrl[s].gain_nvfp4 = pack_linear(arena, d_stage, HIDDEN, GATE_RANK, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
                 } else {
                     int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.down_weight", l, kStems[s]);
+                    SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
                     lw.ctrl[s].down_w = upload_bf16(arena, up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), static_cast<uint64_t>(GATE_RANK) * 2 * HIDDEN);
                     n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.forget_weight", l, kStems[s]);
+                    SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
                     lw.ctrl[s].forget_w = upload_bf16(arena, up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), static_cast<uint64_t>(HIDDEN) * GATE_RANK);
                     n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.gain_weight", l, kStems[s]);
+                    SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
                     lw.ctrl[s].gain_w = upload_bf16(arena, up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), static_cast<uint64_t>(HIDDEN) * GATE_RANK);
                 }
             }
         }
 
         if (quant_mode == QuantMode::NVFP4) {
-            (void)stage_layer_raw(up, sf_main, l, "mlp.gate.weight", stage_u8, static_cast<uint64_t>(NUM_EXPERTS) * HIDDEN * 2);
-            lw.router_nvfp4 = pack_linear(arena, d_stage, NUM_EXPERTS, HIDDEN, WeightKind::NVFP4, d_amax);
+            uint16_t amax_bits = 0;
+            (void)stage_layer_raw(up, sf_main, l, "mlp.gate.weight", stage_u8, static_cast<uint64_t>(NUM_EXPERTS) * HIDDEN * 2, &amax_bits);
+            lw.router_nvfp4 = pack_linear(arena, d_stage, NUM_EXPERTS, HIDDEN, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
         } else {
             lw.router_w = upload_layer_bf16(arena, up, sf_main, l, "mlp.gate.weight", static_cast<uint64_t>(NUM_EXPERTS) * HIDDEN);
         }
         int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.mlp.gate.bias", l);
+        SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
         lw.router_bias = upload_f32(arena, up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), NUM_EXPERTS);
 
         lw.w13 = load_expert_bank(arena, up, sf_main, l, "w13", 2 * INTERMEDIATE, HIDDEN, quant_mode, d_stage);
@@ -844,8 +917,10 @@ bool LoadedModel::load(
 
         {
             const TensorInfo* ui = sf_main.lookup("model.llm.unembed.weight");
-            const uint8_t* h_unembed = sf_main.data_ptr(ui);
             const size_t row_bytes = static_cast<size_t>(HIDDEN) * 2;
+            const size_t unembed_min_bytes = static_cast<size_t>(VOCAB_UNPADDED) * row_bytes;
+            SQUID_ASSERT(ui->byte_length >= unembed_min_bytes);
+            const uint8_t* h_unembed = sf_main.data_ptr(ui);
 
             const size_t hw_bytes = static_cast<size_t>(HIDDEN) * MTP_MARKOV_RANK * 2;
             const size_t hb_bytes = static_cast<size_t>(HIDDEN) * 2;
@@ -900,7 +975,7 @@ bool LoadedModel::load(
 
             constexpr uint32_t kFoldChunkRows = 16384;
             if (fuse_unembed_with_dspark_fold) {
-                // Fused unembed NVFP4 quantization + DSpark fold (eliminates 922 MiB redundant H2D upload!)
+                // Fused unembed NVFP4 quantization + DSpark fold (single H2D upload pass via CPU amax!)
                 auto* dst_w = arena.alloc_many<uint8_t>(static_cast<uint64_t>(VOCAB_UNPADDED) * (HIDDEN / 2));
                 auto* dst_s = arena.alloc_many<uint8_t>(static_cast<uint64_t>(VOCAB_UNPADDED) * (HIDDEN / 16));
                 mw.unembed.kind = WeightKind::NVFP4;
@@ -910,16 +985,8 @@ bool LoadedModel::load(
                 mw.unembed.scales = dst_s;
                 mw.unembed.row_scales = nullptr;
 
-                CUDA_CHECK(cudaMemsetAsync(d_amax, 0, sizeof(float), nullptr));
-                for (uint32_t r0 = 0; r0 < draft_vocab_count; ) {
-                    const uint32_t rc = std::min(kFoldChunkRows, draft_vocab_count - r0);
-                    up.upload(d_stage, fold_src_host + static_cast<size_t>(r0) * row_bytes,
-                              static_cast<size_t>(rc) * row_bytes, &sf_main);
-                    launch_bf16_amax_accum(d_stage, static_cast<size_t>(rc) * HIDDEN, d_amax, nullptr);
-                    r0 += rc;
-                }
-                float h_amax = 0.0f;
-                CUDA_CHECK(cudaMemcpy(&h_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost));
+                const float h_amax = bf16_bits_to_f32(
+                    bf16_amax_bits_unaligned(fold_src_host, static_cast<size_t>(draft_vocab_count) * row_bytes));
                 const float gscale = std::max(h_amax / (448.0f * 6.0f), 1e-12f);
                 mw.unembed.global_scale = gscale;
                 mw.dspark.unembed_draft = mw.unembed;
@@ -969,11 +1036,13 @@ bool LoadedModel::load(
             dl.is_local = is_mtp_local_layer(ml);
             auto upload_mtp = [&](const char* fmt, uint64_t elems) -> __nv_bfloat16* {
                 int len = std::snprintf(name_buf, sizeof(name_buf), fmt, ml);
+                SQUID_ASSERT(len > 0 && static_cast<size_t>(len) < sizeof(name_buf));
                 return upload_bf16(arena, up, sf_mtp, std::string_view(name_buf, static_cast<size_t>(len)), elems);
             };
-            auto stage_mtp = [&](const char* fmt, void* dst, uint64_t bytes) {
+            auto stage_mtp = [&](const char* fmt, void* dst, uint64_t bytes, uint16_t* amax_bits = nullptr) {
                 int len = std::snprintf(name_buf, sizeof(name_buf), fmt, ml);
-                upload_raw(up, sf_mtp, std::string_view(name_buf, static_cast<size_t>(len)), dst, bytes);
+                SQUID_ASSERT(len > 0 && static_cast<size_t>(len) < sizeof(name_buf));
+                upload_raw(up, sf_mtp, std::string_view(name_buf, static_cast<size_t>(len)), dst, bytes, amax_bits);
             };
 
             dl.input_norm = upload_mtp("layers.%d.input_layernorm.weight", HIDDEN);
@@ -985,25 +1054,46 @@ bool LoadedModel::load(
 
             const uint64_t qb = static_cast<uint64_t>(Q_DIM) * HIDDEN * 2;
             const uint64_t kb = static_cast<uint64_t>(KV_DIM) * HIDDEN * 2;
-            stage_mtp("layers.%d.self_attn.q_proj.weight", stage_u8, qb);
-            stage_mtp("layers.%d.self_attn.k_proj.weight", stage_u8 + qb, kb);
-            stage_mtp("layers.%d.self_attn.v_proj.weight", stage_u8 + qb + kb, kb);
-            dl.w_qkv = pack_linear(arena, d_stage, DSPARK_QKV_OUT_DIM, HIDDEN, mtp_kind, d_amax);
-
-            stage_mtp("layers.%d.self_attn.o_proj.weight", stage_u8, static_cast<uint64_t>(HIDDEN) * Q_DIM * 2);
-            dl.w_o = pack_linear(arena, d_stage, HIDDEN, Q_DIM, mtp_kind, d_amax);
-
-            const uint64_t gb = static_cast<uint64_t>(MTP_INTERMEDIATE) * HIDDEN * 2;
-            stage_mtp("layers.%d.mlp.gate_proj.weight", stage_u8, gb);
-            stage_mtp("layers.%d.mlp.up_proj.weight", stage_u8 + gb, gb);
-            dl.w_gu = pack_linear(arena, d_stage, 2 * MTP_INTERMEDIATE, HIDDEN, mtp_kind, d_amax);
-
-            stage_mtp("layers.%d.mlp.down_proj.weight", stage_u8, static_cast<uint64_t>(HIDDEN) * MTP_INTERMEDIATE * 2);
-            dl.w_down = pack_linear(arena, d_stage, HIDDEN, MTP_INTERMEDIATE, mtp_kind, d_amax);
-
-            stage_mtp("layers.%d.self_attn.k_proj_ctx.weight", stage_u8, kb);
-            stage_mtp("layers.%d.self_attn.v_proj_ctx.weight", stage_u8 + kb, kb);
-            dl.w_kv_ctx = pack_linear(arena, d_stage, 2 * KV_DIM, HIDDEN, mtp_kind, d_amax);
+            {
+                uint16_t amax_bits = 0;
+                uint16_t* amax_ptr = (mtp_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
+                stage_mtp("layers.%d.self_attn.q_proj.weight", stage_u8, qb, amax_ptr);
+                stage_mtp("layers.%d.self_attn.k_proj.weight", stage_u8 + qb, kb, amax_ptr);
+                stage_mtp("layers.%d.self_attn.v_proj.weight", stage_u8 + qb + kb, kb, amax_ptr);
+                dl.w_qkv = pack_linear(arena, d_stage, DSPARK_QKV_OUT_DIM, HIDDEN, mtp_kind, d_amax,
+                                       amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
+            }
+            {
+                uint16_t amax_bits = 0;
+                uint16_t* amax_ptr = (mtp_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
+                stage_mtp("layers.%d.self_attn.o_proj.weight", stage_u8, static_cast<uint64_t>(HIDDEN) * Q_DIM * 2, amax_ptr);
+                dl.w_o = pack_linear(arena, d_stage, HIDDEN, Q_DIM, mtp_kind, d_amax,
+                                     amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
+            }
+            {
+                uint16_t amax_bits = 0;
+                uint16_t* amax_ptr = (mtp_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
+                const uint64_t gb = static_cast<uint64_t>(MTP_INTERMEDIATE) * HIDDEN * 2;
+                stage_mtp("layers.%d.mlp.gate_proj.weight", stage_u8, gb, amax_ptr);
+                stage_mtp("layers.%d.mlp.up_proj.weight", stage_u8 + gb, gb, amax_ptr);
+                dl.w_gu = pack_linear(arena, d_stage, 2 * MTP_INTERMEDIATE, HIDDEN, mtp_kind, d_amax,
+                                      amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
+            }
+            {
+                uint16_t amax_bits = 0;
+                uint16_t* amax_ptr = (mtp_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
+                stage_mtp("layers.%d.mlp.down_proj.weight", stage_u8, static_cast<uint64_t>(HIDDEN) * MTP_INTERMEDIATE * 2, amax_ptr);
+                dl.w_down = pack_linear(arena, d_stage, HIDDEN, MTP_INTERMEDIATE, mtp_kind, d_amax,
+                                        amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
+            }
+            {
+                uint16_t amax_bits = 0;
+                uint16_t* amax_ptr = (mtp_kind == WeightKind::NVFP4) ? &amax_bits : nullptr;
+                stage_mtp("layers.%d.self_attn.k_proj_ctx.weight", stage_u8, kb, amax_ptr);
+                stage_mtp("layers.%d.self_attn.v_proj_ctx.weight", stage_u8 + kb, kb, amax_ptr);
+                dl.w_kv_ctx = pack_linear(arena, d_stage, 2 * KV_DIM, HIDDEN, mtp_kind, d_amax,
+                                          amax_ptr ? bf16_bits_to_f32(amax_bits) : -1.0f);
+            }
         }
         mw.dspark.loaded = true;
     }

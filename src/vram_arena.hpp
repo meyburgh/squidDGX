@@ -55,9 +55,10 @@ inline uint64_t kv_cache_pair_vram_bytes(uint32_t capacity_tokens, KVFormat fmt)
 }
 
 inline uint32_t qbox_num_pages_for_ctx(uint32_t context_tokens_max) {
-    const uint32_t np = (context_tokens_max + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
-    if (np == 0u) return 1u;
-    return (np > static_cast<uint32_t>(MAX_KV_PAGES)) ? static_cast<uint32_t>(MAX_KV_PAGES) : np;
+    const uint64_t np = (static_cast<uint64_t>(context_tokens_max) + static_cast<uint64_t>(KV_PAGE_SIZE) - 1ULL) /
+                        static_cast<uint64_t>(KV_PAGE_SIZE);
+    if (np == 0ULL) return 1u;
+    return (np > static_cast<uint64_t>(MAX_KV_PAGES)) ? static_cast<uint32_t>(MAX_KV_PAGES) : static_cast<uint32_t>(np);
 }
 
 inline uint64_t qbox_metadata_vram_bytes(uint32_t context_tokens_max, uint32_t qbox_topk) {
@@ -101,8 +102,12 @@ inline bool read_spark_available_memory(uint64_t* out_bytes) {
 }
 
 inline bool check_spark_memory(uint64_t resident_bytes, uint64_t new_bytes) {
+    if (new_bytes > UINT64_MAX - SPARK_MEMORY_RESERVE_BYTES) {
+        fprintf(stderr, "[memory] Requested allocation overflows 64-bit budget\n");
+        return false;
+    }
     const uint64_t needed_bytes = new_bytes + SPARK_MEMORY_RESERVE_BYTES;
-    if (resident_bytes + needed_bytes > SPARK_MEMORY_LIMIT_BYTES) {
+    if (resident_bytes > SPARK_MEMORY_LIMIT_BYTES || needed_bytes > SPARK_MEMORY_LIMIT_BYTES - resident_bytes) {
         fprintf(stderr, "[memory] Requested allocation exceeds the 96 GB budget with host/CUDA reserve\n");
         return false;
     }
@@ -127,9 +132,20 @@ constexpr uint64_t DISCRETE_VRAM_RESERVE_BYTES = 1024ULL * 1024 * 1024;
 inline uint64_t discrete_vram_reserve_bytes() {
     const char* env = std::getenv("SQUID_VRAM_RESERVE_MIB");
     if (env && env[0]) {
-        char* endp = nullptr;
-        const unsigned long long mib = std::strtoull(env, &endp, 10);
-        if (endp != env) return static_cast<uint64_t>(mib) * 1024ULL * 1024ULL;
+        const char* p = env;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p != '\0' && *p != '-') {
+            errno = 0;
+            char* endp = nullptr;
+            const unsigned long long mib = std::strtoull(p, &endp, 10);
+            if (endp != p) {
+                constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+                if (errno == ERANGE || static_cast<uint64_t>(mib) > UINT64_MAX / kMiB) {
+                    return UINT64_MAX;
+                }
+                return static_cast<uint64_t>(mib) * kMiB;
+            }
+        }
     }
     return DISCRETE_VRAM_RESERVE_BYTES;
 }
@@ -147,8 +163,11 @@ inline uint64_t device_allocatable_bytes(uint64_t resident_bytes) {
     if (device_is_integrated()) {
         uint64_t avail = 0;
         if (!read_spark_available_memory(&avail)) return 0;
-        const uint64_t cap_left = (resident_bytes + SPARK_MEMORY_RESERVE_BYTES < SPARK_MEMORY_LIMIT_BYTES)
-                                      ? SPARK_MEMORY_LIMIT_BYTES - resident_bytes - SPARK_MEMORY_RESERVE_BYTES : 0;
+        const uint64_t cap_left =
+            (resident_bytes <= SPARK_MEMORY_LIMIT_BYTES &&
+             SPARK_MEMORY_RESERVE_BYTES < SPARK_MEMORY_LIMIT_BYTES - resident_bytes)
+                ? (SPARK_MEMORY_LIMIT_BYTES - resident_bytes - SPARK_MEMORY_RESERVE_BYTES)
+                : 0ULL;
         const uint64_t avail_left = avail > SPARK_MEMORY_RESERVE_BYTES ? avail - SPARK_MEMORY_RESERVE_BYTES : 0;
         return cap_left < avail_left ? cap_left : avail_left;
     }
@@ -167,11 +186,16 @@ inline bool check_device_memory(uint64_t resident_bytes, uint64_t new_bytes) {
         fprintf(stderr, "[memory] cudaMemGetInfo failed\n");
         return false;
     }
-    const uint64_t needed_bytes = new_bytes + discrete_vram_reserve_bytes();
-    if (needed_bytes > free_b) {
+    const uint64_t reserve = discrete_vram_reserve_bytes();
+    if (new_bytes > UINT64_MAX - reserve) {
+        fprintf(stderr, "[memory] Requested VRAM allocation overflows 64-bit budget\n");
+        return false;
+    }
+    const uint64_t needed_bytes = new_bytes + reserve;
+    if (needed_bytes > static_cast<uint64_t>(free_b)) {
         fprintf(stderr, "[memory] Need %llu MiB of free VRAM (incl. %llu MiB reserve), found %llu MiB of %llu MiB\n",
                 static_cast<unsigned long long>(needed_bytes / (1024 * 1024)),
-                static_cast<unsigned long long>(discrete_vram_reserve_bytes() / (1024 * 1024)),
+                static_cast<unsigned long long>(reserve / (1024 * 1024)),
                 static_cast<unsigned long long>(free_b / (1024 * 1024)),
                 static_cast<unsigned long long>(total_b / (1024 * 1024)));
         return false;
@@ -226,6 +250,7 @@ struct VRAMArena {
     template <typename T>
     T* alloc_many(uint64_t count) {
         SQUID_ASSERT(count > 0);
+        SQUID_ASSERT(count <= UINT64_MAX / sizeof(T));
         return static_cast<T*>(alloc_raw(count * sizeof(T)));
     }
 

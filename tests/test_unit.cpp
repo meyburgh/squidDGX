@@ -6,6 +6,7 @@
 #include "kv_d4_lattice.cuh"
 #include "kv_qbox.cuh"
 #include "lora.cpp"
+#include "safetensors.hpp"
 #include "tiger.hpp"
 #include "tokenizer.hpp"
 #include "vram_arena.hpp"
@@ -1674,11 +1675,307 @@ static void test_lora_read_adapter_overflow_and_nan() {
     (void)::rmdir(dir);
 }
 
+static void test_safetensors_bounds_and_overflow() {
+    char dir_tmpl[] = "/tmp/squid_st_test_XXXXXX";
+    char* tmpdir = ::mkdtemp(dir_tmpl);
+    SQUID_ASSERT(tmpdir != nullptr);
+    const std::string path = std::string(tmpdir) + "/test.safetensors";
+
+    auto write_st = [&](std::string_view header, std::string_view payload, uint64_t override_hlen = 0) {
+        int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        SQUID_ASSERT(fd >= 0);
+        const uint64_t hlen = override_hlen ? override_hlen : static_cast<uint64_t>(header.size());
+        SQUID_ASSERT(::write(fd, &hlen, 8) == 8);
+        if (!header.empty()) SQUID_ASSERT(::write(fd, header.data(), header.size()) == static_cast<ssize_t>(header.size()));
+        if (!payload.empty()) SQUID_ASSERT(::write(fd, payload.data(), payload.size()) == static_cast<ssize_t>(payload.size()));
+        ::close(fd);
+    };
+
+    // 1. Valid minimal safetensors file + close_file reset check
+    {
+        write_st(R"({"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})", std::string("\x01\x02\x03\x04", 4));
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(sf.open_file(path.c_str()));
+        const squid::TensorInfo* ti = sf.lookup_optional("w");
+        SQUID_ASSERT(ti != nullptr && ti->byte_length == 4);
+        const uint8_t* p = sf.data_ptr(ti);
+        SQUID_ASSERT(p[0] == 1 && p[1] == 2 && p[2] == 3 && p[3] == 4);
+        sf.close_file();
+        SQUID_ASSERT(sf.mapped_ptr == nullptr && sf.file_descriptor == -1);
+        SQUID_ASSERT(sf.file_bytes == 0 && sf.data_base_offset == 0 && sf.header_bytes == 0 && sf.tensor_count == 0);
+    }
+
+    // 2. u64 overflow in data_offsets
+    {
+        write_st(R"({"w":{"dtype":"F32","shape":[1],"data_offsets":[0,99999999999999999999]}})", "1234");
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(!sf.open_file(path.c_str()));
+        SQUID_ASSERT(sf.mapped_ptr == nullptr && sf.file_descriptor == -1);
+    }
+
+    // 3. data_base_offset + end_off wraparound (end_off == UINT64_MAX)
+    {
+        write_st(R"({"w":{"dtype":"F32","shape":[1],"data_offsets":[0,18446744073709551615]}})", "1234");
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(!sf.open_file(path.c_str()));
+    }
+
+    // 4. end_off < start_off
+    {
+        write_st(R"({"w":{"dtype":"F32","shape":[1],"data_offsets":[4,2]}})", "12345678");
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(!sf.open_file(path.c_str()));
+    }
+
+    // 5. Key length > UINT16_MAX (65536 bytes)
+    {
+        std::string big_key(65536, 'k');
+        std::string hdr = "{\"" + big_key + "\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+        write_st(hdr, "1234");
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(!sf.open_file(path.c_str()));
+    }
+
+    // 6. Header length exceeding file size
+    {
+        write_st("{}", "1234", 999999ULL);
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(!sf.open_file(path.c_str()));
+    }
+
+    SQUID_ASSERT(::unlink(path.c_str()) == 0);
+    SQUID_ASSERT(::rmdir(tmpdir) == 0);
+}
+
+static void test_parse_i64_and_json_string_hardening() {
+    auto check_i64 = [](std::string_view s, int64_t expected, char next_ch) {
+        size_t pos = 0;
+        const int64_t got = squid::parse_i64(s, pos);
+        SQUID_ASSERT(got == expected);
+        SQUID_ASSERT(pos < s.size() && s[pos] == next_ch);
+    };
+    check_i64("0,", 0, ',');
+    check_i64("-0,", 0, ',');
+    check_i64("9223372036854775807,", INT64_MAX, ',');
+    check_i64("-9223372036854775808,", INT64_MIN, ',');
+    check_i64("9223372036854775808,", INT64_MAX, ',');
+    check_i64("-9223372036854775809,", INT64_MIN, ',');
+    check_i64("999999999999999999999999999,", INT64_MAX, ',');
+    check_i64("-999999999999999999999999999,", INT64_MIN, ',');
+
+    char out[32];
+    std::string_view parsed;
+    size_t pos = 0;
+    // Reject raw control char < 0x20
+    SQUID_ASSERT(!squid::parse_json_string("\"\x01\"", pos, out, sizeof(out), &parsed));
+    // Reject invalid escape \x
+    pos = 0;
+    SQUID_ASSERT(!squid::parse_json_string("\"\\x41\"", pos, out, sizeof(out), &parsed));
+    // Reject invalid surrogate pair
+    pos = 0;
+    SQUID_ASSERT(!squid::parse_json_string("\"\\uD800\\u0041\"", pos, out, sizeof(out), &parsed));
+    // Reject lone low surrogate
+    pos = 0;
+    SQUID_ASSERT(!squid::parse_json_string("\"\\uDC00\"", pos, out, sizeof(out), &parsed));
+    // Accept valid surrogate pair (U+1F600 -> F0 9F 98 80)
+    pos = 0;
+    SQUID_ASSERT(squid::parse_json_string("\"\\uD83D\\uDE00\"", pos, out, sizeof(out), &parsed));
+    SQUID_ASSERT(parsed == "\xF0\x9F\x98\x80");
+    // Overflow with truncated \u escape must not read past closing quote
+    char tiny[2];
+    pos = 0;
+    SQUID_ASSERT(!squid::parse_json_string("\"abc\\u12\"tail", pos, tiny, sizeof(tiny), &parsed));
+}
+
+static void test_json_constraint_security_and_mask_parity() {
+    bool end = false;
+    std::string err;
+
+    // 1. add_tool must NEVER mutate nodes[0] (kJsAnyNode) even on unresolved $ref
+    {
+        squid::JsonSchema ts;
+        ts.init_empty();
+        SQUID_ASSERT(ts.nodes[0].types == squid::kJsAllTypes);
+        const int32_t bad_ref = ts.add_tool("bad_ref", R"({"$ref":"#/$defs/Missing"})");
+        SQUID_ASSERT(ts.nodes[0].types == squid::kJsAllTypes);
+        const int32_t any_val = ts.add_tool("any_val", R"({"type":"object","properties":{"v":{}}})");
+        SQUID_ASSERT(ts.nodes[0].types == squid::kJsAllTypes);
+        squid::JsonMatcher m;
+        m.init(&ts, any_val);
+        SQUID_ASSERT(m.advance(R"({"name":"any_val","args":{"v":"a string"}})") && m.can_end());
+        m.init(&ts, bad_ref);
+        SQUID_ASSERT(m.advance(R"({"name":"bad_ref","args":{"x":1}})") && m.can_end());
+        m.init(&ts, bad_ref);
+        SQUID_ASSERT(!m.advance(R"({"name":"bad_ref","args":[1]})"));
+    }
+
+    // 2. Surrogate pairs, trailing garbage, and malformed numbers in compile()
+    {
+        squid::JsonSchema s;
+        SQUID_ASSERT(!s.compile(R"({"const":"\uD800\u0041"})", &err));
+        SQUID_ASSERT(!s.compile(R"({"const":"\uDC00"})", &err));
+        SQUID_ASSERT(s.compile(R"({"const":"\uD83D\uDE00"})", &err));
+        SQUID_ASSERT(!s.compile(R"({"type":"object"} trailing)", &err));
+        SQUID_ASSERT(!s.compile(R"({"enum":[---]})", &err));
+        SQUID_ASSERT(!s.compile(R"({"const":01})", &err));
+    }
+
+    // 3. UTF-8 continuation-byte validation in kStr (blocks maxLength bypass)
+    {
+        squid::JsonSchema lim;
+        SQUID_ASSERT(lim.compile(R"({"type":"string","maxLength":2})", &err));
+        SQUID_ASSERT(!json_doc(lim, "\"\x80\x80\x80\"", &end));
+        SQUID_ASSERT(!json_doc(lim, "\"a\x80\"", &end));
+        SQUID_ASSERT(!json_doc(lim, "\"\xC3\"", &end)); // truncated 2-byte UTF-8 before closing quote
+        SQUID_ASSERT(json_doc(lim, "\"\xC3\xA9\xC3\xA9\"", &end) && end); // 2 valid code points
+        SQUID_ASSERT(!json_doc(lim, "\"\xC3\xA9\xC3\xA9""a\"", &end));    // 3rd code point rejected
+    }
+
+    // 4. \uXXXX escape decoding in kObjInKey before hashing
+    {
+        squid::JsonSchema ks;
+        SQUID_ASSERT(ks.compile(R"({"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":true})", &err));
+        SQUID_ASSERT(json_doc(ks, R"({"\u006e":42})", &end) && end);
+        SQUID_ASSERT(!json_doc(ks, R"({"\u006e":"not-an-int"})", &end));
+        SQUID_ASSERT(!json_doc(ks, R"({"\u006e":1,"n":2})", &end)); // duplicate key detected
+    }
+
+    // 5. First-byte mask parity across all 256 byte values at multiple matcher states
+    {
+        squid::JsonSchema s;
+        SQUID_ASSERT(s.compile(R"({"type":"object","additionalProperties":false,"required":["a","b"],
+          "properties":{"a":{"type":"string","minLength":1,"maxLength":3},
+                        "b":{"anyOf":[{"type":"integer"},{"enum":["ok",12]}]},
+                        "c":{"type":"array","items":{"type":"boolean"},"minItems":1,"maxItems":2}}})", &err));
+        const char* prefixes[] = {
+            "", "{", "{\"a\"", "{\"a\":", "{\"a\":\"", "{\"a\":\"x", "{\"a\":\"xyz",
+            "{\"a\":\"x\",", "{\"a\":\"x\",\"b\":", "{\"a\":\"x\",\"b\":1",
+            "{\"a\":\"x\",\"b\":\"o", "{\"a\":\"x\",\"b\":12,\"c\":[", "{\"a\":\"x\",\"b\":12,\"c\":[true"
+        };
+        for (const char* pfx : prefixes) {
+            squid::JsonMatcher m;
+            m.init(&s);
+            if (pfx[0] != '\0') SQUID_ASSERT(m.advance(pfx));
+            for (int b = 0; b < 256; ++b) {
+                const char ch = static_cast<char>(b);
+                const std::string_view sv(&ch, 1);
+                const bool via_accepts = m.accepts(sv);
+                squid::JsonMatcher raw(m);
+                const bool via_raw = raw.advance_in_place(sv);
+                SQUID_ASSERT(via_accepts == via_raw);
+            }
+        }
+    }
+}
+
+static void test_vram_arena_overflow_guards() {
+    SQUID_ASSERT(squid::qbox_num_pages_for_ctx(0u) == 1u);
+    SQUID_ASSERT(squid::qbox_num_pages_for_ctx(UINT32_MAX) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+    SQUID_ASSERT(squid::qbox_num_pages_for_ctx(UINT32_MAX - 10u) == static_cast<uint32_t>(squid::MAX_KV_PAGES));
+
+    // Overflowing new_bytes / resident_bytes must fail closed without wrapping
+    SQUID_ASSERT(!squid::check_spark_memory(0ULL, UINT64_MAX - 1024ULL));
+    SQUID_ASSERT(!squid::check_spark_memory(UINT64_MAX - 1024ULL, 2048ULL));
+    SQUID_ASSERT(!squid::check_spark_memory(squid::SPARK_MEMORY_LIMIT_BYTES, 1ULL));
+
+    // discrete_vram_reserve_bytes() negative & overflow guards
+    const char* prev = std::getenv("SQUID_VRAM_RESERVE_MIB");
+    std::string saved = prev ? prev : "";
+    const bool had_prev = (prev != nullptr);
+
+    SQUID_ASSERT(::setenv("SQUID_VRAM_RESERVE_MIB", "-128", 1) == 0);
+    SQUID_ASSERT(squid::discrete_vram_reserve_bytes() == squid::DISCRETE_VRAM_RESERVE_BYTES);
+
+    SQUID_ASSERT(::setenv("SQUID_VRAM_RESERVE_MIB", "99999999999999999999", 1) == 0);
+    SQUID_ASSERT(squid::discrete_vram_reserve_bytes() == UINT64_MAX);
+
+    SQUID_ASSERT(::setenv("SQUID_VRAM_RESERVE_MIB", "2048", 1) == 0);
+    SQUID_ASSERT(squid::discrete_vram_reserve_bytes() == 2048ULL * 1024ULL * 1024ULL);
+
+    if (had_prev) SQUID_ASSERT(::setenv("SQUID_VRAM_RESERVE_MIB", saved.c_str(), 1) == 0);
+    else SQUID_ASSERT(::unsetenv("SQUID_VRAM_RESERVE_MIB") == 0);
+}
+
+static void test_bpe_long_piece_and_persistent_cache() {
+    char dir_tmpl[] = "/tmp/squid_tok_test_XXXXXX";
+    char* tmpdir = ::mkdtemp(dir_tmpl);
+    SQUID_ASSERT(tmpdir != nullptr);
+    const std::string tok_path = std::string(tmpdir) + "/tokenizer.json";
+
+    // 1. Malformed tokenizer.json returns false cleanly without aborting
+    {
+        int fd = ::open(tok_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        SQUID_ASSERT(fd >= 0);
+        const char* bad = R"({"model":{"vocab":{"a":-5}}})";
+        SQUID_ASSERT(::write(fd, bad, std::strlen(bad)) == static_cast<ssize_t>(std::strlen(bad)));
+        ::close(fd);
+        squid::Tokenizer tok{};
+        SQUID_ASSERT(!tok.load(tmpdir));
+    }
+
+    // 2. Build a synthetic byte-level BPE tokenizer with hierarchical merges:
+    //    a+b->ab (rank 0), c+d->cd (rank 1), ab+cd->abcd (rank 2), abcd+abcd->abcdabcd (rank 3)
+    {
+        std::string j = "{\"added_tokens\":[],\"model\":{\"vocab\":{";
+        for (int b = 33; b <= 126; ++b) {
+            std::string k;
+            if (b == '"' || b == '\\') { k.push_back('\\'); k.push_back(static_cast<char>(b)); }
+            else k.push_back(static_cast<char>(b));
+            j += "\"" + k + "\":" + std::to_string(b - 33) + ",";
+        }
+        j += "\"ab\":100,\"cd\":101,\"abcd\":102,\"abcdabcd\":103";
+        j += "},\"merges\":[[\"a\",\"b\"],[\"c\",\"d\"],[\"ab\",\"cd\"],[\"abcd\",\"abcd\"]]}}";
+        int fd = ::open(tok_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        SQUID_ASSERT(fd >= 0);
+        SQUID_ASSERT(::write(fd, j.data(), j.size()) == static_cast<ssize_t>(j.size()));
+        ::close(fd);
+
+        squid::Tokenizer tok{};
+        SQUID_ASSERT(tok.load(tmpdir));
+        squid::TokenizerScratch scratch{};
+        scratch.init();
+
+        // Short piece (L <= 64 path): "abcdabcd" -> single token 103
+        std::vector<int32_t> out(20000, -1);
+        const size_t n1 = tok.encode_into("abcdabcd", false, scratch, out.data(), out.size());
+        SQUID_ASSERT(n1 == 1 && out[0] == 103);
+        const uint16_t gen1 = scratch.piece_cache_generation;
+
+        // Second encode on same Tokenizer must NOT bump piece_cache_generation (persistent cache)
+        const size_t n2 = tok.encode_into("abcdabcd", false, scratch, out.data(), out.size());
+        SQUID_ASSERT(n2 == 1 && out[0] == 103);
+        SQUID_ASSERT(scratch.piece_cache_generation == gen1);
+
+        // Long unbroken piece (L = 16384 > 64 -> O(L log L) min-heap path): 2048 copies of "abcdabcd"
+        std::string long_piece;
+        long_piece.reserve(16384);
+        for (int i = 0; i < 2048; ++i) long_piece += "abcdabcd";
+        const uint64_t t0 = squid::clock_monotonic_ns();
+        const size_t n_long = tok.encode_into(long_piece, false, scratch, out.data(), out.size());
+        const double ms = static_cast<double>(squid::clock_monotonic_ns() - t0) / 1e6;
+        SQUID_ASSERT(n_long == 2048);
+        for (size_t i = 0; i < n_long; ++i) SQUID_ASSERT(out[i] == 103);
+        // Should finish in a few ms (even under Valgrind, well under 2000ms vs multi-second O(L^2) stall)
+        printf("[test_unit] BPE 16KiB unbroken piece: %zu tokens in %.2fms\n", n_long, ms);
+
+        scratch.deinit();
+        tok.deinit();
+    }
+
+    SQUID_ASSERT(::unlink(tok_path.c_str()) == 0);
+    SQUID_ASSERT(::rmdir(tmpdir) == 0);
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
     test_thinking_effort_and_alignment();
     test_json_constraint();
+    test_safetensors_bounds_and_overflow();
+    test_parse_i64_and_json_string_hardening();
+    test_json_constraint_security_and_mask_parity();
+    test_vram_arena_overflow_guards();
+    test_bpe_long_piece_and_persistent_cache();
     test_kv_pool_and_scheduler_fairness();
     test_parked_session_defaults();
     test_sha256_vectors();

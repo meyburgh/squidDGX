@@ -23,57 +23,63 @@ inline void st_skip_ws(std::string_view data, size_t& pos) {
     }
 }
 
-Span st_parse_raw_string(std::string_view data, size_t& pos) {
+bool st_parse_raw_string(std::string_view data, size_t& pos, Span* out) {
     st_skip_ws(data, pos);
-    SQUID_ASSERT(pos < data.size() && data[pos] == '"');
+    if (pos >= data.size() || data[pos] != '"') return false;
     ++pos;
     const size_t start = pos;
     while (pos < data.size()) {
         const char c = data[pos];
         if (c == '\\') {
-            pos = (pos + 2 <= data.size()) ? (pos + 2) : data.size();
+            if (pos + 2 > data.size()) return false;
+            pos += 2;
             continue;
         }
         if (c == '"') {
             const size_t end = pos;
             ++pos;
-            return {start, end - start};
+            *out = {start, end - start};
+            return true;
         }
         ++pos;
     }
-    SQUID_ASSERT(false);
-    return {0, 0};
+    return false;
 }
 
-uint64_t st_parse_u64(std::string_view data, size_t& pos) {
+bool st_parse_u64(std::string_view data, size_t& pos, uint64_t* out) {
     st_skip_ws(data, pos);
-    SQUID_ASSERT(pos < data.size());
+    if (pos >= data.size()) return false;
     uint64_t value = 0;
     uint32_t digits = 0;
-    for (; pos < data.size() && digits < 20; ++digits) {
+    while (pos < data.size()) {
         const char c = data[pos];
         if (c < '0' || c > '9') break;
-        value = value * 10 + static_cast<uint64_t>(c - '0');
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - d) / 10ULL) return false;
+        value = value * 10ULL + d;
         ++pos;
+        ++digits;
     }
-    SQUID_ASSERT(digits > 0);
-    return value;
+    if (digits == 0) return false;
+    *out = value;
+    return true;
 }
 
-void st_skip_value(std::string_view data, size_t& pos) {
+bool st_skip_value(std::string_view data, size_t& pos) {
     st_skip_ws(data, pos);
-    SQUID_ASSERT(pos < data.size());
+    if (pos >= data.size()) return false;
     const char first = data[pos];
     if (first == '"') {
-        (void)st_parse_raw_string(data, pos);
-        return;
+        Span dummy{};
+        return st_parse_raw_string(data, pos, &dummy);
     }
     if (first == '{' || first == '[') {
         int depth = 0;
         while (pos < data.size()) {
             const char c = data[pos];
             if (c == '"') {
-                (void)st_parse_raw_string(data, pos);
+                Span dummy{};
+                if (!st_parse_raw_string(data, pos, &dummy)) return false;
                 continue;
             }
             if (c == '{' || c == '[') {
@@ -81,18 +87,20 @@ void st_skip_value(std::string_view data, size_t& pos) {
             } else if (c == '}' || c == ']') {
                 --depth;
                 ++pos;
-                if (depth == 0) return;
+                if (depth == 0) return true;
                 continue;
             }
             ++pos;
         }
-        SQUID_ASSERT(false);
+        return false;
     }
+    const size_t start = pos;
     while (pos < data.size()) {
         const char c = data[pos];
         if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
         ++pos;
     }
+    return pos > start;
 }
 
 } // namespace
@@ -119,8 +127,11 @@ bool SafetensorsFile::open_file(const char* path_z) {
     const auto* base = static_cast<const uint8_t*>(raw);
     uint64_t hlen = 0;
     std::memcpy(&hlen, base, sizeof(uint64_t));
-    SQUID_ASSERT(hlen > 0 && hlen <= SAFETENSORS_HEADER_MAX);
-    SQUID_ASSERT(8 + hlen <= fbytes);
+    if (hlen == 0 || hlen > SAFETENSORS_HEADER_MAX || hlen > fbytes - 8) {
+        ::munmap(raw, static_cast<size_t>(fbytes));
+        ::close(fd);
+        return false;
+    }
 
     file_descriptor = fd;
     mapped_ptr = base;
@@ -130,8 +141,11 @@ bool SafetensorsFile::open_file(const char* path_z) {
     tensor_count = 0;
     for (uint32_t i = 0; i < SAFETENSORS_HASH_SLOTS; ++i) hash_table[i] = kEmptySlot;
 
-    parse_header(std::string_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hlen)));
-    SQUID_ASSERT(tensor_count > 0);
+    if (!parse_header(std::string_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hlen))) ||
+        tensor_count == 0) {
+        close_file();
+        return false;
+    }
     return true;
 }
 
@@ -148,6 +162,8 @@ void SafetensorsFile::close_file() {
         file_descriptor = -1;
     }
     file_bytes = 0;
+    data_base_offset = 0;
+    header_bytes = 0;
     tensor_count = 0;
 }
 
@@ -178,9 +194,8 @@ const TensorInfo* SafetensorsFile::lookup(std::string_view name) const {
     std::abort();
 }
 
-void SafetensorsFile::insert_tensor(std::string_view header, const TensorInfo& info) {
-    SQUID_ASSERT(tensor_count < SAFETENSORS_MAX_TENSORS);
-    SQUID_ASSERT(info.name_length > 0);
+bool SafetensorsFile::insert_tensor(std::string_view header, const TensorInfo& info) {
+    if (tensor_count >= SAFETENSORS_MAX_TENSORS || info.name_length == 0) return false;
     const uint16_t idx = static_cast<uint16_t>(tensor_count);
     tensors[idx] = info;
     tensor_count += 1;
@@ -191,88 +206,100 @@ void SafetensorsFile::insert_tensor(std::string_view header, const TensorInfo& i
     for (uint32_t probe = 0; probe < SAFETENSORS_HASH_SLOTS; ++probe) {
         if (hash_table[slot] == kEmptySlot) {
             hash_table[slot] = idx;
-            return;
+            return true;
         }
         slot = (slot + 1) & mask;
     }
-    SQUID_ASSERT(false);
+    return false;
 }
 
-void SafetensorsFile::parse_header(std::string_view header) {
-    SQUID_ASSERT(header.size() >= 2);
+bool SafetensorsFile::parse_header(std::string_view header) {
+    if (header.size() < 2) return false;
     size_t pos = 0;
     st_skip_ws(header, pos);
-    SQUID_ASSERT(pos < header.size() && header[pos] == '{');
+    if (pos >= header.size() || header[pos] != '{') return false;
     ++pos;
 
+    bool closed = false;
     const uint32_t max_entries = SAFETENSORS_MAX_TENSORS + 16;
     for (uint32_t entry_iter = 0; pos < header.size() && entry_iter < max_entries; ++entry_iter) {
         st_skip_ws(header, pos);
-        if (pos < header.size() && header[pos] == '}') break;
+        if (pos < header.size() && header[pos] == '}') {
+            closed = true;
+            ++pos;
+            break;
+        }
 
-        const Span key_span = st_parse_raw_string(header, pos);
+        Span key_span{};
+        if (!st_parse_raw_string(header, pos, &key_span)) return false;
         st_skip_ws(header, pos);
-        SQUID_ASSERT(pos < header.size() && header[pos] == ':');
+        if (pos >= header.size() || header[pos] != ':') return false;
         ++pos;
         st_skip_ws(header, pos);
 
         const std::string_view key_name = header.substr(key_span.start, key_span.length);
         if (key_name == "__metadata__") {
-            st_skip_value(header, pos);
+            if (!st_skip_value(header, pos)) return false;
         } else {
-            SQUID_ASSERT(pos < header.size() && header[pos] == '{');
+            if (key_span.length == 0 || key_span.length > UINT16_MAX || key_span.start > UINT32_MAX) {
+                return false;
+            }
+            if (pos >= header.size() || header[pos] != '{') return false;
             ++pos;
             uint64_t start_off = 0;
             uint64_t end_off = 0;
             bool saw_offsets = false;
+            bool obj_closed = false;
 
             for (uint32_t field_iter = 0; pos < header.size() && field_iter < 32; ++field_iter) {
                 st_skip_ws(header, pos);
                 if (pos < header.size() && header[pos] == '}') {
+                    obj_closed = true;
                     ++pos;
                     break;
                 }
-                const Span fk_span = st_parse_raw_string(header, pos);
+                Span fk_span{};
+                if (!st_parse_raw_string(header, pos, &fk_span)) return false;
                 const std::string_view fk_name = header.substr(fk_span.start, fk_span.length);
                 st_skip_ws(header, pos);
-                SQUID_ASSERT(pos < header.size() && header[pos] == ':');
+                if (pos >= header.size() || header[pos] != ':') return false;
                 ++pos;
                 st_skip_ws(header, pos);
 
                 if (fk_name == "data_offsets") {
-                    SQUID_ASSERT(pos < header.size() && header[pos] == '[');
+                    if (pos >= header.size() || header[pos] != '[') return false;
                     ++pos;
-                    start_off = st_parse_u64(header, pos);
+                    if (!st_parse_u64(header, pos, &start_off)) return false;
                     st_skip_ws(header, pos);
-                    SQUID_ASSERT(pos < header.size() && header[pos] == ',');
+                    if (pos >= header.size() || header[pos] != ',') return false;
                     ++pos;
-                    end_off = st_parse_u64(header, pos);
+                    if (!st_parse_u64(header, pos, &end_off)) return false;
                     st_skip_ws(header, pos);
-                    SQUID_ASSERT(pos < header.size() && header[pos] == ']');
+                    if (pos >= header.size() || header[pos] != ']') return false;
                     ++pos;
                     saw_offsets = true;
                 } else {
-                    st_skip_value(header, pos);
+                    if (!st_skip_value(header, pos)) return false;
                 }
                 st_skip_ws(header, pos);
                 if (pos < header.size() && header[pos] == ',') ++pos;
             }
 
-            SQUID_ASSERT(saw_offsets);
-            SQUID_ASSERT(end_off >= start_off);
-            SQUID_ASSERT(data_base_offset + end_off <= file_bytes);
+            if (!obj_closed || !saw_offsets || end_off < start_off) return false;
+            if (data_base_offset > file_bytes || end_off > file_bytes - data_base_offset) return false;
 
             TensorInfo info;
             info.name_offset = static_cast<uint32_t>(key_span.start);
             info.name_length = static_cast<uint16_t>(key_span.length);
             info.data_offset = start_off;
             info.byte_length = end_off - start_off;
-            insert_tensor(header, info);
+            if (!insert_tensor(header, info)) return false;
         }
 
         st_skip_ws(header, pos);
         if (pos < header.size() && header[pos] == ',') ++pos;
     }
+    return closed;
 }
 
 } // namespace squid

@@ -58,13 +58,17 @@ struct TokenizerScratch {
     uint32_t* codepoints = nullptr;
     uint32_t* byte_offsets = nullptr;
     int32_t* bpe_ids = nullptr;
+    int32_t* bpe_prev = nullptr;
+    int32_t* bpe_next = nullptr;
+    uint64_t* bpe_heap = nullptr;
     PieceCacheEntry* piece_cache = nullptr;
+    const void* piece_cache_owner = nullptr;
     uint16_t piece_cache_generation = 0;
     bool piece_cache_enabled = false;
 
     void init();
     void deinit();
-    void begin_encode(size_t text_len);
+    void begin_encode(size_t text_len, const void* owner = nullptr);
 };
 
 struct Tokenizer {

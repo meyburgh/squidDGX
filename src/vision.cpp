@@ -15,13 +15,20 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <webp/decode.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +50,8 @@ void PreprocessedImage::deinit() {
 namespace {
 
 constexpr size_t kMaxImageFileBytes = 32 * 1024 * 1024;
+constexpr int kMaxImageDim = 16384;
+constexpr uint64_t kMaxImagePixels = 32ULL * 1024 * 1024;
 
 inline uint16_t float_to_bf16_bits(float f) {
     uint32_t u = 0;
@@ -79,7 +88,8 @@ bool decode_base64(std::string_view in, uint8_t** out_buf, size_t* out_len) {
     };
     const size_t max_out = (in.size() / 4) * 3 + 4;
     if (max_out > kMaxImageFileBytes) return false;
-    auto* dst = alloc_host_zeroed<uint8_t>(max_out);
+    auto* dst = static_cast<uint8_t*>(std::malloc(max_out));
+    if (!dst) return false;
     size_t len = 0;
     uint32_t acc = 0;
     int bits = 0;
@@ -102,6 +112,113 @@ bool decode_base64(std::string_view in, uint8_t** out_buf, size_t* out_len) {
     return true;
 }
 
+bool is_blocked_ipv4(uint32_t ip) {
+    if ((ip & 0xFF000000u) == 0x00000000u) return true; // 0.0.0.0/8
+    if ((ip & 0xFF000000u) == 0x0A000000u) return true; // 10.0.0.0/8
+    if ((ip & 0xFFC00000u) == 0x64400000u) return true; // 100.64.0.0/10 (CGNAT)
+    if ((ip & 0xFF000000u) == 0x7F000000u) return true; // 127.0.0.0/8 (loopback)
+    if ((ip & 0xFFFF0000u) == 0xA9FE0000u) return true; // 169.254.0.0/16 (link-local / metadata)
+    if ((ip & 0xFFF00000u) == 0xAC100000u) return true; // 172.16.0.0/12
+    if ((ip & 0xFFFF0000u) == 0xC0A80000u) return true; // 192.168.0.0/16
+    if ((ip & 0xE0000000u) == 0xE0000000u) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+    return false;
+}
+
+bool is_blocked_sockaddr(const struct sockaddr* sa) {
+    if (!sa) return true;
+    if (sa->sa_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(sa);
+        return is_blocked_ipv4(ntohl(sin->sin_addr.s_addr));
+    }
+    if (sa->sa_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
+        const uint8_t* b = sin6->sin6_addr.s6_addr;
+        bool all_zero = true;
+        for (int i = 0; i < 15; ++i) {
+            if (b[i] != 0) { all_zero = false; break; }
+        }
+        if (all_zero && (b[15] == 0 || b[15] == 1)) return true;       // :: and ::1
+        if ((b[0] & 0xFEu) == 0xFCu) return true;                      // fc00::/7 (ULA)
+        if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;     // fe80::/10 (link-local)
+        if (b[0] == 0xFFu) return true;                                // ff00::/8 (multicast)
+        // IPv4-mapped IPv6 ::ffff:w.x.y.z
+        bool v4_mapped = (b[10] == 0xFFu && b[11] == 0xFFu);
+        for (int i = 0; i < 10 && v4_mapped; ++i) {
+            if (b[i] != 0) v4_mapped = false;
+        }
+        if (v4_mapped) {
+            const uint32_t ip4 = (static_cast<uint32_t>(b[12]) << 24) |
+                                 (static_cast<uint32_t>(b[13]) << 16) |
+                                 (static_cast<uint32_t>(b[14]) << 8) |
+                                 static_cast<uint32_t>(b[15]);
+            return is_blocked_ipv4(ip4);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool ends_with_sv(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool is_url_host_allowed(std::string_view url) {
+    size_t pos = 0;
+    if (url.size() > 7 && url.substr(0, 7) == "http://") pos = 7;
+    else if (url.size() > 8 && url.substr(0, 8) == "https://") pos = 8;
+    else return false;
+
+    size_t auth_end = url.find_first_of("/?#", pos);
+    if (auth_end == std::string_view::npos) auth_end = url.size();
+    std::string_view auth = url.substr(pos, auth_end - pos);
+    const size_t at = auth.rfind('@');
+    if (at != std::string_view::npos) auth = auth.substr(at + 1);
+    if (auth.empty()) return false;
+
+    std::string_view host;
+    if (auth.front() == '[') {
+        const size_t rb = auth.find(']');
+        if (rb == std::string_view::npos || rb <= 1) return false;
+        host = auth.substr(1, rb - 1);
+    } else {
+        const size_t colon = auth.find(':');
+        host = (colon == std::string_view::npos) ? auth : auth.substr(0, colon);
+    }
+    if (host.empty() || host.size() >= 256) return false;
+
+    char host_lower[256];
+    for (size_t i = 0; i < host.size(); ++i) {
+        host_lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(host[i])));
+    }
+    host_lower[host.size()] = '\0';
+    std::string_view hl(host_lower, host.size());
+    while (!hl.empty() && hl.back() == '.') hl.remove_suffix(1);
+    if (hl.empty() || hl == "localhost" || ends_with_sv(hl, ".localhost") ||
+        ends_with_sv(hl, ".local") || ends_with_sv(hl, ".internal")) {
+        return false;
+    }
+
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (::getaddrinfo(host_lower, nullptr, &hints, &res) != 0 || !res) return false;
+    bool allowed = true;
+    for (const struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        if (is_blocked_sockaddr(ai->ai_addr)) {
+            allowed = false;
+            break;
+        }
+    }
+    ::freeaddrinfo(res);
+    return allowed;
+}
+
+curl_socket_t curl_opensocket_cb(void* /*clientp*/, curlsocktype /*purpose*/, struct curl_sockaddr* address) {
+    if (!address || is_blocked_sockaddr(&address->addr)) return CURL_SOCKET_BAD;
+    return ::socket(address->family, address->socktype, address->protocol);
+}
+
 struct CurlDownloadBuf {
     uint8_t* data = nullptr;
     size_t len = 0;
@@ -111,10 +228,30 @@ struct CurlDownloadBuf {
 
 size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* b = static_cast<CurlDownloadBuf*>(userdata);
-    const size_t bytes = size * nmemb;
-    if (b->overflow || b->len + bytes > b->cap) {
+    if (b->overflow) return 0;
+    if (size != 0 && nmemb > kMaxImageFileBytes / size) {
         b->overflow = true;
         return 0;
+    }
+    const size_t bytes = size * nmemb;
+    if (bytes == 0) return 0;
+    if (bytes > kMaxImageFileBytes - b->len) {
+        b->overflow = true;
+        return 0;
+    }
+    const size_t needed = b->len + bytes;
+    if (needed > b->cap) {
+        size_t new_cap = (b->cap == 0) ? 65536u : b->cap;
+        while (new_cap < needed) {
+            new_cap = (new_cap > kMaxImageFileBytes / 2) ? kMaxImageFileBytes : (new_cap * 2);
+        }
+        auto* grown = static_cast<uint8_t*>(std::realloc(b->data, new_cap));
+        if (!grown) {
+            b->overflow = true;
+            return 0;
+        }
+        b->data = grown;
+        b->cap = new_cap;
     }
     std::memcpy(b->data + b->len, ptr, bytes);
     b->len += bytes;
@@ -124,6 +261,8 @@ size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len) {
     static const bool curl_inited = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
     if (!curl_inited || url.size() >= 4096) return false;
+    if (!is_url_host_allowed(url)) return false;
+
     char url_z[4096];
     std::memcpy(url_z, url.data(), url.size());
     url_z[url.size()] = '\0';
@@ -132,8 +271,6 @@ bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len) {
     if (!curl) return false;
 
     CurlDownloadBuf dbuf{};
-    dbuf.data = alloc_host_zeroed<uint8_t>(kMaxImageFileBytes);
-    dbuf.cap = kMaxImageFileBytes;
 
     curl_easy_setopt(curl, CURLOPT_URL, url_z);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -142,15 +279,17 @@ bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len) {
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dbuf);
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, curl_opensocket_cb);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "squidDGX/1.0");
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_easy_cleanup(curl);
 
-    if (res != CURLE_OK || dbuf.overflow || dbuf.len == 0 || http_code < 200 || http_code >= 300) {
+    if (res != CURLE_OK || dbuf.overflow || dbuf.len == 0 || !dbuf.data || http_code < 200 || http_code >= 300) {
         free_host(dbuf.data);
         return false;
     }
@@ -165,15 +304,20 @@ bool read_local_file(std::string_view path, uint8_t** out_buf, size_t* out_len) 
     std::memcpy(pz, path.data(), path.size());
     pz[path.size()] = '\0';
 
-    int fd = ::open(pz, O_RDONLY);
+    int fd = ::open(pz, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxImageFileBytes) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxImageFileBytes) {
         ::close(fd);
         return false;
     }
     const size_t nbytes = static_cast<size_t>(st.st_size);
-    auto* buf = alloc_host_zeroed<uint8_t>(nbytes);
+    auto* buf = static_cast<uint8_t*>(std::malloc(nbytes));
+    if (!buf) {
+        ::close(fd);
+        return false;
+    }
     size_t got = 0;
     while (got < nbytes) {
         ssize_t r = ::read(fd, buf + got, nbytes - got);
@@ -193,7 +337,8 @@ bool read_local_file(std::string_view path, uint8_t** out_buf, size_t* out_len) 
 
 // Bilinear downscale of RGB uint8 image if native grid exceeds VIS_MAX_TOKENS_PER_IMG.
 uint8_t* resize_rgb_bilinear(const uint8_t* src, int sw, int sh, int dw, int dh) {
-    auto* dst = alloc_host_zeroed<uint8_t>(static_cast<size_t>(dw) * dh * 3);
+    auto* dst = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(dw) * dh * 3));
+    if (!dst) return nullptr;
     const float scale_x = static_cast<float>(sw) / static_cast<float>(dw);
     const float scale_y = static_cast<float>(sh) / static_cast<float>(dh);
     for (int y = 0; y < dh; ++y) {
@@ -232,15 +377,28 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     uint8_t* rgba = nullptr;
     bool from_webp = false;
 
+    // Probe dimensions BEFORE full decode to block decompression bombs.
     if (is_webp_header(data, len)) {
+        if (!WebPGetInfo(data, len, &width, &height)) return false;
+        from_webp = true;
+    } else {
+        if (len > static_cast<size_t>(INT_MAX)) return false;
+        if (!stbi_info_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp)) return false;
+    }
+    if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
+        return false;
+    }
+
+    if (from_webp) {
         rgba = WebPDecodeRGBA(data, len, &width, &height);
         orig_comp = 4;
-        from_webp = true;
     } else {
         rgba = stbi_load_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp, 4);
     }
 
-    if (!rgba || width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+    if (!rgba || width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
         if (rgba) {
             if (from_webp) WebPFree(rgba);
             else stbi_image_free(rgba);
@@ -250,7 +408,12 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
 
     // Exact Inkling2ImageProcessor alpha compositing onto 8x8 checkerboard (204 / 153):
     // rgb = (rgba[:3] * alpha + bg * (255 - alpha) + 127) // 255
-    auto* rgb = alloc_host_zeroed<uint8_t>(static_cast<size_t>(width) * height * 3);
+    auto* rgb = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(width) * height * 3));
+    if (!rgb) {
+        if (from_webp) WebPFree(rgba);
+        else stbi_image_free(rgba);
+        return false;
+    }
     for (int y = 0; y < height; ++y) {
         const int yr = y / 8;
         for (int x = 0; x < width; ++x) {
@@ -279,10 +442,22 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     int cols = (width + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
     if (rows * cols > VIS_MAX_TOKENS_PER_IMG) {
         const double ratio = std::sqrt(static_cast<double>(VIS_MAX_TOKENS_PER_IMG) / static_cast<double>(rows * cols));
-        const int nw = std::max(1, static_cast<int>(std::floor(width * ratio)));
-        const int nh = std::max(1, static_cast<int>(std::floor(height * ratio)));
+        int nw = std::max(1, static_cast<int>(std::floor(width * ratio)));
+        int nh = std::max(1, static_cast<int>(std::floor(height * ratio)));
+        while (((nh + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE) * ((nw + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE) > VIS_MAX_TOKENS_PER_IMG) {
+            if (nw >= nh && nw > 1) {
+                const int c = (nw + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
+                nw = std::max(1, (c - 1) * VIS_TILE_SIZE);
+            } else if (nh > 1) {
+                const int r = (nh + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
+                nh = std::max(1, (r - 1) * VIS_TILE_SIZE);
+            } else {
+                break;
+            }
+        }
         uint8_t* scaled = resize_rgb_bilinear(rgb, width, height, nw, nh);
         free_host(rgb);
+        if (!scaled) return false;
         rgb = scaled;
         width = nw;
         height = nh;
@@ -292,7 +467,11 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
 
     const int n_tok = rows * cols;
     const int n_patch = n_tok * VIS_MERGE_SIZE * VIS_MERGE_SIZE;
-    auto* patches = alloc_host_zeroed<__nv_bfloat16>(static_cast<size_t>(n_patch) * VIS_PATCH_DIM);
+    auto* patches = static_cast<__nv_bfloat16*>(std::calloc(static_cast<size_t>(n_patch) * VIS_PATCH_DIM, sizeof(__nv_bfloat16)));
+    if (!patches) {
+        free_host(rgb);
+        return false;
+    }
     auto* patches_u16 = reinterpret_cast<uint16_t*>(patches);
 
     // Precompute BF16 LUT for uint8 [0..255] and padded fill_value=-1.0f:
@@ -348,7 +527,7 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     return true;
 }
 
-bool preprocess_image_source(std::string_view src, PreprocessedImage& out) {
+bool preprocess_image_source(std::string_view src, PreprocessedImage& out, bool allow_local_files) {
     out.deinit();
     if (src.empty()) return false;
 
@@ -368,8 +547,10 @@ bool preprocess_image_source(std::string_view src, PreprocessedImage& out) {
                (src.size() > 8 && src.substr(0, 8) == "https://")) {
         ok = fetch_http_url(src, &raw, &raw_len);
     } else if (src.size() > 7 && src.substr(0, 7) == "file://") {
+        if (!allow_local_files) return false;
         ok = read_local_file(src.substr(7), &raw, &raw_len);
     } else {
+        if (!allow_local_files) return false;
         ok = read_local_file(src, &raw, &raw_len);
     }
 

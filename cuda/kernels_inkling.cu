@@ -592,29 +592,43 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
     for (int p_base = warp * 4; p_base < num_bulk_pages; p_base += 32) {
         const int p = p_base + group_in_warp;
         const bool valid = (p < num_bulk_pages);
-        uint4 lo16 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 hi16 = make_uint4(0u, 0u, 0u, 0u);
+        float4 lo_v[4];
+        float4 hi_v[4];
         float scale_f32 = 0.0f;
         float k_sq = 0.0f;
 
         if (valid) {
             const int phys_page = pt ? pt[p] : (p % kv_pages_cap);
             const KVPageBox* box = qbox_pages + (size_t)phys_page * NUM_KV_HEADS + kvh;
-            lo16 = __ldg(reinterpret_cast<const uint4*>(box->k_min) + sub_lane);
-            hi16 = __ldg(reinterpret_cast<const uint4*>(box->k_max) + sub_lane);
-            scale_f32 = fp16_bits_to_f32(__ldg(&box->scale_bits));
+            const uint4 lo16 = __ldg(reinterpret_cast<const uint4*>(box->k_min) + sub_lane);
+            const uint4 hi16 = __ldg(reinterpret_cast<const uint4*>(box->k_max) + sub_lane);
+            const uint16_t sbits = __ldg(&box->scale_bits);
+            scale_f32 = __half2float(*reinterpret_cast<const __half*>(&sbits));
 
-            #pragma unroll 1
+            const uint32_t lw[4] = {lo16.x, lo16.y, lo16.z, lo16.w};
+            const uint32_t hw[4] = {hi16.x, hi16.y, hi16.z, hi16.w};
+            #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                const uint32_t l = (w == 0) ? lo16.x : ((w == 1) ? lo16.y : ((w == 2) ? lo16.z : lo16.w));
-                const uint32_t h = (w == 0) ? hi16.x : ((w == 1) ? hi16.y : ((w == 2) ? hi16.z : hi16.w));
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float lo = static_cast<float>(static_cast<int8_t>((l >> (j * 8)) & 0xFFu));
-                    const float hi = static_cast<float>(static_cast<int8_t>((h >> (j * 8)) & 0xFFu));
-                    const float ak = fmaxf(fabsf(lo), fabsf(hi));
-                    k_sq = fmaf(ak, ak, k_sq);
-                }
+                const uint32_t l = lw[w];
+                const uint32_t h = hw[w];
+                const float l0 = static_cast<float>(static_cast<int8_t>(l & 0xFFu));
+                const float l1 = static_cast<float>(static_cast<int8_t>((l >> 8) & 0xFFu));
+                const float l2 = static_cast<float>(static_cast<int8_t>((l >> 16) & 0xFFu));
+                const float l3 = static_cast<float>(static_cast<int8_t>((l >> 24) & 0xFFu));
+                const float h0 = static_cast<float>(static_cast<int8_t>(h & 0xFFu));
+                const float h1 = static_cast<float>(static_cast<int8_t>((h >> 8) & 0xFFu));
+                const float h2 = static_cast<float>(static_cast<int8_t>((h >> 16) & 0xFFu));
+                const float h3 = static_cast<float>(static_cast<int8_t>((h >> 24) & 0xFFu));
+                lo_v[w] = make_float4(l0, l1, l2, l3);
+                hi_v[w] = make_float4(h0, h1, h2, h3);
+                const float a0 = fmaxf(fabsf(l0), fabsf(h0));
+                const float a1 = fmaxf(fabsf(l1), fabsf(h1));
+                const float a2 = fmaxf(fabsf(l2), fabsf(h2));
+                const float a3 = fmaxf(fabsf(l3), fabsf(h3));
+                k_sq = fmaf(a0, a0, k_sq);
+                k_sq = fmaf(a1, a1, k_sq);
+                k_sq = fmaf(a2, a2, k_sq);
+                k_sq = fmaf(a3, a3, k_sq);
             }
         }
         k_sq += __shfl_xor_sync(0xffffffffu, k_sq, 4);
@@ -630,27 +644,19 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
             float mid_acc = 0.0f;
             if (valid) {
                 const float4* q4 = reinterpret_cast<const float4*>(&s_work.q.q[qi][d_base]);
-                #pragma unroll 1
+                #pragma unroll
                 for (int w = 0; w < 4; ++w) {
                     const float4 qv = q4[w];
-                    const uint32_t l = (w == 0) ? lo16.x : ((w == 1) ? lo16.y : ((w == 2) ? lo16.z : lo16.w));
-                    const uint32_t h = (w == 0) ? hi16.x : ((w == 1) ? hi16.y : ((w == 2) ? hi16.z : hi16.w));
-                    const float lo0 = static_cast<float>(static_cast<int8_t>(l & 0xFFu));
-                    const float hi0 = static_cast<float>(static_cast<int8_t>(h & 0xFFu));
-                    const float lo1 = static_cast<float>(static_cast<int8_t>((l >> 8) & 0xFFu));
-                    const float hi1 = static_cast<float>(static_cast<int8_t>((h >> 8) & 0xFFu));
-                    const float lo2 = static_cast<float>(static_cast<int8_t>((l >> 16) & 0xFFu));
-                    const float hi2 = static_cast<float>(static_cast<int8_t>((h >> 16) & 0xFFu));
-                    const float lo3 = static_cast<float>(static_cast<int8_t>((l >> 24) & 0xFFu));
-                    const float hi3 = static_cast<float>(static_cast<int8_t>((h >> 24) & 0xFFu));
-                    ub_acc = fmaf(qv.x, (qv.x >= 0.0f) ? hi0 : lo0, ub_acc);
-                    ub_acc = fmaf(qv.y, (qv.y >= 0.0f) ? hi1 : lo1, ub_acc);
-                    ub_acc = fmaf(qv.z, (qv.z >= 0.0f) ? hi2 : lo2, ub_acc);
-                    ub_acc = fmaf(qv.w, (qv.w >= 0.0f) ? hi3 : lo3, ub_acc);
-                    mid_acc = fmaf(qv.x, lo0 + hi0, mid_acc);
-                    mid_acc = fmaf(qv.y, lo1 + hi1, mid_acc);
-                    mid_acc = fmaf(qv.z, lo2 + hi2, mid_acc);
-                    mid_acc = fmaf(qv.w, lo3 + hi3, mid_acc);
+                    const float4 lv = lo_v[w];
+                    const float4 hv = hi_v[w];
+                    ub_acc  = fmaf(qv.x, (qv.x >= 0.0f) ? hv.x : lv.x, ub_acc);
+                    ub_acc  = fmaf(qv.y, (qv.y >= 0.0f) ? hv.y : lv.y, ub_acc);
+                    ub_acc  = fmaf(qv.z, (qv.z >= 0.0f) ? hv.z : lv.z, ub_acc);
+                    ub_acc  = fmaf(qv.w, (qv.w >= 0.0f) ? hv.w : lv.w, ub_acc);
+                    mid_acc = fmaf(qv.x, lv.x + hv.x, mid_acc);
+                    mid_acc = fmaf(qv.y, lv.y + hv.y, mid_acc);
+                    mid_acc = fmaf(qv.z, lv.z + hv.z, mid_acc);
+                    mid_acc = fmaf(qv.w, lv.w + hv.w, mid_acc);
                 }
             }
             ub_acc  += __shfl_xor_sync(0xffffffffu, ub_acc, 4);
@@ -2813,12 +2819,13 @@ ctrl_up_merge_nvfp4_batched_kernel(
 }
 
 // ============================================================================
-// MEGA-FUSION 5 (v2): 576-thread (18-warp) VECTORIZED float4 REGISTER-CACHED!
+// MEGA-FUSION 5 (v3): 576-thread (18-warp) VECTORIZED float4 REGISTER-CACHED!
 // Fuses mlp_post_res(vi-1) + pre_tap + next attn_in_depth_norm(vi) (+ post_tap)!
-// ZERO SMEM arrays, loads blocks[] ONCE into registers, 4x fewer LDG/STG!
-// Grid: dim3(B, n_out), Block: 576 threads.
+// ZERO SMEM arrays, executes sconv/ablation/residual/RMSNorm/blocks[] load ONCE
+// per token, then loops s = 0..n_out-1 in registers.
+// Grid: dim3(B), Block: 576 threads.
 // ============================================================================
-__global__ void __launch_bounds__(576)
+__global__ void __launch_bounds__(576, 1)
 mega_mlp_post_next_depth_norm_kernel(
     const float* __restrict__ moe_down_or_slots,
     bool moe_is_slotted,
@@ -2835,13 +2842,13 @@ mega_mlp_post_next_depth_norm_kernel(
     BF16Ptr3 norms,
     MutPtr3 outs,
     HalfPtr3 outs_h,
+    int n_out,
     const int32_t* __restrict__ d_pos,
     const float* __restrict__ abl_r,
     const float* __restrict__ abl_d,
     const float* __restrict__ abl_p,
     const BatchTokenMeta* __restrict__ tok_meta) {
     int b = blockIdx.x;
-    int s = blockIdx.y;
     int tid = threadIdx.x; // 0..575
     int lane = tid & 31;
     int warp = tid >> 5;   // 0..17
@@ -2860,14 +2867,12 @@ mega_mlp_post_next_depth_norm_kernel(
     __shared__ float inv_rms;
 
     // 1. Vectorized mlp_sconv (with deterministic 8-slot MoE sum when B>1!) + optional ablation + residual add -> hv in regs!
-    float4 ff = sconv_apply_f4_slotted(moe_down_or_slots, moe_is_slotted, prev_mlp_sconv_w, ring_slot, b, lo, p, c4, s == 0);
+    float4 ff = sconv_apply_f4_slotted(moe_down_or_slots, moe_is_slotted, prev_mlp_sconv_w, ring_slot, b, lo, p, c4, true);
     ff = apply_ablation_576(ff, abl_r, abl_d, abl_p, c4, lane, warp, sm, sm_abl, &inv_rms);
     float4 res = *reinterpret_cast<const float4*>(residual + (size_t)b * HIDDEN + c4);
     float4 hv = make_float4(res.x + ff.x, res.y + ff.y, res.z + ff.z, res.w + ff.w);
-    if (s == 0) {
-        if (hidden_out)  *reinterpret_cast<float4*>(hidden_out  + (size_t)b * HIDDEN + c4) = hv;
-        if (pre_tap_out) *reinterpret_cast<float4*>(pre_tap_out + (size_t)b * HIDDEN + c4) = hv;
-    }
+    if (hidden_out)  *reinterpret_cast<float4*>(hidden_out  + (size_t)b * HIDDEN + c4) = hv;
+    if (pre_tap_out) *reinterpret_cast<float4*>(pre_tap_out + (size_t)b * HIDDEN + c4) = hv;
 
     float sum_sq = warp_sum(f4_dot(hv, hv));
     if (lane == 0) sm[warp] = sum_sq;
@@ -2880,12 +2885,11 @@ mega_mlp_post_next_depth_norm_kernel(
 
     float ir = inv_rms;
     float4 r_part = make_float4(hv.x * ir, hv.y * ir, hv.z * ir, hv.w * ir);
-    if (s == 0 && partial_out) {
+    if (partial_out) {
         *reinterpret_cast<float4*>(partial_out + (size_t)b * HIDDEN + c4) = r_part;
     }
 
-    // 2. Depth attention: load blocks[] ONCE into registers r_blk[0..3]!
-    float4 qv = *reinterpret_cast<const float4*>(queries + (size_t)s * HIDDEN + c4);
+    // 2. Depth attention: load blocks[] ONCE into registers r_blk[0..3], then loop s = 0..n_out-1!
     const float* blk_b = blocks + (size_t)b * 4 * HIDDEN;
     int n_cand = n_blocks + 1;
     float4 r_blk[4];
@@ -2893,73 +2897,84 @@ mega_mlp_post_next_depth_norm_kernel(
     for (int c = 0; c < 4; ++c) {
         if (c < n_blocks) {
             r_blk[c] = *reinterpret_cast<const float4*>(blk_b + (size_t)c * HIDDEN + c4);
-            float d = warp_sum(f4_dot(qv, r_blk[c]));
-            if (lane == 0) partials[warp][c] = d;
         }
     }
-    {
-        float d = warp_sum(f4_dot(qv, r_part));
-        if (lane == 0) partials[warp][n_blocks] = d;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float mx = -1e30f;
-        for (int c = 0; c < n_cand; ++c) {
-            float dot = warp_sum((lane < 18) ? partials[lane][c] : 0.0f);
-            if (lane == 0) {
-                float lg = dot * INV_SQRT_HIDDEN;
-                weights[c] = lg;
-                mx = fmaxf(mx, lg);
+
+    #pragma unroll 1
+    for (int s = 0; s < n_out; ++s) {
+        float4 qv = *reinterpret_cast<const float4*>(queries + (size_t)s * HIDDEN + c4);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c < n_blocks) {
+                float d = warp_sum(f4_dot(qv, r_blk[c]));
+                if (lane == 0) partials[warp][c] = d;
             }
         }
-        if (lane == 0) {
-            float den = 0.0f;
-            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
-            float inv_d = 1.0f / den;
-            for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
+        {
+            float d = warp_sum(f4_dot(qv, r_part));
+            if (lane == 0) partials[warp][n_blocks] = d;
         }
-    }
-    __syncthreads();
-
-    // 3. Weighted sum ENTIRELY IN REGISTERS + optional RMSNorm (+ half + post_tap!)
-    float wp = weights[n_blocks];
-    float4 v = make_float4(wp * r_part.x, wp * r_part.y, wp * r_part.z, wp * r_part.w);
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        if (c < n_blocks) {
-            float wc = weights[c];
-            v.x = fmaf(wc, r_blk[c].x, v.x);
-            v.y = fmaf(wc, r_blk[c].y, v.y);
-            v.z = fmaf(wc, r_blk[c].z, v.z);
-            v.w = fmaf(wc, r_blk[c].w, v.w);
-        }
-    }
-
-    const __nv_bfloat16* nw = sel3(norms.p, s);
-    float* ob = sel3(outs.p, s) + (size_t)b * HIDDEN + c4;
-    __half* oh_base = sel3(outs_h.p, s);
-    __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN + c4) : nullptr;
-    float* post_b = (s == 0 && post_tap_out) ? (post_tap_out + (size_t)b * HIDDEN + c4) : nullptr;
-    if (nw) {
-        float n_sq = warp_sum(f4_dot(v, v));
-        if (lane == 0) sm[warp] = n_sq;
         __syncthreads();
         if (warp == 0) {
-            float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
-            if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+            float mx = -1e30f;
+            for (int c = 0; c < n_cand; ++c) {
+                float dot = warp_sum((lane < 18) ? partials[lane][c] : 0.0f);
+                if (lane == 0) {
+                    float lg = dot * INV_SQRT_HIDDEN;
+                    weights[c] = lg;
+                    mx = fmaxf(mx, lg);
+                }
+            }
+            if (lane == 0) {
+                float den = 0.0f;
+                for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
+                float inv_d = 1.0f / den;
+                for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
+            }
         }
         __syncthreads();
-        float s2 = inv_rms;
-        uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(nw + c4));
-        const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
-        float2 nf0 = __bfloat1622float2(nb[0]), nf1 = __bfloat1622float2(nb[1]);
-        v.x = v.x * s2 * nf0.x;
-        v.y = v.y * s2 * nf0.y;
-        v.z = v.z * s2 * nf1.x;
-        v.w = v.w * s2 * nf1.y;
+
+        // 3. Weighted sum ENTIRELY IN REGISTERS + optional RMSNorm (+ half + post_tap!)
+        float wp = weights[n_blocks];
+        float4 v = make_float4(wp * r_part.x, wp * r_part.y, wp * r_part.z, wp * r_part.w);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c < n_blocks) {
+                float wc = weights[c];
+                v.x = fmaf(wc, r_blk[c].x, v.x);
+                v.y = fmaf(wc, r_blk[c].y, v.y);
+                v.z = fmaf(wc, r_blk[c].z, v.z);
+                v.w = fmaf(wc, r_blk[c].w, v.w);
+            }
+        }
+
+        const __nv_bfloat16* nw = sel3(norms.p, s);
+        if (nw) {
+            float n_sq = warp_sum(f4_dot(v, v));
+            if (lane == 0) sm[warp] = n_sq;
+            __syncthreads();
+            if (warp == 0) {
+                float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
+                if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+            }
+            __syncthreads();
+            float s2 = inv_rms;
+            uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(nw + c4));
+            const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
+            float2 nf0 = __bfloat1622float2(nb[0]), nf1 = __bfloat1622float2(nb[1]);
+            v.x = v.x * s2 * nf0.x;
+            v.y = v.y * s2 * nf0.y;
+            v.z = v.z * s2 * nf1.x;
+            v.w = v.w * s2 * nf1.y;
+        }
+        float* ob = sel3(outs.p, s) + (size_t)b * HIDDEN + c4;
+        __half* oh_base = sel3(outs_h.p, s);
+        __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN + c4) : nullptr;
+        store_f4_and_h4(v, ob, oh);
+        if (s == 0 && post_tap_out) {
+            *reinterpret_cast<float4*>(post_tap_out + (size_t)b * HIDDEN + c4) = v;
+        }
     }
-    store_f4_and_h4(v, ob, oh);
-    if (post_b) *reinterpret_cast<float4*>(post_b) = v;
 }
 
 __global__ void extract_block_kernel(const float* __restrict__ blocks, int max_blocks, int slot_idx, float* __restrict__ dst, int B) {
@@ -3421,9 +3436,9 @@ void launch_mega_mlp_post_next_depth_norm(
     BF16Ptr3 np{{norm0, norm1, norm2}};
     MutPtr3 op{{out0, out1, out2}};
     HalfPtr3 ohp{{out_h0, out_h1, out_h2}};
-    launch_pdl(mega_mlp_post_next_depth_norm_kernel, dim3(B, n_out), 576, stream,
+    launch_pdl(mega_mlp_post_next_depth_norm_kernel, dim3(B), 576, stream,
         moe_down_or_slots, moe_is_slotted, prev_mlp_sconv_w, prev_mlp_ring, residual, hidden_out,
-        pre_tap_out, post_tap_out, partial_out, blocks, n_blocks, queries, np, op, ohp, d_pos,
+        pre_tap_out, post_tap_out, partial_out, blocks, n_blocks, queries, np, op, ohp, n_out, d_pos,
         abl_r, abl_d, abl_p, tok_meta);
 }
 

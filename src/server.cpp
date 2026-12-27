@@ -4466,10 +4466,20 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
         pfds[nfds++] = {listen_fd, POLLIN, 0};
         if (semif_fd >= 0) pfds[nfds++] = {semif_fd, POLLIN, 0};
 
-        int ready = ::poll(pfds, nfds, -1);
+        const int poll_timeout_ms = g_scheduler.enabled ? -1 : 5000;
+        int ready = ::poll(pfds, nfds, poll_timeout_ms);
         if (ready < 0) {
             if (g_stop_requested.load(std::memory_order_acquire)) break;
             if (errno == EINTR) continue;
+            continue;
+        }
+        if (ready == 0) {
+            if (!g_scheduler.enabled && active_conns.load(std::memory_order_acquire) == 0) {
+                std::unique_lock<std::mutex> lk(g_engine_mutex, std::try_to_lock);
+                if (lk.owns_lock()) {
+                    engine.spill_stale_parked_sessions();
+                }
+            }
             continue;
         }
         if ((pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) ||

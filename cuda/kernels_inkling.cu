@@ -553,7 +553,7 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
 
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
     // Reuse query SMEM for dual-warp QBoxSelectScratch during the selection phase -> 0 B local-memory stack frame!
-    __shared__ union {
+    __shared__ alignas(16) union {
         struct {
             float q[Q_CNT_MAX][HEAD_DIM];
             float q_l2[Q_CNT_MAX];

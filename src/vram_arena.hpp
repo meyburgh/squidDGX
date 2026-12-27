@@ -45,6 +45,7 @@ inline uint64_t kv_cache_pair_vram_bytes(uint32_t capacity_tokens, KVFormat fmt)
             return 2 * align_up_u64(cap * KV_DIM, VRAM_ALIGNMENT) +
                    2 * align_up_u64(cap * NUM_KV_HEADS * 2, VRAM_ALIGNMENT);
         case KVFormat::Q4:
+        case KVFormat::Q4D4:
             return 2 * align_up_u64(cap * (KV_DIM / 2), VRAM_ALIGNMENT) +
                    2 * align_up_u64(cap * KV_Q4_SCALES_PER_TOK * 2, VRAM_ALIGNMENT);
     }

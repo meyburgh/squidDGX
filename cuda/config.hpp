@@ -112,7 +112,8 @@ inline const char* quant_mode_name(QuantMode m) {
 enum class KVFormat : uint8_t {
     BF16 = 0, // 2.000 B/elem (exact parity)
     FP8  = 1, // 1.016 B/elem (E4M3 + per-head FP16 scale -> up to 448K context)
-    Q4   = 2  // 0.531 B/elem (signed INT4 [-7..7] + group-64 FP16 scale -> up to 1M context!)
+    Q4   = 2, // 0.531 B/elem (signed INT4 [-7..7] + group-64 FP16 scale -> up to 1M context!)
+    Q4D4 = 3  // 0.531 B/elem (FWHT-4 + Conway-Sloane D4 dual-shell lattice 4-bit + group-64 FP16 scale)
 };
 
 inline const char* kv_format_name(KVFormat f) {
@@ -120,6 +121,7 @@ inline const char* kv_format_name(KVFormat f) {
         case KVFormat::BF16: return "bf16";
         case KVFormat::FP8:  return "fp8";
         case KVFormat::Q4:   return "q4";
+        case KVFormat::Q4D4: return "q4d4";
     }
     return "fp8";
 }

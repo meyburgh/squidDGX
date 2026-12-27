@@ -1675,6 +1675,87 @@ static void test_lora_read_adapter_overflow_and_nan() {
     (void)::rmdir(dir);
 }
 
+static void test_lora_read_adapter_symlink_rejection() {
+    char outside_dir[128], adapter_dir[128];
+    std::snprintf(outside_dir, sizeof(outside_dir), "/tmp/squid_lora_outside_%ld", static_cast<long>(::getpid()));
+    std::snprintf(adapter_dir, sizeof(adapter_dir), "/tmp/squid_lora_sym_%ld", static_cast<long>(::getpid()));
+    (void)::mkdir(outside_dir, 0700);
+    (void)::mkdir(adapter_dir, 0700);
+
+    auto write_all_file = [](const std::string& path, const void* data, size_t len) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        SQUID_ASSERT(f != nullptr);
+        if (len > 0) SQUID_ASSERT(std::fwrite(data, 1, len, f) == len);
+        std::fclose(f);
+    };
+
+    const std::string cfg = R"({"peft_type":"LORA","r":8,"lora_alpha":16})";
+    const size_t a_bytes = static_cast<size_t>(8) * squid::HIDDEN * 2;
+    const size_t b_bytes = static_cast<size_t>(squid::KV_DIM) * 8 * 2;
+    char hdr_buf[512];
+    std::snprintf(hdr_buf, sizeof(hdr_buf),
+                  R"({"layers.0.self_attn.k_proj.linear.lora_A.weight":{"dtype":"BF16","shape":[8,%d],"data_offsets":[0,%zu]},"layers.0.self_attn.k_proj.linear.lora_B.weight":{"dtype":"BF16","shape":[%d,8],"data_offsets":[%zu,%zu]}})",
+                  squid::HIDDEN, a_bytes, squid::KV_DIM, a_bytes, a_bytes + b_bytes);
+    std::string hdr_json(hdr_buf);
+    if (hdr_json.size() & 1u) hdr_json.push_back(' ');
+    std::vector<uint8_t> st_buf(8 + hdr_json.size() + a_bytes + b_bytes, 0);
+    const uint64_t hlen = hdr_json.size();
+    std::memcpy(st_buf.data(), &hlen, 8);
+    std::memcpy(st_buf.data() + 8, hdr_json.data(), hdr_json.size());
+
+    const std::string out_cfg = std::string(outside_dir) + "/adapter_config.json";
+    const std::string out_st = std::string(outside_dir) + "/adapter_model.safetensors";
+    write_all_file(out_cfg, cfg.data(), cfg.size());
+    write_all_file(out_st, st_buf.data(), st_buf.size());
+
+    const std::string in_cfg = std::string(adapter_dir) + "/adapter_config.json";
+    const std::string in_st = std::string(adapter_dir) + "/adapter_model.safetensors";
+
+    // 1. Symlinked adapter_config.json must be rejected (O_NOFOLLOW).
+    {
+        SQUID_ASSERT(::symlink(out_cfg.c_str(), in_cfg.c_str()) == 0);
+        write_all_file(in_st, st_buf.data(), st_buf.size());
+        squid::LoraAdapterData out;
+        std::string err;
+        SQUID_ASSERT(!squid::lora_read_adapter(adapter_dir, &out, &err));
+        SQUID_ASSERT(::unlink(in_cfg.c_str()) == 0);
+        SQUID_ASSERT(::unlink(in_st.c_str()) == 0);
+    }
+
+    // 2. Symlinked adapter_model.safetensors must be rejected (O_NOFOLLOW).
+    {
+        write_all_file(in_cfg, cfg.data(), cfg.size());
+        SQUID_ASSERT(::symlink(out_st.c_str(), in_st.c_str()) == 0);
+        squid::LoraAdapterData out;
+        std::string err;
+        SQUID_ASSERT(!squid::lora_read_adapter(adapter_dir, &out, &err));
+        SQUID_ASSERT(::unlink(in_cfg.c_str()) == 0);
+        SQUID_ASSERT(::unlink(in_st.c_str()) == 0);
+    }
+
+    // 3. Regular files in adapter_dir succeed, and non-directory path fails cleanly.
+    {
+        write_all_file(in_cfg, cfg.data(), cfg.size());
+        write_all_file(in_st, st_buf.data(), st_buf.size());
+        squid::LoraAdapterData out;
+        std::string err;
+        SQUID_ASSERT(squid::lora_read_adapter(adapter_dir, &out, &err));
+        SQUID_ASSERT(out.pairs.size() == 1);
+
+        squid::LoraAdapterData out2;
+        std::string err2;
+        SQUID_ASSERT(!squid::lora_read_adapter(in_cfg, &out2, &err2));
+
+        SQUID_ASSERT(::unlink(in_cfg.c_str()) == 0);
+        SQUID_ASSERT(::unlink(in_st.c_str()) == 0);
+    }
+
+    (void)::unlink(out_cfg.c_str());
+    (void)::unlink(out_st.c_str());
+    (void)::rmdir(outside_dir);
+    (void)::rmdir(adapter_dir);
+}
+
 static void test_safetensors_bounds_and_overflow() {
     char dir_tmpl[] = "/tmp/squid_st_test_XXXXXX";
     char* tmpdir = ::mkdtemp(dir_tmpl);
@@ -1986,6 +2067,7 @@ int main() {
     test_wait_slot_after_fallback();
     test_save_session_atomic_generation_crash_safety();
     test_lora_read_adapter_overflow_and_nan();
+    test_lora_read_adapter_symlink_rejection();
     test_kv_d4_lattice_quantization();
     test_qbox_fp16_scale_ceil_and_ub_soundness();
     test_qbox_dual_channel_needle_recall();

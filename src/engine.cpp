@@ -3647,7 +3647,7 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
         CUDA_CHECK(cudaEventRecord(done_event, stream));
         const bool next_draft = (max_rem > 1) && (static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE < context_tokens_max);
         // Ensure pages for the speculative next draft won't exceed allocated pages before launching it
-        if (next_draft && ensure_slot_kv(0, static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE + 8u)) {
+        if (next_draft && ensure_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE + 8u, context_tokens_max))) {
             CUDA_CHECK(cudaGraphLaunch(draft_graph_exec, stream));
             *draft_in_flight = true;
         } else {

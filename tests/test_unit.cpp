@@ -245,7 +245,7 @@ static void test_parked_session_defaults() {
     SQUID_ASSERT(pc.disk_stage_buf == nullptr);
     SQUID_ASSERT(pc.disk_stage_bytes == 0);
     static_assert(squid::PARK_DISK_SPILL_NS == 10ULL * 60ULL * 1000000000ULL);
-    static_assert(squid::PARK_STAGE_BYTES == 16ULL * 1024ULL * 1024ULL);
+    static_assert(squid::PARK_STAGE_BYTES == 2ULL * squid::kDirectIoFixedChunkBytes);
     static_assert(squid::kDirectIoFixedSlots * squid::kDirectIoFixedChunkBytes <= 4ULL * 1024ULL * 1024ULL);
 }
 
@@ -425,8 +425,13 @@ static void test_persistent_session_atomic_and_fail_closed() {
     meta.kv_format = static_cast<uint8_t>(squid::KVFormat::FP8);
     meta.use_mtp = 1;
     meta.has_dspark = 1;
+    meta.has_adapter = 1;
     meta.num_tokens = num_tokens;
     meta.adapter_uid = 42;
+    std::snprintf(meta.adapter_name, sizeof(meta.adapter_name), "%s", "lora_alpha");
+    uint8_t fp_alpha[32]{};
+    squid::sha256_bytes("alpha-adapter-weights-v1", 24, fp_alpha);
+    std::memcpy(meta.adapter_fingerprint, fp_alpha, 32);
     meta.global_kv_bytes = kv_bytes;
     meta.local_state_bytes = ckpt_bytes;
     meta.last_used = 77;
@@ -439,6 +444,7 @@ static void test_persistent_session_atomic_and_fail_closed() {
     uint8_t saved_sha[32]{};
     SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 0, meta, tokens.data(), kv_data.data(), ckpt_ptrs, saved_sha));
 
+    const squid::SessionAdapterIdentity loaded_alpha{ "lora_alpha", fp_alpha, 42 };
     squid::SessionExpectedMeta expected{};
     expected.kv_format = static_cast<uint8_t>(squid::KVFormat::FP8);
     expected.model_id = "Inkling-2-Mini.sha256x64m-deadbeef.nvfp4";
@@ -449,6 +455,8 @@ static void test_persistent_session_atomic_and_fail_closed() {
     expected.check_adapter_uid = true;
     expected.expected_adapter_uid = 42;
     expected.allow_nonzero_adapter = true;
+    expected.loaded_adapters = &loaded_alpha;
+    expected.loaded_adapter_count = 1;
 
     // 1. Happy path reload & full payload verification
     {
@@ -456,9 +464,11 @@ static void test_persistent_session_atomic_and_fail_closed() {
         std::vector<int32_t> loaded_tokens;
         squid::DirectIoFile df;
         std::string err;
-        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &loaded_tokens, &df, &err));
+        uint64_t matched_uid = 0;
+        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 0, expected, kv_bytes, &loaded, &loaded_tokens, &df, &err, &matched_uid));
         SQUID_ASSERT(loaded.num_tokens == num_tokens);
         SQUID_ASSERT(loaded.adapter_uid == 42);
+        SQUID_ASSERT(matched_uid == 42);
         SQUID_ASSERT(loaded.checkpoint_valid[0] == 1 && loaded.checkpoint_pos[0] == 512);
         SQUID_ASSERT(loaded.checkpoint_valid[1] == 0);
         SQUID_ASSERT(loaded.checkpoint_valid[2] == 1 && loaded.checkpoint_pos[2] == 1024);
@@ -489,7 +499,7 @@ static void test_persistent_session_atomic_and_fail_closed() {
         SQUID_ASSERT(err == "kv_format mismatch");
     }
 
-    // 3. Fail-closed on model_id mismatch
+    // 3. Fail-closed on model_id mismatch and empty expected model_id
     {
         auto bad = expected;
         bad.model_id = "Inkling-2-Mini.sha256x64m-00000000.nvfp4";
@@ -499,9 +509,15 @@ static void test_persistent_session_atomic_and_fail_closed() {
         std::string err;
         SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, bad, kv_bytes, &loaded, &lt, &df, &err));
         SQUID_ASSERT(err == "model_id mismatch");
+
+        auto empty_id = expected;
+        empty_id.model_id = "";
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, empty_id, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "expected model_id is empty");
     }
 
-    // 4. Fail-closed on adapter_uid mismatch and nonzero adapter when LoRA disabled
+    // 4. Fail-closed on adapter_uid mismatch, nonzero adapter when LoRA disabled,
+    //    and cross-adapter restart isolation (same live_uid=42, different adapter name/weights)
     {
         auto bad = expected;
         bad.expected_adapter_uid = 99;
@@ -516,7 +532,48 @@ static void test_persistent_session_atomic_and_fail_closed() {
         no_lora.check_adapter_uid = false;
         no_lora.allow_nonzero_adapter = false;
         SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, no_lora, kv_bytes, &loaded, &lt, &df, &err));
-        SQUID_ASSERT(err == "nonzero adapter_uid when LoRA is disabled");
+        SQUID_ASSERT(err == "nonzero adapter when LoRA is disabled");
+
+        // Restart scenario A: different adapter "lora_beta" loaded first and assigned the SAME process-local uid (42)
+        uint8_t fp_beta[32]{};
+        squid::sha256_bytes("beta-adapter-weights-v1", 23, fp_beta);
+        const squid::SessionAdapterIdentity loaded_beta{ "lora_beta", fp_beta, 42 };
+        auto restart_beta = expected;
+        restart_beta.check_adapter_uid = false;
+        restart_beta.loaded_adapters = &loaded_beta;
+        restart_beta.loaded_adapter_count = 1;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, restart_beta, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "adapter identity mismatch or not loaded");
+
+        // Restart scenario B: same name "lora_alpha", modified weights (different fingerprint)
+        uint8_t fp_alpha_v2[32]{};
+        squid::sha256_bytes("alpha-adapter-weights-v2", 24, fp_alpha_v2);
+        const squid::SessionAdapterIdentity loaded_alpha_v2{ "lora_alpha", fp_alpha_v2, 42 };
+        auto restart_v2 = expected;
+        restart_v2.check_adapter_uid = false;
+        restart_v2.loaded_adapters = &loaded_alpha_v2;
+        restart_v2.loaded_adapter_count = 1;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, restart_v2, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "adapter identity mismatch or not loaded");
+
+        // Restart scenario C: no adapters loaded at all
+        auto restart_none = expected;
+        restart_none.check_adapter_uid = false;
+        restart_none.loaded_adapters = nullptr;
+        restart_none.loaded_adapter_count = 0;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 0, restart_none, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "adapter identity mismatch or not loaded");
+
+        // Restart scenario D: matching adapter "lora_alpha" + fp_alpha reloaded under a NEW live_uid (7) -> rebinds cleanly
+        const squid::SessionAdapterIdentity loaded_alpha_rebound{ "lora_alpha", fp_alpha, 7 };
+        auto restart_ok = expected;
+        restart_ok.check_adapter_uid = false;
+        restart_ok.loaded_adapters = &loaded_alpha_rebound;
+        restart_ok.loaded_adapter_count = 1;
+        uint64_t matched_uid = 0;
+        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 0, restart_ok, kv_bytes, &loaded, &lt, &df, &err, &matched_uid));
+        SQUID_ASSERT(matched_uid == 7);
+        df.close();
     }
 
     // 5. Fail-closed on global_kv_bytes mismatch
@@ -581,8 +638,207 @@ static void test_persistent_session_atomic_and_fail_closed() {
     }
 
     SQUID_ASSERT(squid::remove_session_files(sess_dir, 0));
+
+    // 9. 256-byte model_id (> old 128-byte limit) roundtrip + tail mismatch rejection
+    {
+        std::string long_id = "Inkling-2-Mini.sha256x64m-";
+        while (long_id.size() < 210) long_id += "0123456789abcdef";
+        long_id.resize(210);
+        SQUID_ASSERT(long_id.size() > 128 && long_id.size() < squid::kSessionModelIdBytes);
+
+        squid::SessionManifest m256 = meta;
+        m256.has_adapter = 0;
+        m256.adapter_uid = 0;
+        std::memset(m256.adapter_name, 0, sizeof(m256.adapter_name));
+        std::memset(m256.adapter_fingerprint, 0, sizeof(m256.adapter_fingerprint));
+        std::memset(m256.model_id, 0, sizeof(m256.model_id));
+        std::memcpy(m256.model_id, long_id.data(), long_id.size());
+
+        SQUID_ASSERT(squid::save_session_atomic(ring, sess_dir, 1, m256, tokens.data(), kv_data.data(), ckpt_ptrs, nullptr));
+
+        squid::SessionExpectedMeta exp256 = expected;
+        exp256.model_id = long_id;
+        exp256.check_adapter_uid = false;
+        exp256.loaded_adapters = nullptr;
+        exp256.loaded_adapter_count = 0;
+
+        squid::SessionManifest loaded{};
+        std::vector<int32_t> lt;
+        squid::DirectIoFile df;
+        std::string err;
+        uint64_t matched_uid = 999;
+        SQUID_ASSERT(squid::load_and_verify_session(ring, sess_dir, 1, exp256, kv_bytes, &loaded, &lt, &df, &err, &matched_uid));
+        SQUID_ASSERT(matched_uid == 0);
+        df.close();
+
+        // Mutate the very last char (index 209, well past old 128-byte limit) -> must fail closed
+        std::string mutated_id = long_id;
+        mutated_id.back() = (mutated_id.back() == 'z') ? 'y' : 'z';
+        exp256.model_id = mutated_id;
+        SQUID_ASSERT(!squid::load_and_verify_session(ring, sess_dir, 1, exp256, kv_bytes, &loaded, &lt, &df, &err));
+        SQUID_ASSERT(err == "model_id mismatch");
+
+        SQUID_ASSERT(squid::remove_session_files(sess_dir, 1));
+    }
+
     ring.deinit();
     SQUID_ASSERT(::rmdir(sess_dir) == 0);
+}
+
+static void test_dspark_cap_byte_accounting() {
+    SQUID_ASSERT(squid::dspark_global_kv_cap(262144u) == 262144u);
+    SQUID_ASSERT(squid::dspark_global_kv_cap(524288u) == 524288u);
+    SQUID_ASSERT(squid::dspark_global_kv_cap(524289u) == 65536u);
+    SQUID_ASSERT(squid::dspark_global_kv_cap(1048576u) == 65536u);
+
+    constexpr uint32_t kGlobalVisits = 8u;
+    const uint32_t ds_cap = squid::dspark_global_kv_cap(1048576u);
+    SQUID_ASSERT(ds_cap == 65536u);
+
+    const squid::KVFormat fmts[] = {
+        squid::KVFormat::BF16, squid::KVFormat::FP8, squid::KVFormat::Q4, squid::KVFormat::Q4D4
+    };
+    for (squid::KVFormat fmt : fmts) {
+        // Above 65536 cap: DSpark contribution is capped at 65536 tokens while target global visits use full 100000
+        constexpr uint32_t kLongTokens = 100000u;
+        const auto sz_full = squid::global_kv_bytes_for_tokens(fmt, kLongTokens);
+        const auto sz_ds = squid::global_kv_bytes_for_tokens(fmt, ds_cap);
+        const size_t expected_capped =
+            static_cast<size_t>(kGlobalVisits) * (2 * sz_full.data + 2 * sz_full.scale) +
+            (2 * sz_ds.data + 2 * sz_ds.scale);
+        const size_t got_capped = squid::compute_global_kv_prefix_bytes_for_config(
+            fmt, kLongTokens, kGlobalVisits, true, ds_cap);
+        SQUID_ASSERT(got_capped == expected_capped);
+
+        // Must be strictly smaller than uncapped accounting (the old bug)
+        const size_t buggy_uncapped = static_cast<size_t>(kGlobalVisits + 1) * (2 * sz_full.data + 2 * sz_full.scale);
+        SQUID_ASSERT(got_capped < buggy_uncapped);
+
+        // Below cap: uses full token_count for both target and DSpark
+        constexpr uint32_t kShortTokens = 32768u;
+        const auto sz_short = squid::global_kv_bytes_for_tokens(fmt, kShortTokens);
+        const size_t got_short = squid::compute_global_kv_prefix_bytes_for_config(
+            fmt, kShortTokens, kGlobalVisits, true, ds_cap);
+        SQUID_ASSERT(got_short == static_cast<size_t>(kGlobalVisits + 1) * (2 * sz_short.data + 2 * sz_short.scale));
+    }
+}
+
+static void test_short_write_retry_and_dual_inflight_fallback() {
+    char dir_tmpl[] = "/tmp/squid_dio_edge_XXXXXX";
+    char* tmpdir = ::mkdtemp(dir_tmpl);
+    SQUID_ASSERT(tmpdir != nullptr);
+    const std::string path = std::string(tmpdir) + "/edge.bin";
+
+    // 1. Short-write retry across io_uring + pwrite, O_DIRECT + buffered, and inline SHA-256
+    const size_t payload_sz = 2 * 1024 * 1024 + 13579;
+    std::vector<uint8_t> payload(payload_sz);
+    for (size_t i = 0; i < payload_sz; ++i) {
+        payload[i] = static_cast<uint8_t>((i * 73u + (i >> 9) * 19u + 11u) & 0xffu);
+    }
+    uint8_t ref_sha[32]{};
+    squid::sha256_bytes(payload.data(), payload.size(), ref_sha);
+
+    const uint32_t caps[] = { 16384u, 5000u }; // sector-aligned short write, and unaligned short write (triggers O_DIRECT fallback)
+    for (bool allow_uring : { true, false }) {
+        for (bool try_direct : { true, false }) {
+            for (uint32_t cap : caps) {
+                squid::DirectIoRing ring;
+                SQUID_ASSERT(ring.init(allow_uring));
+                ring.set_test_short_write_cap(cap);
+
+                squid::DirectIoFile wf;
+                SQUID_ASSERT(wf.open(path.c_str(), false, true, try_direct, 0600));
+                squid::Sha256State sha{};
+                sha.init();
+                SQUID_ASSERT(ring.pwrite_exact(wf, payload.data(), payload.size(), 0, &sha));
+                SQUID_ASSERT(wf.fdatasync());
+                wf.close();
+
+                uint8_t got_sha[32]{};
+                sha.finish(got_sha);
+                SQUID_ASSERT(std::memcmp(got_sha, ref_sha, 32) == 0);
+
+                // Verify full readback
+                squid::DirectIoFile rf;
+                SQUID_ASSERT(rf.open(path.c_str(), true, false, try_direct, 0600));
+                SQUID_ASSERT(squid::verify_file_sha256(ring, rf, payload.size(), ref_sha));
+                std::vector<uint8_t> back(payload_sz, 0);
+                SQUID_ASSERT(ring.pread_exact(rf, back.data(), back.size(), 0));
+                SQUID_ASSERT(back == payload);
+                rf.close();
+                ring.deinit();
+            }
+        }
+    }
+
+    // 2. Batched io_uring_enter submission verification on 4 MiB aligned write
+    {
+        squid::DirectIoRing ring;
+        SQUID_ASSERT(ring.init(true));
+        if (ring.iouring_active()) {
+            std::vector<uint8_t> big(4 * 1024 * 1024, 0x5Au);
+            squid::DirectIoFile wf;
+            SQUID_ASSERT(wf.open(path.c_str(), false, true, false, 0600));
+            const uint64_t enters_before = ring.enter_calls();
+            SQUID_ASSERT(ring.pwrite_exact(wf, big.data(), big.size(), 0));
+            const uint64_t enters_after = ring.enter_calls();
+            // 4 chunks submitted in 1 batched enter (vs 4 separate submit enters + drain enters before)
+            SQUID_ASSERT((enters_after - enters_before) <= 4ULL);
+            wf.close();
+        }
+        ring.deinit();
+    }
+
+    // 3. Dual in-flight O_DIRECT fallback: ops[0] triggers fallback_to_buffered() (clearing file.is_o_direct()),
+    //    and ops[1] (which was also submitted under O_DIRECT and returned -EINVAL) must still fall back cleanly!
+    {
+        squid::DirectIoRing ring;
+        SQUID_ASSERT(ring.init(false));
+
+        squid::DirectIoFile wf;
+        SQUID_ASSERT(wf.open(path.c_str(), false, true, false, 0600));
+        SQUID_ASSERT(ring.pwrite_exact(wf, payload.data(), 65536, 0));
+        wf.close();
+
+        squid::DirectIoFile rf;
+        SQUID_ASSERT(rf.open(path.c_str(), true, false, true, 0600));
+
+        squid::DirectIoAsyncRead op0{};
+        op0.slot = 0;
+        op0.aligned_off = 0;
+        op0.aligned_len = 8192;
+        op0.lead = 0;
+        op0.len = 8192;
+        op0.active = true;
+        op0.used_uring = false;
+        op0.was_o_direct = true;
+        op0.sync_res = -EINVAL;
+
+        squid::DirectIoAsyncRead op1{};
+        op1.slot = 1;
+        op1.aligned_off = 8192;
+        op1.aligned_len = 8192;
+        op1.lead = 13;
+        op1.len = 4000;
+        op1.active = true;
+        op1.used_uring = false;
+        op1.was_o_direct = true;
+        op1.sync_res = -EINVAL;
+
+        std::vector<uint8_t> buf0(8192, 0);
+        std::vector<uint8_t> buf1(4000, 0);
+        SQUID_ASSERT(ring.finish_read(rf, op0, buf0.data()));
+        SQUID_ASSERT(!rf.is_o_direct()); // op0 switched file to buffered
+        // Now rf.is_o_direct() is false, but op1.was_o_direct is true -> must still fall back cleanly!
+        SQUID_ASSERT(ring.finish_read(rf, op1, buf1.data()));
+        SQUID_ASSERT(std::memcmp(buf0.data(), payload.data(), 8192) == 0);
+        SQUID_ASSERT(std::memcmp(buf1.data(), payload.data() + 8192 + 13, 4000) == 0);
+        rf.close();
+        ring.deinit();
+    }
+
+    SQUID_ASSERT(::unlink(path.c_str()) == 0);
+    SQUID_ASSERT(::rmdir(tmpdir) == 0);
 }
 
 static uint64_t xorshift64(uint64_t& s) {
@@ -1030,6 +1286,8 @@ int main() {
     test_sha256_vectors();
     test_direct_io_uring_and_fallback();
     test_persistent_session_atomic_and_fail_closed();
+    test_dspark_cap_byte_accounting();
+    test_short_write_retry_and_dual_inflight_fallback();
     test_kv_d4_lattice_quantization();
     test_qbox_fp16_scale_ceil_and_ub_soundness();
     test_qbox_dual_channel_needle_recall();

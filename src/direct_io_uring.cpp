@@ -429,7 +429,9 @@ DirectIoRing::DirectIoRing(DirectIoRing&& other) noexcept
       inflight_(other.inflight_),
       total_reads_(other.total_reads_),
       total_writes_(other.total_writes_),
-      fixed_ops_(other.fixed_ops_) {
+      fixed_ops_(other.fixed_ops_),
+      enter_calls_(other.enter_calls_),
+      test_short_write_cap_(other.test_short_write_cap_) {
     for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
         fixed_slab_[i] = other.fixed_slab_[i];
         slot_completed_[i] = other.slot_completed_[i];
@@ -477,6 +479,8 @@ DirectIoRing& DirectIoRing::operator=(DirectIoRing&& other) noexcept {
         total_reads_ = other.total_reads_;
         total_writes_ = other.total_writes_;
         fixed_ops_ = other.fixed_ops_;
+        enter_calls_ = other.enter_calls_;
+        test_short_write_cap_ = other.test_short_write_cap_;
         for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
             fixed_slab_[i] = other.fixed_slab_[i];
             slot_completed_[i] = other.slot_completed_[i];
@@ -597,7 +601,7 @@ bool DirectIoRing::init(bool allow_iouring) {
     return true;
 }
 
-void DirectIoRing::deinit() {
+void DirectIoRing::reset_ring_to_fallback() {
 #if SQUID_HAS_IO_URING
     if (ring_fd_ >= 0) {
         if (fixed_bufs_registered_) {
@@ -612,8 +616,6 @@ void DirectIoRing::deinit() {
     }
 #endif
     for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
-        std::free(fixed_slab_[i]);
-        fixed_slab_[i] = nullptr;
         slot_completed_[i] = false;
         slot_cqe_res_[i] = 0;
     }
@@ -624,9 +626,17 @@ void DirectIoRing::deinit() {
     sq_head_ = sq_tail_ = sq_ring_mask_ = sq_array_ = nullptr;
     cq_head_ = cq_tail_ = cq_ring_mask_ = nullptr;
     inflight_ = 0;
-    initialized_ = false;
     iouring_active_ = false;
     fixed_bufs_registered_ = false;
+}
+
+void DirectIoRing::deinit() {
+    reset_ring_to_fallback();
+    for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
+        std::free(fixed_slab_[i]);
+        fixed_slab_[i] = nullptr;
+    }
+    initialized_ = false;
 }
 
 bool DirectIoRing::submit_sqe(uint8_t opcode, int fd, void* buf, uint32_t len, uint64_t offset,
@@ -668,6 +678,7 @@ int DirectIoRing::enter_ring(uint32_t to_submit, uint32_t min_complete, unsigned
     if (!iouring_active_) return 0;
     int r = 0;
     do {
+        ++enter_calls_;
         r = sys_io_uring_enter(ring_fd_, to_submit, min_complete, flags);
     } while (r < 0 && errno == EINTR);
     return r;
@@ -709,7 +720,10 @@ bool DirectIoRing::wait_slot(uint32_t slot, int32_t* out_res) {
     if (slot >= kDirectIoFixedSlots) return false;
     while (!slot_completed_[slot]) {
         if (reap_cqes() > 0 && slot_completed_[slot]) break;
-        if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) return false;
+        if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+            reset_ring_to_fallback();
+            return false;
+        }
     }
     *out_res = slot_cqe_res_[slot];
     slot_completed_[slot] = false;
@@ -749,6 +763,7 @@ bool DirectIoRing::begin_read(DirectIoFile& file, uint32_t slot, uint64_t offset
     out_op->lead = lead;
     out_op->len = len;
     out_op->active = true;
+    out_op->was_o_direct = file.is_o_direct();
 
 #if SQUID_HAS_IO_URING
     if (iouring_active_) {
@@ -760,6 +775,8 @@ bool DirectIoRing::begin_read(DirectIoFile& file, uint32_t slot, uint64_t offset
             return false;
         }
         if (enter_ring(1U, 0U, 0U) < 0) {
+            // Avoid leaving a dangling SQE queued in the ring for future operations.
+            reset_ring_to_fallback();
             out_op->active = false;
             return false;
         }
@@ -793,7 +810,8 @@ bool DirectIoRing::finish_read(DirectIoFile& file, DirectIoAsyncRead& op, void* 
         res = op.sync_res;
     }
 
-    if (res < 0 && file.is_o_direct() && is_odirect_unsupported_errno(-res)) {
+    const bool op_o_direct = file.is_o_direct() || op.was_o_direct;
+    if (res < 0 && op_o_direct && is_odirect_unsupported_errno(-res)) {
         file.fallback_to_buffered();
         return pread_buffered_exact(file.fd(), static_cast<uint8_t*>(dst), op.len, op.aligned_off + op.lead, true);
     }
@@ -802,7 +820,7 @@ bool DirectIoRing::finish_read(DirectIoFile& file, DirectIoAsyncRead& op, void* 
     uint32_t got = static_cast<uint32_t>(res);
     const uint32_t need_min = op.lead + op.len;
     while (got < need_min) {
-        if (file.is_o_direct() && (got % kDirectIoSectorSize) != 0) {
+        if ((file.is_o_direct() || op.was_o_direct) && (got % kDirectIoSectorSize) != 0) {
             file.fallback_to_buffered();
             return pread_buffered_exact(file.fd(), static_cast<uint8_t*>(dst), op.len, op.aligned_off + op.lead, true);
         }
@@ -811,7 +829,7 @@ bool DirectIoRing::finish_read(DirectIoFile& file, DirectIoAsyncRead& op, void* 
             r = ::pread(file.fd(), fixed_slab_[op.slot] + got, op.aligned_len - got,
                         static_cast<off_t>(op.aligned_off + got));
         } while (r < 0 && errno == EINTR);
-        if (r < 0 && file.is_o_direct() && is_odirect_unsupported_errno(errno)) {
+        if (r < 0 && (file.is_o_direct() || op.was_o_direct) && is_odirect_unsupported_errno(errno)) {
             file.fallback_to_buffered();
             return pread_buffered_exact(file.fd(), static_cast<uint8_t*>(dst), op.len, op.aligned_off + op.lead, true);
         }
@@ -880,38 +898,78 @@ bool DirectIoRing::pread_exact(DirectIoFile& file, void* dst, size_t len, uint64
     return true;
 }
 
-bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len, uint64_t offset) {
+bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len, uint64_t offset,
+                                Sha256State* out_sha) {
     if (!initialized_ || !file.is_open() || file.is_read_only()) return false;
     if (len == 0) return true;
     if (!src) return false;
 
     const auto* in = static_cast<const uint8_t*>(src);
-
-    // Helper: write a single 4 KiB-aligned buffer already copied into fixed_slab_[slot]
-    auto write_aligned_slab = [&](uint32_t slot, uint64_t aligned_off, uint32_t aligned_len) -> int32_t {
-#if SQUID_HAS_IO_URING
-        if (iouring_active_) {
-            slot_completed_[slot] = false;
-            const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
-            const int fslot = fixed_bufs_registered_ ? static_cast<int>(slot) : -1;
-            if (!submit_sqe(op, file.fd(), fixed_slab_[slot], aligned_len, aligned_off, slot, fslot)) return -EIO;
-            if (enter_ring(1U, 1U, IORING_ENTER_GETEVENTS) < 0) return -errno;
-            int32_t res = 0;
-            if (!wait_slot(slot, &res)) return -EIO;
-            ++total_writes_;
-            if (fixed_bufs_registered_) ++fixed_ops_;
-            return res;
+    size_t hashed = 0;
+    auto hash_up_to = [&](size_t pos) {
+        if (out_sha && pos > hashed) {
+            out_sha->update(in + hashed, pos - hashed);
+            hashed = pos;
         }
-#endif
-        ssize_t w = 0;
-        do {
-            w = ::pwrite(file.fd(), fixed_slab_[slot], aligned_len, static_cast<off_t>(aligned_off));
-        } while (w < 0 && errno == EINTR);
-        ++total_writes_;
-        return (w < 0) ? -errno : static_cast<int32_t>(w);
     };
 
-    // Helper: RMW a single partial 4 KiB sector under O_DIRECT
+    // Helper: write a single 4 KiB-aligned buffer already copied into fixed_slab_[slot],
+    // retrying positive short writes on both io_uring and pwrite paths.
+    auto write_aligned_slab_exact = [&](uint32_t slot, uint64_t aligned_off, uint32_t aligned_len,
+                                        bool* out_need_fallback) -> bool {
+        if (out_need_fallback) *out_need_fallback = false;
+        uint32_t written = 0;
+        while (written < aligned_len) {
+            uint32_t step = aligned_len - written;
+            if (test_short_write_cap_ > 0 && step > test_short_write_cap_) {
+                step = test_short_write_cap_;
+            }
+            int32_t res = 0;
+#if SQUID_HAS_IO_URING
+            if (iouring_active_) {
+                slot_completed_[slot] = false;
+                const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
+                const int fslot = fixed_bufs_registered_ ? static_cast<int>(slot) : -1;
+                if (!submit_sqe(op, file.fd(), fixed_slab_[slot] + written, step, aligned_off + written, slot, fslot)) {
+                    reset_ring_to_fallback();
+                    return false;
+                }
+                if (enter_ring(1U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+                    reset_ring_to_fallback();
+                    return false;
+                }
+                if (!wait_slot(slot, &res)) return false;
+                ++total_writes_;
+                if (fixed_bufs_registered_) ++fixed_ops_;
+            } else
+#endif
+            {
+                ssize_t w = 0;
+                do {
+                    w = ::pwrite(file.fd(), fixed_slab_[slot] + written, step,
+                                 static_cast<off_t>(aligned_off + written));
+                } while (w < 0 && errno == EINTR);
+                ++total_writes_;
+                res = (w < 0) ? -errno : static_cast<int32_t>(w);
+            }
+
+            if (res < 0) {
+                if (file.is_o_direct() && is_odirect_unsupported_errno(-res)) {
+                    if (out_need_fallback) *out_need_fallback = true;
+                }
+                return false;
+            }
+            if (res == 0) return false;
+            written += static_cast<uint32_t>(res);
+            if (written < aligned_len && file.is_o_direct() && (written % kDirectIoSectorSize) != 0) {
+                if (out_need_fallback) *out_need_fallback = true;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Helper: RMW a single partial 4 KiB sector under O_DIRECT.
     // Uses slot 2 so pread_exact (which uses slots 0..1) never aliases the destination slab.
     auto write_partial_sector = [&](uint64_t sec_off, uint32_t lead, const uint8_t* data, uint32_t nbytes) -> bool {
         constexpr uint32_t kRmwSlot = 2U;
@@ -928,14 +986,16 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             }
         }
         std::memcpy(slab + lead, data, nbytes);
-        const int32_t res = write_aligned_slab(kRmwSlot, sec_off, static_cast<uint32_t>(kDirectIoSectorSize));
-        if (res < 0 && is_odirect_unsupported_errno(-res)) {
-            file.fallback_to_buffered();
-            if (!pwrite_buffered_exact(file.fd(), data, nbytes, sec_off + lead, true)) return false;
-            file.set_logical_size(std::max(file.logical_size(), sec_off + lead + nbytes));
-            return true;
+        bool need_fallback = false;
+        if (!write_aligned_slab_exact(kRmwSlot, sec_off, static_cast<uint32_t>(kDirectIoSectorSize), &need_fallback)) {
+            if (need_fallback) {
+                file.fallback_to_buffered();
+                if (!pwrite_buffered_exact(file.fd(), data, nbytes, sec_off + lead, true)) return false;
+                file.set_logical_size(std::max(file.logical_size(), sec_off + lead + nbytes));
+                return true;
+            }
+            return false;
         }
-        if (res != static_cast<int32_t>(kDirectIoSectorSize)) return false;
         file.set_logical_size(std::max(file.logical_size(), sec_off + lead + nbytes));
         return true;
     };
@@ -948,11 +1008,20 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             bool busy[kDirectIoFixedSlots]{};
             uint32_t expect_len[kDirectIoFixedSlots]{};
             uint64_t chunk_off[kDirectIoFixedSlots]{};
+            uint32_t pending_submit = 0;
             bool io_err = false;
 
-            auto drain_one = [&]() -> bool {
-                if (reap_cqes() == 0) {
+            auto drain_one = [&](uint32_t to_submit) -> bool {
+                if (to_submit > 0) {
+                    if (enter_ring(to_submit, 1U, IORING_ENTER_GETEVENTS) < 0) {
+                        reset_ring_to_fallback();
+                        io_err = true;
+                        return false;
+                    }
+                    (void)reap_cqes();
+                } else if (reap_cqes() == 0) {
                     if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+                        reset_ring_to_fallback();
                         io_err = true;
                         return false;
                     }
@@ -962,8 +1031,18 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                     if (busy[s] && slot_completed_[s]) {
                         slot_completed_[s] = false;
                         busy[s] = false;
-                        if (slot_cqe_res_[s] != static_cast<int32_t>(expect_len[s])) {
+                        const int32_t res = slot_cqe_res_[s];
+                        if (res <= 0) {
                             io_err = true;
+                        } else if (static_cast<uint32_t>(res) < expect_len[s]) {
+                            const uint32_t got = static_cast<uint32_t>(res);
+                            if (!pwrite_buffered_exact(file.fd(), fixed_slab_[s] + got,
+                                                       expect_len[s] - got, chunk_off[s] + got, false)) {
+                                io_err = true;
+                            } else {
+                                (void)::posix_fadvise(file.fd(), static_cast<off_t>(chunk_off[s]),
+                                                      static_cast<off_t>(expect_len[s]), POSIX_FADV_DONTNEED);
+                            }
                         } else {
                             (void)::posix_fadvise(file.fd(), static_cast<off_t>(chunk_off[s]),
                                                   static_cast<off_t>(expect_len[s]), POSIX_FADV_DONTNEED);
@@ -974,46 +1053,54 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             };
 
             while (done < len && !io_err) {
-                int free_slot = -1;
-                for (uint32_t s = 0; s < kDirectIoFixedSlots; ++s) {
-                    if (!busy[s]) { free_slot = static_cast<int>(s); break; }
+                for (uint32_t s = 0; s < kDirectIoFixedSlots && done < len && !io_err; ++s) {
+                    if (busy[s]) continue;
+                    const uint32_t n = static_cast<uint32_t>(std::min(len - done, kDirectIoFixedChunkBytes));
+                    std::memcpy(fixed_slab_[s], in + done, n);
+                    hash_up_to(done + n);
+                    slot_completed_[s] = false;
+                    const uint32_t req_n = (test_short_write_cap_ > 0 && n > test_short_write_cap_)
+                                               ? test_short_write_cap_ : n;
+                    const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
+                    const int fslot = fixed_bufs_registered_ ? static_cast<int>(s) : -1;
+                    if (!submit_sqe(op, file.fd(), fixed_slab_[s], req_n, offset + done,
+                                    static_cast<uint64_t>(s), fslot)) {
+                        reset_ring_to_fallback();
+                        io_err = true;
+                        break;
+                    }
+                    busy[s] = true;
+                    expect_len[s] = n;
+                    chunk_off[s] = offset + done;
+                    ++pending_submit;
+                    ++total_writes_;
+                    if (fixed_bufs_registered_) ++fixed_ops_;
+                    done += n;
                 }
-                if (free_slot < 0) {
-                    if (!drain_one()) break;
-                    continue;
-                }
-                const uint32_t n = static_cast<uint32_t>(std::min(len - done, kDirectIoFixedChunkBytes));
-                std::memcpy(fixed_slab_[free_slot], in + done, n);
-                slot_completed_[free_slot] = false;
-                const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
-                const int fslot = fixed_bufs_registered_ ? free_slot : -1;
-                if (!submit_sqe(op, file.fd(), fixed_slab_[free_slot], n, offset + done,
-                                static_cast<uint64_t>(free_slot), fslot)) {
-                    io_err = true;
-                    break;
-                }
-                if (enter_ring(1U, 0U, 0U) < 0) {
-                    io_err = true;
-                    break;
-                }
-                busy[free_slot] = true;
-                expect_len[free_slot] = n;
-                chunk_off[free_slot] = offset + done;
-                ++total_writes_;
-                if (fixed_bufs_registered_) ++fixed_ops_;
-                done += n;
+                if (io_err) break;
+                const uint32_t sub = pending_submit;
+                pending_submit = 0;
+                if (!drain_one(sub)) break;
             }
-            while (busy[0] || busy[1] || busy[2] || busy[3]) {
-                if (!drain_one()) break;
+            while (iouring_active_ && (busy[0] || busy[1] || busy[2] || busy[3])) {
+                const uint32_t sub = pending_submit;
+                pending_submit = 0;
+                if (!drain_one(sub)) break;
             }
             if (io_err) return false;
+            hash_up_to(len);
             file.set_logical_size(std::max(file.logical_size(), offset + len));
             return true;
         }
 #endif
-        if (!pwrite_buffered_exact(file.fd(), in, len, offset, true)) return false;
+        while (done < len) {
+            const size_t n = std::min(len - done, kDirectIoFixedChunkBytes);
+            hash_up_to(done + n);
+            if (!pwrite_buffered_exact(file.fd(), in + done, n, offset + done, true)) return false;
+            done += n;
+            ++total_writes_;
+        }
         file.set_logical_size(std::max(file.logical_size(), offset + len));
-        ++total_writes_;
         return true;
     }
 
@@ -1023,9 +1110,11 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
     const uint32_t lead = static_cast<uint32_t>(offset & (kDirectIoSectorSize - 1));
     if (lead != 0) {
         const uint32_t n = static_cast<uint32_t>(std::min<size_t>(len, kDirectIoSectorSize - lead));
+        hash_up_to(n);
         if (!write_partial_sector(align_down_sector(offset), lead, in, n)) return false;
         done += n;
         if (!file.is_o_direct() && done < len) {
+            hash_up_to(len);
             if (!pwrite_buffered_exact(file.fd(), in + done, len - done, offset + done, true)) return false;
             file.set_logical_size(std::max(file.logical_size(), offset + len));
             return true;
@@ -1040,12 +1129,22 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
         if (iouring_active_) {
             bool busy[kDirectIoFixedSlots]{};
             uint32_t expect_len[kDirectIoFixedSlots]{};
+            uint64_t chunk_off[kDirectIoFixedSlots]{};
+            uint32_t pending_submit = 0;
             bool fallback_needed = false;
             bool io_err = false;
 
-            auto drain_one = [&]() -> bool {
-                if (reap_cqes() == 0) {
+            auto drain_one = [&](uint32_t to_submit) -> bool {
+                if (to_submit > 0) {
+                    if (enter_ring(to_submit, 1U, IORING_ENTER_GETEVENTS) < 0) {
+                        reset_ring_to_fallback();
+                        io_err = true;
+                        return false;
+                    }
+                    (void)reap_cqes();
+                } else if (reap_cqes() == 0) {
                     if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
+                        reset_ring_to_fallback();
                         io_err = true;
                         return false;
                     }
@@ -1055,10 +1154,37 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                     if (busy[s] && slot_completed_[s]) {
                         slot_completed_[s] = false;
                         busy[s] = false;
-                        if (slot_cqe_res_[s] < 0 && is_odirect_unsupported_errno(-slot_cqe_res_[s])) {
+                        const int32_t res = slot_cqe_res_[s];
+                        if (res < 0 && is_odirect_unsupported_errno(-res)) {
                             fallback_needed = true;
-                        } else if (slot_cqe_res_[s] != static_cast<int32_t>(expect_len[s])) {
+                        } else if (res <= 0) {
                             io_err = true;
+                        } else if (static_cast<uint32_t>(res) < expect_len[s]) {
+                            uint32_t got = static_cast<uint32_t>(res);
+                            while (got < expect_len[s]) {
+                                if ((got % kDirectIoSectorSize) != 0) {
+                                    fallback_needed = true;
+                                    break;
+                                }
+                                uint32_t step = expect_len[s] - got;
+                                if (test_short_write_cap_ > 0 && step > test_short_write_cap_) {
+                                    step = test_short_write_cap_;
+                                }
+                                ssize_t w = 0;
+                                do {
+                                    w = ::pwrite(file.fd(), fixed_slab_[s] + got, step,
+                                                 static_cast<off_t>(chunk_off[s] + got));
+                                } while (w < 0 && errno == EINTR);
+                                if (w < 0 && is_odirect_unsupported_errno(errno)) {
+                                    fallback_needed = true;
+                                    break;
+                                }
+                                if (w <= 0) {
+                                    io_err = true;
+                                    break;
+                                }
+                                got += static_cast<uint32_t>(w);
+                            }
                         }
                     }
                 }
@@ -1066,39 +1192,43 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             };
 
             while (adone < aligned_rem && !fallback_needed && !io_err) {
-                int free_slot = -1;
-                for (uint32_t s = 0; s < kDirectIoFixedSlots; ++s) {
-                    if (!busy[s]) { free_slot = static_cast<int>(s); break; }
+                for (uint32_t s = 0; s < kDirectIoFixedSlots && adone < aligned_rem && !fallback_needed && !io_err; ++s) {
+                    if (busy[s]) continue;
+                    const uint32_t n = static_cast<uint32_t>(std::min(aligned_rem - adone, kDirectIoFixedChunkBytes));
+                    std::memcpy(fixed_slab_[s], in + done + adone, n);
+                    hash_up_to(done + adone + n);
+                    slot_completed_[s] = false;
+                    const uint32_t req_n = (test_short_write_cap_ > 0 && n > test_short_write_cap_)
+                                               ? test_short_write_cap_ : n;
+                    const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
+                    const int fslot = fixed_bufs_registered_ ? static_cast<int>(s) : -1;
+                    if (!submit_sqe(op, file.fd(), fixed_slab_[s], req_n, offset + done + adone,
+                                    static_cast<uint64_t>(s), fslot)) {
+                        reset_ring_to_fallback();
+                        io_err = true;
+                        break;
+                    }
+                    busy[s] = true;
+                    expect_len[s] = n;
+                    chunk_off[s] = offset + done + adone;
+                    ++pending_submit;
+                    ++total_writes_;
+                    if (fixed_bufs_registered_) ++fixed_ops_;
+                    adone += n;
                 }
-                if (free_slot < 0) {
-                    if (!drain_one()) break;
-                    continue;
-                }
-                const uint32_t n = static_cast<uint32_t>(std::min(aligned_rem - adone, kDirectIoFixedChunkBytes));
-                std::memcpy(fixed_slab_[free_slot], in + done + adone, n);
-                slot_completed_[free_slot] = false;
-                const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
-                const int fslot = fixed_bufs_registered_ ? free_slot : -1;
-                if (!submit_sqe(op, file.fd(), fixed_slab_[free_slot], n, offset + done + adone,
-                                static_cast<uint64_t>(free_slot), fslot)) {
-                    io_err = true;
-                    break;
-                }
-                if (enter_ring(1U, 0U, 0U) < 0) {
-                    io_err = true;
-                    break;
-                }
-                busy[free_slot] = true;
-                expect_len[free_slot] = n;
-                ++total_writes_;
-                if (fixed_bufs_registered_) ++fixed_ops_;
-                adone += n;
+                if (io_err) break;
+                const uint32_t sub = pending_submit;
+                pending_submit = 0;
+                if (!drain_one(sub)) break;
             }
-            while (busy[0] || busy[1] || busy[2] || busy[3]) {
-                if (!drain_one()) break;
+            while (iouring_active_ && (busy[0] || busy[1] || busy[2] || busy[3])) {
+                const uint32_t sub = pending_submit;
+                pending_submit = 0;
+                if (!drain_one(sub)) break;
             }
             if (fallback_needed) {
                 file.fallback_to_buffered();
+                hash_up_to(len);
                 if (!pwrite_buffered_exact(file.fd(), in + done, len - done, offset + done, true)) return false;
                 file.set_logical_size(std::max(file.logical_size(), offset + len));
                 return true;
@@ -1112,15 +1242,19 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             while (adone < aligned_rem) {
                 const uint32_t n = static_cast<uint32_t>(std::min(aligned_rem - adone, kDirectIoFixedChunkBytes));
                 std::memcpy(fixed_slab_[0], in + done + adone, n);
-                const int32_t res = write_aligned_slab(0, offset + done + adone, n);
-                if (res < 0 && is_odirect_unsupported_errno(-res)) {
-                    file.fallback_to_buffered();
-                    if (!pwrite_buffered_exact(file.fd(), in + done + adone, len - (done + adone),
-                                               offset + done + adone, true)) return false;
-                    file.set_logical_size(std::max(file.logical_size(), offset + len));
-                    return true;
+                hash_up_to(done + adone + n);
+                bool need_fallback = false;
+                if (!write_aligned_slab_exact(0, offset + done + adone, n, &need_fallback)) {
+                    if (need_fallback) {
+                        file.fallback_to_buffered();
+                        hash_up_to(len);
+                        if (!pwrite_buffered_exact(file.fd(), in + done + adone, len - (done + adone),
+                                                   offset + done + adone, true)) return false;
+                        file.set_logical_size(std::max(file.logical_size(), offset + len));
+                        return true;
+                    }
+                    return false;
                 }
-                if (res != static_cast<int32_t>(n)) return false;
                 adone += n;
             }
             done += aligned_rem;
@@ -1131,6 +1265,7 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
     // 3. Trailing partial sector (< 4 KiB)
     if (done < len) {
         const uint32_t rem = static_cast<uint32_t>(len - done);
+        hash_up_to(len);
         if (!write_partial_sector(offset + done, 0, in + done, rem)) return false;
         done += rem;
     }
@@ -1169,13 +1304,33 @@ bool verify_file_sha256(DirectIoRing& ring, DirectIoFile& file, uint64_t expecte
     if (!file.is_open() || file.logical_size() != expected_bytes) return false;
     Sha256State sha;
     sha.init();
-    std::vector<uint8_t> buf(kDirectIoFixedChunkBytes);
-    uint64_t off = 0;
-    while (off < expected_bytes) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(expected_bytes - off, buf.size()));
-        if (!ring.pread_exact(file, buf.data(), n, off)) return false;
-        sha.update(buf.data(), n);
-        off += n;
+    if (expected_bytes > 0) {
+        // Double-buffered async reads directly into fixed_slab_[0..1] (offset is always 1 MiB-aligned,
+        // so op.lead == 0 -> zero memmove and zero heap buffer, overlapping read N+1 with SHA-256 of N).
+        DirectIoAsyncRead ops[2]{};
+        uint64_t off = 0;
+        uint32_t c0 = static_cast<uint32_t>(std::min<uint64_t>(expected_bytes, kDirectIoFixedChunkBytes));
+        if (!ring.begin_read(file, 0U, 0ULL, c0, &ops[0])) return false;
+        off += c0;
+        uint32_t cur = 0U;
+        while (ops[cur].active) {
+            const uint32_t nxt = cur ^ 1U;
+            if (off < expected_bytes) {
+                const uint32_t cn = static_cast<uint32_t>(std::min<uint64_t>(expected_bytes - off, kDirectIoFixedChunkBytes));
+                if (!ring.begin_read(file, nxt, off, cn, &ops[nxt])) {
+                    (void)ring.finish_read(file, ops[cur], ring.fixed_slab(cur));
+                    return false;
+                }
+                off += cn;
+            }
+            const uint32_t clen = ops[cur].len;
+            if (!ring.finish_read(file, ops[cur], ring.fixed_slab(cur))) {
+                if (ops[nxt].active) (void)ring.finish_read(file, ops[nxt], ring.fixed_slab(nxt));
+                return false;
+            }
+            sha.update(ring.fixed_slab(cur), clen);
+            cur = nxt;
+        }
     }
     uint8_t got[32]{};
     sha.finish(got);
@@ -1203,19 +1358,19 @@ bool save_session_atomic(
     std::snprintf(tmp_data, sizeof(tmp_data), "%s/.session_%u.data.tmp.%lu", session_dir, slot, pid);
     std::snprintf(tmp_manifest, sizeof(tmp_manifest), "%s/.session_%u.manifest.tmp.%lu", session_dir, slot, pid);
 
-    // 1. Write data payload (global_kv + valid checkpoints) atomically via DirectIoFile + DirectIoRing
+    // 1. Write data payload (global_kv + valid checkpoints) atomically via DirectIoFile + DirectIoRing,
+    //    hashing chunks inline during pwrite_exact (single DRAM pass).
     DirectIoFile df;
     if (!df.open(tmp_data, false, true, true, 0600)) return false;
 
     Sha256State data_sha;
     data_sha.init();
     uint64_t off = 0;
-    if (!ring.pwrite_exact(df, global_kv, static_cast<size_t>(meta_in.global_kv_bytes), off)) {
+    if (!ring.pwrite_exact(df, global_kv, static_cast<size_t>(meta_in.global_kv_bytes), off, &data_sha)) {
         df.close();
         (void)::unlink(tmp_data);
         return false;
     }
-    data_sha.update(global_kv, static_cast<size_t>(meta_in.global_kv_bytes));
     off += meta_in.global_kv_bytes;
 
     for (size_t c = 0; c < kSessionCheckpointSlots; ++c) {
@@ -1225,12 +1380,11 @@ bool save_session_atomic(
             (void)::unlink(tmp_data);
             return false;
         }
-        if (!ring.pwrite_exact(df, ckpt_ptrs[c], static_cast<size_t>(meta_in.local_state_bytes), off)) {
+        if (!ring.pwrite_exact(df, ckpt_ptrs[c], static_cast<size_t>(meta_in.local_state_bytes), off, &data_sha)) {
             df.close();
             (void)::unlink(tmp_data);
             return false;
         }
-        data_sha.update(ckpt_ptrs[c], static_cast<size_t>(meta_in.local_state_bytes));
         off += meta_in.local_state_bytes;
     }
 
@@ -1270,7 +1424,7 @@ bool save_session_atomic(
         return false;
     }
 
-    // 4. Atomic rename data first, then manifest, then fsync directory
+    // 4. Atomic rename data first, then manifest, then fsync directory (checked)
     if (::rename(tmp_data, data_path) != 0) {
         (void)::unlink(tmp_manifest);
         (void)::unlink(tmp_data);
@@ -1280,7 +1434,9 @@ bool save_session_atomic(
         (void)::unlink(tmp_manifest);
         return false;
     }
-    (void)fsync_directory(session_dir);
+    if (!fsync_directory(session_dir)) {
+        return false;
+    }
     return true;
 }
 
@@ -1293,7 +1449,8 @@ bool load_and_verify_session(
     SessionManifest* out_manifest,
     std::vector<int32_t>* out_tokens,
     DirectIoFile* out_data_file,
-    std::string* out_err) {
+    std::string* out_err,
+    uint64_t* out_matched_adapter_uid) {
     auto fail = [&](const char* reason) -> bool {
         if (out_err) *out_err = reason;
         return false;
@@ -1368,19 +1525,58 @@ bool load_and_verify_session(
     if (m.local_state_bytes != expected.local_state_bytes) {
         return fail("local_state_bytes mismatch");
     }
-    if (!expected.model_id.empty()) {
-        // Ensure null termination within fixed array
+    if (expected.model_id.empty()) {
+        return fail("expected model_id is empty");
+    }
+    {
+        // Ensure null termination within fixed array and non-empty exact match
         const size_t mlen = ::strnlen(m.model_id, kSessionModelIdBytes);
-        if (std::string_view(m.model_id, mlen) != expected.model_id) {
+        if (mlen == 0 || mlen == kSessionModelIdBytes ||
+            std::string_view(m.model_id, mlen) != expected.model_id) {
             return fail("model_id mismatch");
         }
     }
-    if (expected.check_adapter_uid && m.adapter_uid != expected.expected_adapter_uid) {
-        return fail("adapter_uid mismatch");
+
+    // Verify LoRA adapter identity (fail-closed across restarts: never trust process-local adapter_uid)
+    uint64_t matched_uid = 0;
+    if (m.has_adapter != 0) {
+        if (!expected.allow_nonzero_adapter) {
+            return fail("nonzero adapter when LoRA is disabled");
+        }
+        const size_t alen = ::strnlen(m.adapter_name, kSessionAdapterNameBytes);
+        bool fp_nonzero = false;
+        for (size_t i = 0; i < 32; ++i) {
+            if (m.adapter_fingerprint[i] != 0) { fp_nonzero = true; break; }
+        }
+        if (alen == 0 || alen == kSessionAdapterNameBytes || !fp_nonzero) {
+            return fail("missing adapter identity in manifest");
+        }
+        const std::string_view m_aname(m.adapter_name, alen);
+        bool found = false;
+        for (size_t i = 0; i < expected.loaded_adapter_count; ++i) {
+            const SessionAdapterIdentity& cand = expected.loaded_adapters[i];
+            if (cand.fingerprint && cand.name == m_aname &&
+                std::memcmp(cand.fingerprint, m.adapter_fingerprint, 32) == 0) {
+                matched_uid = cand.live_uid;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return fail("adapter identity mismatch or not loaded");
+        }
+        if (expected.check_adapter_uid && matched_uid != expected.expected_adapter_uid) {
+            return fail("adapter_uid mismatch");
+        }
+    } else {
+        if (m.adapter_uid != 0) {
+            return fail("inconsistent adapter metadata");
+        }
+        if (expected.check_adapter_uid && expected.expected_adapter_uid != 0) {
+            return fail("adapter_uid mismatch");
+        }
     }
-    if (!expected.allow_nonzero_adapter && m.adapter_uid != 0) {
-        return fail("nonzero adapter_uid when LoRA is disabled");
-    }
+
     if (expected_global_kv_bytes > 0 && m.global_kv_bytes != expected_global_kv_bytes) {
         return fail("global_kv_bytes mismatch");
     }
@@ -1411,6 +1607,7 @@ bool load_and_verify_session(
     *out_manifest = m;
     *out_tokens = std::move(tokens);
     *out_data_file = std::move(df);
+    if (out_matched_adapter_uid) *out_matched_adapter_uid = matched_uid;
     return true;
 }
 

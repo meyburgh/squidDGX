@@ -261,6 +261,40 @@ struct LocalStateCheckpoint {
     uint8_t* data = nullptr;
 };
 
+struct GlobalKVBytes {
+    size_t data;
+    size_t scale;
+};
+
+inline GlobalKVBytes global_kv_bytes_for_tokens(KVFormat fmt, uint32_t token_count) {
+    const size_t tc = token_count;
+    switch (fmt) {
+        case KVFormat::BF16: return {tc * KV_DIM * 2, 0};
+        case KVFormat::FP8:  return {tc * KV_DIM, tc * NUM_KV_HEADS * 2};
+        case KVFormat::Q4:
+        case KVFormat::Q4D4: return {tc * (KV_DIM / 2), tc * KV_Q4_SCALES_PER_TOK * 2};
+    }
+    SQUID_ASSERT(false);
+    return {0, 0};
+}
+
+inline uint32_t dspark_global_kv_cap(uint32_t context_tokens_max) {
+    return (context_tokens_max > 524288u) ? 65536u : context_tokens_max;
+}
+
+inline size_t compute_global_kv_prefix_bytes_for_config(
+    KVFormat fmt, uint32_t token_count, uint32_t num_global_visits,
+    bool has_dspark, uint32_t ds_global_kv_cap) {
+    const GlobalKVBytes sz = global_kv_bytes_for_tokens(fmt, token_count);
+    size_t total = static_cast<size_t>(num_global_visits) * (2 * sz.data + 2 * sz.scale);
+    if (has_dspark) {
+        const uint32_t ds_tokens = std::min(token_count, ds_global_kv_cap);
+        const GlobalKVBytes dsz = global_kv_bytes_for_tokens(fmt, ds_tokens);
+        total += 2 * dsz.data + 2 * dsz.scale;
+    }
+    return total;
+}
+
 // A conversation's prefix state parked while another conversation uses the GPU:
 // its tokens, the global-layer KV for those tokens, and its local-state checkpoints.
 // Starts in host RAM and spills to an unlinked temp file after PARK_DISK_SPILL_NS.
@@ -269,6 +303,8 @@ struct ParkedSession {
     bool use_mtp = false;
     bool on_disk = false;
     uint64_t adapter_uid = 0;   // LoRA adapter the KV was computed under (0 = base model)
+    std::string adapter_name;
+    uint8_t adapter_fingerprint[32]{};
     uint64_t last_used = 0;
     uint64_t parked_ns = 0;     // monotonic timestamp when parked or last restored
     uint32_t len = 0;
@@ -286,7 +322,7 @@ struct ParkedSession {
 constexpr uint32_t PARKED_SESSIONS_MAX = 8;
 constexpr uint32_t PARK_MIN_TOKENS = 1024;   // shorter conversations are cheap to re-prefill
 constexpr uint64_t PARK_DISK_SPILL_NS = 10ULL * 60ULL * 1000000000ULL; // 10 minutes
-constexpr size_t PARK_STAGE_BYTES = 16ULL * 1024ULL * 1024ULL;         // 16 MiB reusable pinned staging buffer
+constexpr size_t PARK_STAGE_BYTES = 2ULL * kDirectIoFixedChunkBytes;   // 2 MiB reusable pinned ping-pong buffer (2 x 1 MiB)
 
 struct PrefixCache {
     bool enabled = false;
@@ -298,6 +334,8 @@ struct PrefixCache {
     uint32_t session_len = 0;
     bool session_use_mtp = false;
     uint64_t session_adapter_uid = 0; // LoRA adapter the live session's KV was computed under
+    std::string session_adapter_name;
+    uint8_t session_adapter_fingerprint[32]{};
     int32_t gpu_live_at_pos = -1;
     LocalStateCheckpoint checkpoints[PREFIX_CHECKPOINT_COUNT]{};
     uint8_t* side_shield_buf = nullptr;
@@ -327,6 +365,7 @@ struct LoraAdapterSlot {
     std::string name;
     std::string path;
     uint64_t uid = 0;     // unique per load, keys KV reuse
+    uint8_t fingerprint[32]{}; // SHA-256 of adapter weights + config (persists across restarts)
     int rank = 0;
     float alpha = 0.0f;
     float scale = 0.0f;
@@ -547,6 +586,7 @@ struct Engine {
     // Selects the adapter for a batch slot (stream-ordered H2D before the next forward).
     void set_slot_adapter(int slot, int adapter);
     uint64_t active_adapter_uid(int slot) const;
+    void active_adapter_info(int slot, uint64_t* out_uid, std::string* out_name, uint8_t out_fp[32]) const;
     bool slot_uses_lora(int slot) const { return lora_max > 0 && h_slot_adapter[slot] >= 0; }
     // Swaps in the graph set whose target forwards include LoRA (true) or not (false).
     void select_graph_variant(bool lora);

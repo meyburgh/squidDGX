@@ -273,6 +273,19 @@ void launch_relative_attention_gated_batched(
     int qbox_topk = 0,
     int qbox_sel_stride = 0);
 
+// Rebuild QBox per-page summaries for logical token range [start_pos .. start_pos + token_count)
+// on one global KV visit (used after parked-session and side-shield restore).
+void launch_qbox_build_prefill_pages(
+    const void* k_cache,
+    const __half* k_scale,
+    KVFormat kv_fmt,
+    int kv_cap,
+    int start_pos,
+    int token_count,
+    const int32_t* page_table,
+    KVPageBox* qbox_pages,
+    cudaStream_t stream);
+
 // 64-block parallel half-warp NVFP4 MoE Router + Fused Top-8 & ExpertGroups + Free moe_down zeroing!
 void launch_route_topk_nvfp4(
     const __half* m_h,            // [B, HIDDEN]

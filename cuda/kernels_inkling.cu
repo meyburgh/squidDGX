@@ -495,6 +495,25 @@ qbox_update_completed_pages_kernel(
     qbox_build_one_page_128<KV_FMT>(k_cache, k_scale, phys_page, kvh, KV_PAGE_SIZE, qbox_pages);
 }
 
+template <int KV_FMT>
+__global__ void __launch_bounds__(128)
+qbox_build_prefill_pages_range_kernel(
+    const void* __restrict__ k_cache,
+    const __half* __restrict__ k_scale,
+    int kv_cap,
+    int first_lp,
+    int end_pos,
+    const int32_t* __restrict__ page_table,
+    KVPageBox* __restrict__ qbox_pages) {
+    const int kvh = blockIdx.x;
+    const int lp = first_lp + blockIdx.y;
+    const int pg_start = lp << KV_PAGE_SHIFT;
+    const int n_toks = min(KV_PAGE_SIZE, end_pos - pg_start);
+    if (n_toks <= 0) return;
+    const int phys_page = kv_phys_slot(page_table, pg_start, kv_cap) >> KV_PAGE_SHIFT;
+    qbox_build_one_page_128<KV_FMT>(k_cache, k_scale, phys_page, kvh, n_toks, qbox_pages);
+}
+
 template <int Q_CNT_MAX>
 __device__ __forceinline__ void qbox_select_bulk_pages_impl(
     const float* __restrict__ qrgs,
@@ -524,7 +543,14 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
     }
 
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
-    __shared__ float s_q[Q_CNT_MAX][HEAD_DIM];
+    // Reuse query SMEM for QBoxSelectScratch during the tid==0 selection phase -> 0 B local-memory stack frame!
+    __shared__ union {
+        struct {
+            float q[Q_CNT_MAX][HEAD_DIM];
+            float q_l2[Q_CNT_MAX];
+        } q;
+        QBoxSelectScratch sel;
+    } s_work;
     __shared__ float s_ub[MAX_KV_PAGES];
     __shared__ float s_mid[MAX_KV_PAGES];
 
@@ -535,19 +561,29 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
         const int gqa = qi % GQA_RATIO;
         const int b = b_off + (qi / GQA_RATIO);
         const int h = kvh * GQA_RATIO + gqa;
-        s_q[qi][d] = qrgs[(size_t)b * QRGS_STRIDE + h * HEAD_DIM + d] * INV_SQRT_HEAD_DIM;
+        s_work.q.q[qi][d] = qrgs[(size_t)b * QRGS_STRIDE + h * HEAD_DIM + d] * INV_SQRT_HEAD_DIM;
+    }
+    __syncthreads();
+
+    // Hoist ||q||_2 into SMEM once per query head (not per page!)
+    if (tid < q_cnt) {
+        s_work.q.q_l2[tid] = qbox_query_l2(s_work.q.q[tid]);
     }
     __syncthreads();
 
     const int kv_pages_cap = max(1, kv_cap >> KV_PAGE_SHIFT);
     for (int p = tid; p < num_bulk_pages; p += 256) {
         const int phys_page = pt ? pt[p] : (p % kv_pages_cap);
-        const KVPageBox box = qbox_pages[(size_t)phys_page * NUM_KV_HEADS + kvh];
+        const KVPageBox* box = qbox_pages + (size_t)phys_page * NUM_KV_HEADS + kvh;
+        const float scale_f32 = fp16_bits_to_f32(box->scale_bits);
+        const float k_l2 = qbox_box_k_l2(box);
+        const float c_d_s_k_l2 = QBOX_CAUCHY_C_D * (scale_f32 * k_l2);
         float best_ub = -1e30f;
         float best_mid = -1e30f;
         for (int qi = 0; qi < q_cnt; ++qi) {
             float ub_v = 0.0f, mid_v = 0.0f;
-            qbox_score_single_query(s_q[qi], box, &ub_v, &mid_v);
+            qbox_score_single_query_precomp(
+                s_work.q.q[qi], s_work.q.q_l2[qi], box, scale_f32, c_d_s_k_l2, &ub_v, &mid_v);
             if (ub_v > best_ub) best_ub = ub_v;
             if (mid_v > best_mid) best_mid = mid_v;
         }
@@ -558,8 +594,9 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
 
     if (tid == 0) {
         int32_t* dst = sel_pages_all + (size_t)out_slot * qbox_sel_stride;
-        const int cnt = qbox_select_pages_dual_channel(
-            s_ub, s_mid, num_bulk_pages, qbox_topk, QBOX_SINK_PAGES, QBOX_LOCAL_PAGES, dst, qbox_sel_stride);
+        const int cnt = qbox_select_pages_dual_channel_with_scratch(
+            s_ub, s_mid, num_bulk_pages, qbox_topk, QBOX_SINK_PAGES, QBOX_LOCAL_PAGES,
+            dst, qbox_sel_stride, &s_work.sel);
         sel_counts_all[out_slot] = cnt;
     }
 }
@@ -611,7 +648,7 @@ qbox_select_bulk_pages_batched_kernel(
 // Loads EVERY K and V token from global KV cache ONCE across all 3*B queries,
 // computing QK^T and PV on FP16 Tensor Cores (~350 TFLOPS) -> 100% HBM-BW bound up to 1M!
 // ============================================================================
-template <int KV_FMT, int B_CONST>
+template <int KV_FMT, int B_CONST, bool USE_QBOX>
 __global__ void __launch_bounds__((GQA_RATIO * B_CONST > 16) ? 128 : 64)
 global_attn_bulk_splitk_kernel(
     const float* __restrict__ qrgs,     // [B, 6552]
@@ -634,35 +671,41 @@ global_attn_bulk_splitk_kernel(
 
     int split = blockIdx.y;
     int chunk = (tail_start + KV_SPLIT_K - 1) / KV_SPLIT_K;
-    int active_bulk = min(KV_SPLIT_K, (tail_start + chunk - 1) / chunk);
 
     constexpr int Q_CNT = GQA_RATIO * B_CONST;
     constexpr int THREADS = (Q_CNT > 16) ? 128 : 64;
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
 
-    const int32_t* sel_list = nullptr;
-    int p_start = 0, p_end = 0;
-    int t_start = 0, t_end = tail_start;
-    if (qbox_sel_counts != nullptr) {
-        int sel_cnt = ld_dep_i32(qbox_sel_counts + blockIdx.x);
-        if (sel_cnt >= 0) {
-            if (split >= active_bulk) return;
-            int p_chunk = (sel_cnt + active_bulk - 1) / active_bulk;
-            p_start = split * p_chunk;
-            p_end = min(sel_cnt, p_start + p_chunk);
-            sel_list = qbox_sel_pages + (size_t)blockIdx.x * qbox_sel_stride;
+    if constexpr (USE_QBOX) {
+        int active_bulk = min(KV_SPLIT_K, (tail_start + chunk - 1) / chunk);
+        const int32_t* sel_list = nullptr;
+        int p_start = 0, p_end = 0;
+        int t_start = 0, t_end = tail_start;
+        if (qbox_sel_counts != nullptr) {
+            int sel_cnt = ld_dep_i32(qbox_sel_counts + blockIdx.x);
+            if (sel_cnt >= 0) {
+                if (split >= active_bulk) return;
+                qbox_balanced_split(split, active_bulk, sel_cnt, &p_start, &p_end);
+                sel_list = qbox_sel_pages + (size_t)blockIdx.x * qbox_sel_stride;
+            }
         }
-    }
-    if (sel_list == nullptr) {
-        t_start = split * chunk;
+        if (sel_list == nullptr) {
+            t_start = split * chunk;
+            if (t_start >= tail_start) return;
+            t_end = min(tail_start, t_start + chunk);
+        }
+        run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS, true>(
+            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
+            blockIdx.x, split, t_start, t_end, split_buf, page_table,
+            0, Q_CNT, sel_list, p_start, p_end);
+    } else {
+        int t_start = split * chunk;
         if (t_start >= tail_start) return;
-        t_end = min(tail_start, t_start + chunk);
+        int t_end = min(tail_start, t_start + chunk);
+        run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS, false>(
+            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
+            blockIdx.x, split, t_start, t_end, split_buf, page_table);
     }
-
-    run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS>(
-        qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
-        blockIdx.x, split, t_start, t_end, split_buf, page_table,
-        0, Q_CNT, sel_list, p_start, p_end);
 }
 
 // ============================================================================
@@ -1063,7 +1106,7 @@ attn_merge_sink_gate_kernel(
 // Multi-Sequence Continuous Batching Attention Kernels (3D Grid: blockIdx.z = seq_idx)
 // Supports paged shared global KV pool + per-slot local SWA caches in ONE launch!
 // ============================================================================
-template <int KV_FMT, int MAX_W>
+template <int KV_FMT, int MAX_W, bool USE_QBOX>
 __global__ void __launch_bounds__((GQA_RATIO * MAX_W > 16) ? 128 : 64)
 global_attn_bulk_splitk_batched_kernel(
     const float* __restrict__ qrgs,
@@ -1087,37 +1130,43 @@ global_attn_bulk_splitk_batched_kernel(
 
     const int split = blockIdx.y;
     const int chunk = (tail_start + KV_SPLIT_K - 1) / KV_SPLIT_K;
-    const int active_bulk = min(KV_SPLIT_K, (tail_start + chunk - 1) / chunk);
 
     const int32_t* pt = page_table ? (page_table + (size_t)sm.slot_id * MAX_KV_PAGES) : nullptr;
     constexpr int Q_CNT = GQA_RATIO * MAX_W;
     constexpr int THREADS = (Q_CNT > 16) ? 128 : 64;
     constexpr int QRGS_STRIDE = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
 
-    const int32_t* sel_list = nullptr;
-    int p_start = 0, p_end = 0;
-    int t_start = 0, t_end = tail_start;
-    if (qbox_sel_counts != nullptr) {
-        const int out_slot = blockIdx.z * NUM_KV_HEADS + blockIdx.x;
-        const int sel_cnt = ld_dep_i32(qbox_sel_counts + out_slot);
-        if (sel_cnt >= 0) {
-            if (split >= active_bulk) return;
-            const int p_chunk = (sel_cnt + active_bulk - 1) / active_bulk;
-            p_start = split * p_chunk;
-            p_end = min(sel_cnt, p_start + p_chunk);
-            sel_list = qbox_sel_pages + (size_t)out_slot * qbox_sel_stride;
+    if constexpr (USE_QBOX) {
+        const int active_bulk = min(KV_SPLIT_K, (tail_start + chunk - 1) / chunk);
+        const int32_t* sel_list = nullptr;
+        int p_start = 0, p_end = 0;
+        int t_start = 0, t_end = tail_start;
+        if (qbox_sel_counts != nullptr) {
+            const int out_slot = blockIdx.z * NUM_KV_HEADS + blockIdx.x;
+            const int sel_cnt = ld_dep_i32(qbox_sel_counts + out_slot);
+            if (sel_cnt >= 0) {
+                if (split >= active_bulk) return;
+                qbox_balanced_split(split, active_bulk, sel_cnt, &p_start, &p_end);
+                sel_list = qbox_sel_pages + (size_t)out_slot * qbox_sel_stride;
+            }
         }
-    }
-    if (sel_list == nullptr) {
-        t_start = split * chunk;
+        if (sel_list == nullptr) {
+            t_start = split * chunk;
+            if (t_start >= tail_start) return;
+            t_end = min(tail_start, t_start + chunk);
+        }
+        run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS, true>(
+            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
+            blockIdx.x, split, t_start, t_end, split_buf, pt, sm.batch_off, GQA_RATIO * sm.width,
+            sel_list, p_start, p_end);
+    } else {
+        const int t_start = split * chunk;
         if (t_start >= tail_start) return;
-        t_end = min(tail_start, t_start + chunk);
+        const int t_end = min(tail_start, t_start + chunk);
+        run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS, false>(
+            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
+            blockIdx.x, split, t_start, t_end, split_buf, pt, sm.batch_off, GQA_RATIO * sm.width);
     }
-
-    run_tc_bulk_splitk<KV_FMT, Q_CNT, QRGS_STRIDE, THREADS>(
-        qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap,
-        blockIdx.x, split, t_start, t_end, split_buf, pt, sm.batch_off, GQA_RATIO * sm.width,
-        sel_list, p_start, p_end);
 }
 
 template <int KV_FMT, int MAX_W>
@@ -2869,12 +2918,14 @@ static void dispatch_tc_attn_b(
             launch_pdl(qbox_select_bulk_pages_kernel<B_CONST>, dim3(NUM_KV_HEADS), 256, stream,
                 qrgs, qbox_pages, kv_cap, d_pos, page_table, qbox_topk, qbox_sel_stride,
                 qbox_sel_pages, qbox_sel_counts);
+            launch_pdl(global_attn_bulk_splitk_kernel<KV_FMT, B_CONST, true>, dim3(NUM_KV_HEADS, KV_SPLIT_K), BULK_THREADS, stream,
+                qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, split_buf, page_table,
+                qbox_sel_pages, qbox_sel_counts, qbox_sel_stride);
+        } else {
+            launch_pdl(global_attn_bulk_splitk_kernel<KV_FMT, B_CONST, false>, dim3(NUM_KV_HEADS, KV_SPLIT_K), BULK_THREADS, stream,
+                qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, split_buf, page_table,
+                nullptr, nullptr, 0);
         }
-        launch_pdl(global_attn_bulk_splitk_kernel<KV_FMT, B_CONST>, dim3(NUM_KV_HEADS, KV_SPLIT_K), BULK_THREADS, stream,
-            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, split_buf, page_table,
-            use_qbox ? qbox_sel_pages : nullptr,
-            use_qbox ? qbox_sel_counts : nullptr,
-            use_qbox ? qbox_sel_stride : 0);
     }
     launch_pdl(local_tail_attn_tc_kernel<KV_FMT, B_CONST>, dim3(NUM_KV_HEADS, KV_LOCAL_SPLITS), LOCAL_THREADS, stream,
         qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, d_pos, split_buf, (window == 0) ? page_table : nullptr);
@@ -2948,13 +2999,16 @@ static void dispatch_tc_attn_batched_w(
                 dim3(NUM_KV_HEADS, num_seqs), 256, stream,
                 qrgs, qbox_pages, kv_cap, d_seq_meta, d_page_table, qbox_topk, qbox_sel_stride,
                 qbox_sel_pages, qbox_sel_counts);
+            launch_pdl(global_attn_bulk_splitk_batched_kernel<KV_FMT, MAX_W, true>,
+                dim3(NUM_KV_HEADS, KV_SPLIT_K, num_seqs), BULK_THREADS, stream,
+                qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_seq_meta, d_page_table, split_buf,
+                qbox_sel_pages, qbox_sel_counts, qbox_sel_stride);
+        } else {
+            launch_pdl(global_attn_bulk_splitk_batched_kernel<KV_FMT, MAX_W, false>,
+                dim3(NUM_KV_HEADS, KV_SPLIT_K, num_seqs), BULK_THREADS, stream,
+                qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_seq_meta, d_page_table, split_buf,
+                nullptr, nullptr, 0);
         }
-        launch_pdl(global_attn_bulk_splitk_batched_kernel<KV_FMT, MAX_W>,
-            dim3(NUM_KV_HEADS, KV_SPLIT_K, num_seqs), BULK_THREADS, stream,
-            qrgs, k_cache, v_cache, k_scale, v_scale, kv_cap, d_seq_meta, d_page_table, split_buf,
-            use_qbox ? qbox_sel_pages : nullptr,
-            use_qbox ? qbox_sel_counts : nullptr,
-            use_qbox ? qbox_sel_stride : 0);
     }
     const int loc_splits = (ctx_bucket == 0) ? 4 : KV_LOCAL_SPLITS;
     launch_pdl(local_tail_attn_tc_batched_kernel<KV_FMT, MAX_W>,
@@ -3005,6 +3059,38 @@ void launch_relative_attention_gated_batched(
         dispatch_relative_attention_batched_fmt<3>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, qbox_pages, qbox_sel_pages, qbox_sel_counts, qbox_topk, qbox_sel_stride, stream);
     } else {
         dispatch_relative_attention_batched_fmt<0>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, qbox_pages, qbox_sel_pages, qbox_sel_counts, qbox_topk, qbox_sel_stride, stream);
+    }
+}
+
+void launch_qbox_build_prefill_pages(
+    const void* k_cache,
+    const __half* k_scale,
+    KVFormat kv_fmt,
+    int kv_cap,
+    int start_pos,
+    int token_count,
+    const int32_t* page_table,
+    KVPageBox* qbox_pages,
+    cudaStream_t stream) {
+    if (qbox_pages == nullptr || token_count <= 0) return;
+    const int end_pos = start_pos + token_count;
+    const int first_lp = start_pos >> KV_PAGE_SHIFT;
+    const int last_lp = (end_pos - 1) >> KV_PAGE_SHIFT;
+    const int num_pages = last_lp - first_lp + 1;
+    if (num_pages <= 0) return;
+    const dim3 grid(NUM_KV_HEADS, num_pages);
+    if (kv_fmt == KVFormat::FP8) {
+        qbox_build_prefill_pages_range_kernel<1><<<grid, 128, 0, stream>>>(
+            k_cache, k_scale, kv_cap, first_lp, end_pos, page_table, qbox_pages);
+    } else if (kv_fmt == KVFormat::Q4) {
+        qbox_build_prefill_pages_range_kernel<2><<<grid, 128, 0, stream>>>(
+            k_cache, k_scale, kv_cap, first_lp, end_pos, page_table, qbox_pages);
+    } else if (kv_fmt == KVFormat::Q4D4) {
+        qbox_build_prefill_pages_range_kernel<3><<<grid, 128, 0, stream>>>(
+            k_cache, k_scale, kv_cap, first_lp, end_pos, page_table, qbox_pages);
+    } else {
+        qbox_build_prefill_pages_range_kernel<0><<<grid, 128, 0, stream>>>(
+            k_cache, k_scale, kv_cap, first_lp, end_pos, page_table, qbox_pages);
     }
 }
 

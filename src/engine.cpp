@@ -297,7 +297,7 @@ uint64_t Engine::runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_
     const bool has_dspark = loaded->mw.dspark.loaded;
     const uint64_t draft_vocab_count = has_dspark ? static_cast<uint64_t>(loaded->mw.dspark.draft_vocab_size) : 0;
     return compute_runtime_vram_bytes(sched, max_ctx, slots, ds_slots, kv_fmt, has_dspark, draft_vocab_count,
-                                      compute_dspark_ws_floats(loaded->mw), qbox_topk_in);
+                                      compute_dspark_ws_floats(loaded->mw), qbox_clamp_topk(qbox_topk_in));
 }
 
 uint32_t Engine::fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in) {
@@ -324,7 +324,7 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
     max_dspark_slots = std::min<uint32_t>(max_batch_slots, static_cast<uint32_t>(MAX_DSPARK_SLOTS));
     use_graphs = graphs;
     kv_format = kv_fmt;
-    qbox_topk = qbox_topk_in;
+    qbox_topk = qbox_clamp_topk(qbox_topk_in);
     qbox_sel_stride = qbox_sel_capacity(qbox_topk);
     qbox_num_pages = (qbox_topk > 0u) ? qbox_num_pages_for_ctx(context_tokens_max) : 0u;
     build_visit_schedule(schedule);
@@ -934,6 +934,19 @@ void Engine::copy_global_kv_shield(uint32_t token_count, bool save_d2h) {
     copy_global_kv(prefix_cache.side_shield_buf, prefix_cache.side_shield_bytes, token_count, save_d2h);
 }
 
+void Engine::rebuild_qbox_pages(uint32_t token_count) {
+    if (qbox_topk == 0u || token_count == 0u) return;
+    ensure_identity_page_table_slot0();
+    const uint32_t clamped = std::min<uint32_t>(token_count, context_tokens_max);
+    for (int vi = 0; vi < NUM_VISITS; ++vi) {
+        if (!schedule[vi].is_global || qbox_pages[vi] == nullptr) continue;
+        launch_qbox_build_prefill_pages(
+            k_cache[vi], k_scale[vi], kv_format, kv_cap[vi],
+            0, static_cast<int>(clamped), d_page_table, qbox_pages[vi], stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
 void Engine::copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h) {
     SQUID_ASSERT(token_count > 0);
     const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, token_count);
@@ -1460,6 +1473,7 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
         }
         if (keep_parked) ps.parked_ns = clock_monotonic_ns();
     }
+    rebuild_qbox_pages(ps.len);
     pc.session_len = ps.len;
     pc.session_use_mtp = ps.use_mtp;
     pc.session_adapter_uid = ps.adapter_uid;
@@ -1706,6 +1720,7 @@ GenerateStats Engine::generate_with_hint(
         ~ShieldGuard() {
             if (tokens > 0) {
                 eng->copy_global_kv_shield(tokens, false);
+                eng->rebuild_qbox_pages(eng->prefix_cache.session_len);
                 eng->prefix_cache.gpu_live_at_pos = -1;
             }
         }

@@ -627,9 +627,16 @@ bool send_chat_sse_delta(
     else bw.append_slice("null");
     bw.append_slice("}]");
     if (usage) {
-        bw.append_fmt(",\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}}",
-                      usage->prompt_tokens, usage->generated_tokens,
-                      usage->prompt_tokens + usage->generated_tokens, usage->cached_tokens);
+        const double dec_toks = static_cast<double>(usage->generated_tokens > 0 ? usage->generated_tokens - 1 : 0);
+        const double tps = (usage->decode_ms > 0.0) ? (dec_toks * 1000.0 / usage->decode_ms) : 0.0;
+        const double acc_pct = (usage->total_drafts > 0) ? (100.0 * static_cast<double>(usage->total_accepted) / usage->total_drafts) : 0.0;
+        const double dl = (usage->spec_steps > 0) ? (dec_toks / usage->spec_steps) : 1.0;
+        bw.append_fmt(
+            ",\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
+            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f,\"cached_tokens\":%u,\"spec_acc_pct\":%.1f,\"spec_dl\":%.2f}",
+            usage->prompt_tokens, usage->generated_tokens,
+            usage->prompt_tokens + usage->generated_tokens, usage->cached_tokens,
+            usage->prefill_ms, usage->decode_ms, tps, usage->cached_tokens, acc_pct, dl);
     }
     bw.append_slice("}\n\n");
     return send_all(fd, bw.slice());

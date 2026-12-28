@@ -33,7 +33,18 @@ docker run --rm --gpus all --memory=96000000000 --memory-swap=96000000000 \
 
 - **Precision**: `--mode nvfp4 --kv bf16` (NVFP4 weights, full-precision BF16 KV
   cache). Optional profiles: `--mode fp8`, `--mode exact` (BF16 dense + native
-  checkpoint MoE weights), `--kv fp8`, `--kv q4`.
+  checkpoint MoE weights), `--kv fp8`, `--kv q4` (scalar INT4), `--kv q4d4`
+  (FWHT-4 + $D_4$ lattice 4-bit KV with the same VRAM footprint as `q4` and
+  lower quantization distortion).
+- **Sparse global attention (opt-in)**: `--qbox-topk N` (default `0`, disabled)
+  enables per-page (256-token) Dual-Channel Box-Bound (`QBox`) page pruning on
+  the 8 global attention visits, retaining the sink page and recent local pages
+  while skipping cold pages at long contexts.
+- **Prefix sessions & disk persistence**: `--prefix-sessions N` (default `3`)
+  caches parked conversation prefixes in host RAM and spills cold sessions to
+  disk via double-buffered `io_uring` + `O_DIRECT` (falling back to
+  `pread`/`pwrite` + `POSIX_FADV_DONTNEED`). Pass `--session-dir DIR` to persist
+  parked sessions atomically across restarts with SHA-256 integrity verification.
 - **Context & output limits**: `--ctx 262144` (262K context) and
   `--max-tokens 65536` (64K output cap for `serve` and `generate`).
 - **Speculative decoding**: adaptive `--mtp 7` (`--spec-threshold 0.75`). Pass
@@ -79,8 +90,8 @@ The default image contains kernels for all of these. Build a single target with
 - On discrete GPUs, the default `--ctx 262144` is shrunk to the largest
   context that fits in free VRAM, keeping 1 GiB in reserve
   (`SQUID_VRAM_RESERVE_MIB` overrides this). An explicit `--ctx` is never
-  shrunk; it fails with the memory shortfall instead. `--kv fp8` or `--kv q4`
-  fits roughly 2x or 4x more context.
+  shrunk; it fails with the memory shortfall instead. `--kv fp8` or
+  `--kv q4` / `--kv q4d4` fits roughly 2x or 4x more context.
 - CUDA 13 needs NVIDIA driver 580 or newer on the host.
 - The 96 GB `--memory` flags above are only for the Spark's unified memory. On
   a discrete GPU, run:

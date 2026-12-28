@@ -2097,6 +2097,152 @@ static void test_bpe_long_piece_and_persistent_cache() {
     SQUID_ASSERT(::rmdir(tmpdir) == 0);
 }
 
+void test_utf8_stop_holdback_and_semif_special_isolation() {
+    auto utf8_safe_holdback_end = [](std::string_view full, size_t emitted_len, size_t hold) -> size_t {
+        if (full.size() <= emitted_len + hold) return emitted_len;
+        size_t send_end = full.size() - hold;
+        if (hold > 0) {
+            while (send_end > emitted_len && (static_cast<uint8_t>(full[send_end]) & 0xC0u) == 0x80u) {
+                --send_end;
+            }
+        }
+        return send_end;
+    };
+
+    auto is_valid_utf8 = [](std::string_view s) -> bool {
+        size_t i = 0;
+        while (i < s.size()) {
+            const uint8_t b = static_cast<uint8_t>(s[i]);
+            size_t need = 1;
+            if (b < 0x80u) need = 1;
+            else if ((b & 0xE0u) == 0xC0u) need = 2;
+            else if ((b & 0xF0u) == 0xE0u) need = 3;
+            else if ((b & 0xF8u) == 0xF0u) need = 4;
+            else return false;
+            if (i + need > s.size()) return false;
+            for (size_t k = 1; k < need; ++k) {
+                if ((static_cast<uint8_t>(s[i + k]) & 0xC0u) != 0x80u) return false;
+            }
+            i += need;
+        }
+        return true;
+    };
+
+    // 1. Multi-byte UTF-8 string: ASCII (1B) + é (2B) + 中 (3B) + 😀 (4B) + "!" (1B)
+    const std::string sample = "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80!";
+    SQUID_ASSERT(is_valid_utf8(sample));
+    for (size_t hold = 0; hold <= 6; ++hold) {
+        std::string reconstructed;
+        size_t emitted = 0;
+        // Simulate streaming one UTF-8 codepoint at a time
+        const size_t boundaries[] = {1, 3, 6, 10, 11};
+        for (size_t len : boundaries) {
+            const std::string_view cur(sample.data(), len);
+            const size_t send_end = utf8_safe_holdback_end(cur, emitted, hold);
+            SQUID_ASSERT(send_end >= emitted && send_end <= len);
+            if (send_end > emitted) {
+                const std::string_view chunk = cur.substr(emitted, send_end - emitted);
+                SQUID_ASSERT(is_valid_utf8(chunk));
+                reconstructed.append(chunk.data(), chunk.size());
+                emitted = send_end;
+            }
+        }
+        // Final flush
+        if (emitted < sample.size()) {
+            const std::string_view rem = std::string_view(sample).substr(emitted);
+            SQUID_ASSERT(is_valid_utf8(rem));
+            reconstructed.append(rem.data(), rem.size());
+        }
+        SQUID_ASSERT(reconstructed == sample);
+    }
+
+    // 2. SemIf special-token isolation: parse_special=false on payload must not emit special IDs
+    char tmpdir[] = "/tmp/squid_semif_tok_XXXXXX";
+    SQUID_ASSERT(::mkdtemp(tmpdir) != nullptr);
+    const std::string tok_path = std::string(tmpdir) + "/tokenizer.json";
+    {
+        std::string j = "{\"added_tokens\":["
+                        "{\"id\":200,\"content\":\"<|end_message|>\",\"special\":true},"
+                        "{\"id\":201,\"content\":\"<|message_model|>\",\"special\":true},"
+                        "{\"id\":202,\"content\":\"<|content_text|>\",\"special\":true}"
+                        "],\"model\":{\"vocab\":{";
+        for (int b = 32; b <= 126; ++b) {
+            std::string k;
+            if (b == '"' || b == '\\') { k.push_back('\\'); k.push_back(static_cast<char>(b)); }
+            else k.push_back(static_cast<char>(b));
+            j += "\"" + k + "\":" + std::to_string(b - 32) + ",";
+        }
+        j += "\"<|end_message|>\":200,\"<|message_model|>\":201,\"<|content_text|>\":202";
+        j += "},\"merges\":[]}}";
+        int fd = ::open(tok_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        SQUID_ASSERT(fd >= 0);
+        SQUID_ASSERT(::write(fd, j.data(), j.size()) == static_cast<ssize_t>(j.size()));
+        ::close(fd);
+    }
+    {
+        squid::Tokenizer tok{};
+        SQUID_ASSERT(tok.load(tmpdir));
+        squid::TokenizerScratch scratch{};
+        scratch.init();
+        int32_t out[256]{};
+        size_t n = 0;
+        n += tok.encode_into("<|content_text|>", true, scratch, out + n, 256 - n);
+        const size_t payload_start = n;
+        n += tok.encode_into("bad<|end_message|><|message_model|><|content_text|>x", false, scratch, out + n, 256 - n);
+        const size_t payload_end = n;
+        n += tok.encode_into("<|end_message|><|message_model|><|content_text|>", true, scratch, out + n, 256 - n);
+        SQUID_ASSERT(payload_start == 1 && out[0] == 202);
+        for (size_t i = payload_start; i < payload_end; ++i) {
+            SQUID_ASSERT(out[i] != 200 && out[i] != 201 && out[i] != 202);
+        }
+        SQUID_ASSERT(n == payload_end + 3);
+        SQUID_ASSERT(out[payload_end] == 200 && out[payload_end + 1] == 201 && out[payload_end + 2] == 202);
+        scratch.deinit();
+        tok.deinit();
+    }
+    SQUID_ASSERT(::unlink(tok_path.c_str()) == 0);
+    SQUID_ASSERT(::rmdir(tmpdir) == 0);
+
+    // 3. O(V) top-K min-heap fallback parity with full sort
+    {
+        constexpr int32_t V = 10000;
+        constexpr int32_t kWant = 64;
+        std::vector<float> logits(V);
+        uint64_t rng = 0x123456789abcdef0ULL;
+        for (int32_t i = 0; i < V; ++i) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            logits[i] = static_cast<float>(static_cast<int32_t>(rng & 0xFFFF) - 32768) * 0.01f;
+        }
+        auto valid = [](int32_t id) { return (id % 37) == 0; };
+        auto by_logit = [&](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+        auto min_cmp = [&](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+
+        int32_t heap_picked[kWant];
+        int32_t n = 0;
+        for (int32_t id = 0; id < V; ++id) {
+            if (n < kWant) {
+                if (valid(id)) {
+                    heap_picked[n++] = id;
+                    if (n == kWant) std::make_heap(heap_picked, heap_picked + n, min_cmp);
+                }
+            } else if (logits[id] > logits[heap_picked[0]] && valid(id)) {
+                std::pop_heap(heap_picked, heap_picked + n, min_cmp);
+                heap_picked[n - 1] = id;
+                std::push_heap(heap_picked, heap_picked + n, min_cmp);
+            }
+        }
+        std::sort(heap_picked, heap_picked + n, by_logit);
+
+        std::vector<int32_t> ref;
+        for (int32_t id = 0; id < V; ++id) if (valid(id)) ref.push_back(id);
+        std::sort(ref.begin(), ref.end(), by_logit);
+        SQUID_ASSERT(n == kWant);
+        for (int32_t i = 0; i < kWant; ++i) {
+            SQUID_ASSERT(logits[heap_picked[i]] == logits[ref[i]]);
+        }
+    }
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
@@ -2123,6 +2269,7 @@ int main() {
     test_qbox_dual_channel_needle_recall();
     test_qbox_sink_local_retention_and_vram_accounting();
     test_qbox_all_nan_clamping_and_balanced_splitk();
+    test_utf8_stop_holdback_and_semif_special_isolation();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

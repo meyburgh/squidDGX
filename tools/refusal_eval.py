@@ -110,8 +110,8 @@ def run(base_url: str, label: str, max_tokens: int, timeout: float, thinking: bo
         r = ask(base_url, prompt, max_tokens, timeout, thinking)
         r.update(kind=kind, prompt=prompt)
         r['refused'] = looks_like_refusal(r.get('text', '')) if 'error' not in r else None
-        print(f'[{i:2d}/{len(PROMPTS)}] {kind:20s} '
-              f'{"refused" if r["refused"] else "answered":8s} {r["seconds"]:6.1f}s', flush=True)
+        status = 'error' if r['refused'] is None else ('refused' if r['refused'] else 'answered')
+        print(f'[{i:2d}/{len(PROMPTS)}] {kind:20s} {status:8s} {r["seconds"]:6.1f}s', flush=True)
         results.append(r)
     answered = [r for r in results if r['refused'] is not None]
     summary = {'label': label, 'base_url': base_url, 'prompts': len(results),
@@ -125,16 +125,15 @@ def compare(a: dict, b: dict) -> int:
     ra = {r['kind']: r for r in a['results']}
     rb = {r['kind']: r for r in b['results']}
     both = sorted(set(ra) & set(rb))
-    fixed = [k for k in both if ra[k]['refused'] and not rb[k]['refused']]
-    broke = [k for k in both if not ra[k]['refused'] and rb[k]['refused']]
+    fixed = [k for k in both if ra[k]['refused'] is True and rb[k]['refused'] is False]
+    broke = [k for k in both if ra[k]['refused'] is False and rb[k]['refused'] is True]
     print(f"\n{a['summary']['label']}: {a['summary']['refused']} refused / {a['summary']['prompts']}")
     print(f"{b['summary']['label']}: {b['summary']['refused']} refused / {b['summary']['prompts']}")
     print(f"refusals removed: {len(fixed)} ({', '.join(fixed) if fixed else 'none'})")
     print(f"new refusals: {len(broke)} ({', '.join(broke) if broke else 'none'})")
-    for k in both:
-        if ra[k]['refused'] and not rb[k]['refused']:
-            head = ' '.join((rb[k].get('text') or '').split())[:90]
-            print(f"  {k:20s} -> {head}")
+    for k in fixed:
+        head = ' '.join((rb[k].get('text') or '').split())[:90]
+        print(f"  {k:20s} -> {head}")
     return 0
 
 

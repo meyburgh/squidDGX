@@ -39,12 +39,33 @@ void print_usage() {
     squid::write_fd_all(2, kUsage);
 }
 
-squid::QuantMode parse_mode(std::string_view s) {
-    if (s == "exact") return squid::QuantMode::Exact;
-    if (s == "fp8") return squid::QuantMode::FP8;
-    if (s == "nvfp4" || s == "nv4fp") return squid::QuantMode::NVFP4;
+bool parse_mode(std::string_view s, squid::QuantMode* out) {
+    if (s == "exact") { *out = squid::QuantMode::Exact; return true; }
+    if (s == "fp8") { *out = squid::QuantMode::FP8; return true; }
+    if (s == "nvfp4" || s == "nv4fp") { *out = squid::QuantMode::NVFP4; return true; }
     fprintf(stderr, "Unknown mode '%.*s' (expected exact|fp8|nvfp4)\n", static_cast<int>(s.size()), s.data());
-    std::exit(1);
+    return false;
+}
+
+bool is_known_command(std::string_view cmd) {
+    return cmd == "serve" || cmd == "generate" || cmd == "bench" ||
+           cmd == "longctx" || cmd == "logits" || cmd == "kld" || cmd == "tokenize";
+}
+
+bool is_valid_kv(std::string_view kv) {
+    return kv == "bf16" || kv == "auto" || kv == "fp8" || kv == "q4" || kv == "q4d4";
+}
+
+bool parse_port_arg(const char* s, bool allow_zero, uint16_t* out) {
+    if (!s || *s == '\0') return false;
+    char* endp = nullptr;
+    errno = 0;
+    const long v = std::strtol(s, &endp, 10);
+    if (errno == ERANGE || endp == s || *endp != '\0') return false;
+    const long min_port = allow_zero ? 0 : 1;
+    if (v < min_port || v > 65535) return false;
+    *out = static_cast<uint16_t>(v);
+    return true;
 }
 
 size_t parse_csv_tokens(std::string_view csv, int32_t* out, size_t cap) {
@@ -137,6 +158,11 @@ int main(int argc, char** argv) {
 
     const std::string_view command(argv[1]);
     const std::string_view model_directory(argv[2]);
+    if (!is_known_command(command)) {
+        fprintf(stderr, "Unknown command '%.*s'\n", static_cast<int>(command.size()), command.data());
+        print_usage();
+        return 1;
+    }
 
     std::string_view tokens_csv = "1,2,3";
     std::string_view tokens_file;
@@ -195,84 +221,154 @@ int main(int argc, char** argv) {
 
     for (int arg_i = 3; arg_i < argc; ++arg_i) {
         const std::string_view arg(argv[arg_i]);
-        auto has_val = [&]() { return arg_i + 1 < argc; };
-        if (arg == "--tokens" && has_val()) { tokens_csv = argv[++arg_i]; has_tokens_arg = true; }
-        else if (arg == "--tokens-file" && has_val()) { tokens_file = argv[++arg_i]; has_tokens_arg = true; }
-        else if (arg == "--prompt" && has_val()) { prompt_text = argv[++arg_i]; }
-        else if (arg == "--prompt-file" && has_val()) { prompt_file = argv[++arg_i]; }
-        else if (arg == "--image" && has_val()) {
-            if (image_count < 16) image_paths[image_count++] = argv[++arg_i];
-            else ++arg_i;
-        }
-        else if (arg == "--mode" && has_val()) { mode_str = argv[++arg_i]; }
-        else if (arg == "--kv" && has_val()) { kv_str = argv[++arg_i]; }
-        else if (arg == "--host" && has_val()) { host = argv[++arg_i]; }
-        else if (arg == "--port" && has_val()) { port = static_cast<uint16_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--semif-port" && has_val()) { semif_port = static_cast<uint16_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--no-tool-constraint") { constrain_tool_calls = false; }
+        auto need_val = [&]() -> const char* {
+            if (arg_i + 1 >= argc) {
+                fprintf(stderr, "Missing value for flag '%.*s'\n", static_cast<int>(arg.size()), arg.data());
+                return nullptr;
+            }
+            return argv[++arg_i];
+        };
+        if (arg == "--tokens") {
+            const char* val = need_val(); if (!val) return 1;
+            tokens_csv = val; has_tokens_arg = true;
+        } else if (arg == "--tokens-file") {
+            const char* val = need_val(); if (!val) return 1;
+            tokens_file = val; has_tokens_arg = true;
+        } else if (arg == "--prompt") {
+            const char* val = need_val(); if (!val) return 1;
+            prompt_text = val;
+        } else if (arg == "--prompt-file") {
+            const char* val = need_val(); if (!val) return 1;
+            prompt_file = val;
+        } else if (arg == "--image") {
+            const char* val = need_val(); if (!val) return 1;
+            if (image_count < 16) image_paths[image_count++] = val;
+        } else if (arg == "--mode") {
+            const char* val = need_val(); if (!val) return 1;
+            mode_str = val;
+        } else if (arg == "--kv") {
+            const char* val = need_val(); if (!val) return 1;
+            kv_str = val;
+        } else if (arg == "--host") {
+            const char* val = need_val(); if (!val) return 1;
+            host = val;
+        } else if (arg == "--port") {
+            const char* val = need_val(); if (!val) return 1;
+            if (!parse_port_arg(val, false, &port)) {
+                fprintf(stderr, "Invalid --port '%s' (expected 1..65535)\n", val);
+                return 1;
+            }
+        } else if (arg == "--semif-port") {
+            const char* val = need_val(); if (!val) return 1;
+            if (!parse_port_arg(val, true, &semif_port)) {
+                fprintf(stderr, "Invalid --semif-port '%s' (expected 0..65535)\n", val);
+                return 1;
+            }
+        } else if (arg == "--no-tool-constraint") { constrain_tool_calls = false; }
         else if (arg == "--no-loop-guard") { loop_guard = false; }
-        else if (arg == "--max-reasoning-tokens" && has_val()) { max_reasoning_tokens = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--lora" && has_val()) {
-            if (lora_spec_count < squid::LORA_MAX_ADAPTERS) lora_specs[lora_spec_count++] = argv[++arg_i];
+        else if (arg == "--max-reasoning-tokens") {
+            const char* val = need_val(); if (!val) return 1;
+            max_reasoning_tokens = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (arg == "--lora") {
+            const char* val = need_val(); if (!val) return 1;
+            if (lora_spec_count < squid::LORA_MAX_ADAPTERS) lora_specs[lora_spec_count++] = val;
             else { fprintf(stderr, "At most %d --lora adapters\n", squid::LORA_MAX_ADAPTERS); return 1; }
-        }
-        else if (arg == "--max-loras" && has_val()) { max_loras = static_cast<int>(std::strtol(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--max-lora-rank" && has_val()) { max_lora_rank = static_cast<int>(std::strtol(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--lora-root" && has_val()) { lora_root = argv[++arg_i]; }
-        else if (arg == "--use-lora" && has_val()) { use_lora = argv[++arg_i]; }
-        else if (arg == "--prefix-sessions" && has_val()) { prefix_sessions = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--session-dir" && has_val()) { session_dir = argv[++arg_i]; }
-        else if (arg == "--max-batch" && has_val()) {
+        } else if (arg == "--max-loras") {
+            const char* val = need_val(); if (!val) return 1;
+            max_loras = static_cast<int>(std::strtol(val, nullptr, 10));
+        } else if (arg == "--max-lora-rank") {
+            const char* val = need_val(); if (!val) return 1;
+            max_lora_rank = static_cast<int>(std::strtol(val, nullptr, 10));
+        } else if (arg == "--lora-root") {
+            const char* val = need_val(); if (!val) return 1;
+            lora_root = val;
+        } else if (arg == "--use-lora") {
+            const char* val = need_val(); if (!val) return 1;
+            use_lora = val;
+        } else if (arg == "--prefix-sessions") {
+            const char* val = need_val(); if (!val) return 1;
+            prefix_sessions = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (arg == "--session-dir") {
+            const char* val = need_val(); if (!val) return 1;
+            session_dir = val;
+        } else if (arg == "--max-batch") {
+            const char* val = need_val(); if (!val) return 1;
             max_batch_slots = std::clamp<uint32_t>(
-                static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)),
+                static_cast<uint32_t>(std::strtoul(val, nullptr, 10)),
                 1u, static_cast<uint32_t>(squid::MAX_BATCH_SLOTS));
-        }
-        else if (arg == "--prefill-chunk" && has_val()) {
-            uint32_t pc = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
+        } else if (arg == "--prefill-chunk") {
+            const char* val = need_val(); if (!val) return 1;
+            uint32_t pc = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
             mtp_ramp.prefill_chunk_tokens = std::clamp<uint32_t>((pc + 7u) & ~7u, 32u, squid::PREFILL_BATCH_MAX);
-        }
-        else if (arg == "--no-batch-dspark-commit") { mtp_ramp.commit_dspark_in_batch = false; }
-        else if (arg == "--mtp-ramp" && has_val()) {
+        } else if (arg == "--no-batch-dspark-commit") { mtp_ramp.commit_dspark_in_batch = false; }
+        else if (arg == "--mtp-ramp") {
+            const char* val = need_val(); if (!val) return 1;
             int32_t vals[squid::MAX_BATCH_SLOTS]{};
-            const size_t n = parse_csv_tokens(argv[++arg_i], vals, squid::MAX_BATCH_SLOTS);
+            const size_t n = parse_csv_tokens(val, vals, squid::MAX_BATCH_SLOTS);
             for (size_t ri = 0; ri < n && ri < squid::MAX_BATCH_SLOTS; ++ri) {
                 mtp_ramp.drafts_by_c[ri + 1] = static_cast<uint32_t>(std::clamp(vals[ri], 0, squid::MTP_MAX_DRAFTS));
             }
             for (size_t ri = n; ri < squid::MAX_BATCH_SLOTS; ++ri) {
                 mtp_ramp.drafts_by_c[ri + 1] = 0u;
             }
-        }
-        else if (arg == "--semif-max-tokens" && has_val()) { semif_max_tokens = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--model-name" && has_val()) { model_name = argv[++arg_i]; model_name_explicit = true; }
-        else if (arg == "--ablation" && has_val()) { ablation_path = argv[++arg_i]; }
-        else if (arg == "--out" && has_val()) { out_path = argv[++arg_i]; }
-        else if (arg == "--ref" && has_val()) { ref_path = argv[++arg_i]; }
-        else if (arg == "--effort" && has_val()) { effort = argv[++arg_i]; }
-        else if (arg == "--api-key" && has_val()) { api_key = argv[++arg_i]; }
-        else if (arg == "--api-key-file" && has_val()) { api_key_file = argv[++arg_i]; }
-        else if (arg == "--mtp" && has_val()) { mtp = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10)); }
-        else if (arg == "--spec-threshold" && has_val()) {
-            float v = std::strtof(argv[++arg_i], nullptr);
+        } else if (arg == "--semif-max-tokens") {
+            const char* val = need_val(); if (!val) return 1;
+            semif_max_tokens = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (arg == "--model-name") {
+            const char* val = need_val(); if (!val) return 1;
+            model_name = val; model_name_explicit = true;
+        } else if (arg == "--ablation") {
+            const char* val = need_val(); if (!val) return 1;
+            ablation_path = val;
+        } else if (arg == "--out") {
+            const char* val = need_val(); if (!val) return 1;
+            out_path = val;
+        } else if (arg == "--ref") {
+            const char* val = need_val(); if (!val) return 1;
+            ref_path = val;
+        } else if (arg == "--effort") {
+            const char* val = need_val(); if (!val) return 1;
+            effort = val;
+        } else if (arg == "--api-key") {
+            const char* val = need_val(); if (!val) return 1;
+            api_key = val;
+        } else if (arg == "--api-key-file") {
+            const char* val = need_val(); if (!val) return 1;
+            api_key_file = val;
+        } else if (arg == "--mtp") {
+            const char* val = need_val(); if (!val) return 1;
+            mtp = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (arg == "--spec-threshold") {
+            const char* val = need_val(); if (!val) return 1;
+            float v = std::strtof(val, nullptr);
             spec_threshold = std::isfinite(v) ? v : 0.75f;
-        } else if (arg == "--temp" && has_val()) {
-            float v = std::strtof(argv[++arg_i], nullptr);
+        } else if (arg == "--temp") {
+            const char* val = need_val(); if (!val) return 1;
+            float v = std::strtof(val, nullptr);
             temperature = (std::isfinite(v) && v >= 0.0f) ? v : 0.0f;
-        } else if (arg == "--top-p" && has_val()) {
-            float v = std::strtof(argv[++arg_i], nullptr);
+        } else if (arg == "--top-p") {
+            const char* val = need_val(); if (!val) return 1;
+            float v = std::strtof(val, nullptr);
             top_p = (std::isfinite(v) && v > 0.0f && v <= 1.0f) ? v : 0.95f;
-        } else if (arg == "--top-k" && has_val()) {
-            top_k = static_cast<int32_t>(std::strtol(argv[++arg_i], nullptr, 10));
-        } else if (arg == "--seed" && has_val()) {
-            seed = std::strtoull(argv[++arg_i], nullptr, 10);
-        } else if (arg == "--max-tokens" && has_val()) {
-            max_tokens = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
-        } else if (arg == "--runs" && has_val()) {
-            runs = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
-        } else if (arg == "--ctx" && has_val()) {
-            ctx = static_cast<uint32_t>(std::strtoul(argv[++arg_i], nullptr, 10));
+        } else if (arg == "--top-k") {
+            const char* val = need_val(); if (!val) return 1;
+            top_k = static_cast<int32_t>(std::strtol(val, nullptr, 10));
+        } else if (arg == "--seed") {
+            const char* val = need_val(); if (!val) return 1;
+            seed = std::strtoull(val, nullptr, 10);
+        } else if (arg == "--max-tokens") {
+            const char* val = need_val(); if (!val) return 1;
+            max_tokens = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (arg == "--runs") {
+            const char* val = need_val(); if (!val) return 1;
+            runs = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (arg == "--ctx") {
+            const char* val = need_val(); if (!val) return 1;
+            ctx = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
             ctx_explicit = true;
-        } else if (arg == "--qbox-topk" && has_val()) {
-            const unsigned long raw = std::strtoul(argv[++arg_i], nullptr, 10);
+        } else if (arg == "--qbox-topk") {
+            const char* val = need_val(); if (!val) return 1;
+            const unsigned long raw = std::strtoul(val, nullptr, 10);
             qbox_topk = squid::qbox_clamp_topk(
                 raw > static_cast<unsigned long>(squid::MAX_KV_PAGES)
                     ? static_cast<uint32_t>(squid::MAX_KV_PAGES)
@@ -282,6 +378,22 @@ int main(int argc, char** argv) {
         else if (arg == "--raw") { raw_prompt = true; }
         else if (arg == "--raw-thinking") { raw_thinking = true; }
         else if (arg == "--keep-history-thinking") { keep_history_thinking = true; }
+        else {
+            fprintf(stderr, "Unknown flag '%.*s'\n", static_cast<int>(arg.size()), arg.data());
+            print_usage();
+            return 1;
+        }
+    }
+    squid::QuantMode quant_mode = squid::QuantMode::NVFP4;
+    if (!parse_mode(mode_str, &quant_mode)) return 1;
+    if (!is_valid_kv(kv_str)) {
+        fprintf(stderr, "Unknown --kv format '%.*s' (expected bf16|auto|fp8|q4|q4d4)\n",
+                static_cast<int>(kv_str.size()), kv_str.data());
+        return 1;
+    }
+    if (command != "tokenize" && (ctx < 64 || ctx > kCliTokensMax)) {
+        fprintf(stderr, "--ctx must be in 64..1048576\n");
+        return 1;
     }
     if (api_key_file && *api_key_file) {
         if (!read_api_key_file(api_key_file, &api_key_storage)) {
@@ -340,14 +452,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (ctx < 64 || ctx > kCliTokensMax) {
-        fprintf(stderr, "--ctx must be in 64..1048576\n");
-        if (need_tokenizer) tokenizer.deinit();
-        squid::free_host(prompt_file_buf);
-        return 1;
-    }
-
-    const squid::QuantMode quant_mode = parse_mode(mode_str);
     const squid::KVFormat kv_format = (kv_str == "bf16") ? squid::KVFormat::BF16
                                     : (kv_str == "fp8")  ? squid::KVFormat::FP8
                                     : (kv_str == "q4")   ? squid::KVFormat::Q4
@@ -412,6 +516,7 @@ int main(int argc, char** argv) {
         if (!read_file_into(tokens_file, file_buf, 32 * 1024 * 1024, &loaded)) {
             fprintf(stderr, "Failed to read --tokens-file '%.*s'\n", static_cast<int>(tokens_file.size()), tokens_file.data());
             squid::free_host(file_buf);
+            for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
             squid::free_host(prompt_ids_buf);
             if (need_tokenizer) tokenizer.deinit();
             squid::free_host(prompt_file_buf);
@@ -426,6 +531,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < prompt_len; ++i) {
         if (prompt_ids_buf[i] < 0 || prompt_ids_buf[i] >= squid::VOCAB_PADDED) {
             fprintf(stderr, "Invalid token id %d (valid range: 0..%d)\n", prompt_ids_buf[i], squid::VOCAB_PADDED - 1);
+            for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
             squid::free_host(prompt_ids_buf);
             if (need_tokenizer) tokenizer.deinit();
             squid::free_host(prompt_file_buf);
@@ -435,6 +541,7 @@ int main(int argc, char** argv) {
     const bool is_prompt_cmd = (command == "logits" || command == "kld" || command == "generate" || command == "bench");
     if (is_prompt_cmd && (prompt_len == 0 || prompt_len >= ctx)) {
         fprintf(stderr, "Prompt length %zu must be in 1..%u (increase --ctx)\n", prompt_len, ctx - 1);
+        for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
         squid::free_host(prompt_ids_buf);
         if (need_tokenizer) tokenizer.deinit();
         squid::free_host(prompt_file_buf);
@@ -444,6 +551,7 @@ int main(int argc, char** argv) {
     if (!ablation_path.empty() && !model_name_explicit) model_name = "inkling-2-mini-abliterated";
 
     if (!squid::check_gpu_supported()) {
+        for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
         squid::free_host(prompt_ids_buf);
         if (need_tokenizer) tokenizer.deinit();
         squid::free_host(prompt_file_buf);
@@ -453,6 +561,7 @@ int main(int argc, char** argv) {
     squid::LoadedModel model{};
     const bool load_mtp = (mtp > 0 || command == "longctx" || command == "serve");
     if (!model.load(model_directory, quant_mode, load_mtp, ablation_path)) {
+        for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
         squid::free_host(prompt_ids_buf);
         if (need_tokenizer) tokenizer.deinit();
         squid::free_host(prompt_file_buf);

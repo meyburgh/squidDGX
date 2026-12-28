@@ -460,13 +460,14 @@ void launch_dspark_commit(
     __half* ctx_vs[MTP_LAYERS],
     int ctx_cap[MTP_LAYERS],
     KVFormat global_kv_fmt,
-    float* f_ring,              // [16, HIDDEN] (or [MAX_DSPARK_SLOTS * 16, HIDDEN] when tok_meta != nullptr)
+    float* f_ring,              // [16, HIDDEN] (or [max_dspark_slots * 16, HIDDEN] when tok_meta != nullptr)
     float* scratch_mix,         // [4, B, HIDDEN]
     float* scratch_kv,          // [B, 2*KV_DIM]
     int B, const int32_t* d_pos,
     cudaStream_t stream,
     const BatchTokenMeta* tok_meta = nullptr,
-    const int32_t* ds_page_table = nullptr);
+    const int32_t* ds_page_table = nullptr,
+    int max_dspark_slots = MAX_DSPARK_SLOTS);
 
 // Run DSpark 3-layer block forward (anchor + 7 masks = 8 rows) + 7-step Markov RNN head on GPU!
 // Writes draft_tokens[0..num_drafts-1] directly on device!

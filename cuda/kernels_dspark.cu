@@ -18,9 +18,10 @@ __global__ void dspark_mix_kernel(
     const __nv_bfloat16* __restrict__ n3,
     float* __restrict__ out_mix,          // [3, B, HIDDEN] (when out_mix_h == nullptr)
     __half* __restrict__ out_mix_h,       // [3, B, HIDDEN] (when NVFP4/FP8 linear_h used)
-    float* __restrict__ f_ring,           // [16, HIDDEN] (or [MAX_DSPARK_SLOTS*16, HIDDEN])
+    float* __restrict__ f_ring,           // [16, HIDDEN] (or [max_dspark_slots*16, HIDDEN])
     const int32_t* __restrict__ d_pos,
-    const BatchTokenMeta* __restrict__ tok_meta) {
+    const BatchTokenMeta* __restrict__ tok_meta,
+    int max_dspark_slots) {
     int b = blockIdx.x;
     int m = blockIdx.y; // 0..3
     int tid = threadIdx.x;
@@ -58,7 +59,7 @@ __global__ void dspark_mix_kernel(
     if (m == 3) {
         int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
         int pos = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
-        if (slot_id < MAX_DSPARK_SLOTS) {
+        if (slot_id >= 0 && slot_id < max_dspark_slots) {
             float* dst = f_ring + ((size_t)slot_id * SCONV_RING_SLOTS + (size_t)(pos & 15)) * HIDDEN;
             for (int d = tid; d < HIDDEN; d += 256) dst[d] = buf[d] * s * __bfloat162float(nw[d]);
         }
@@ -85,12 +86,13 @@ __global__ void dspark_store_ctx_kv_kernel(
     bool is_local,
     const int32_t* __restrict__ d_pos,
     const BatchTokenMeta* __restrict__ tok_meta,
-    const int32_t* __restrict__ ds_page_table) {
+    const int32_t* __restrict__ ds_page_table,
+    int max_dspark_slots) {
     int b = blockIdx.x;
     int h = blockIdx.y; // 0..7
     int tid = threadIdx.x; // 0..127 (full head_dim!)
     int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
-    if (slot_id >= MAX_DSPARK_SLOTS) return;
+    if (slot_id < 0 || slot_id >= max_dspark_slots) return;
     int pos = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
     int slot;
     if (is_local) {
@@ -1013,13 +1015,16 @@ void launch_dspark_commit(
     int ctx_cap[MTP_LAYERS], KVFormat global_kv_fmt,
     float* f_ring, float* scratch_mix, float* scratch_kv,
     int B, const int32_t* d_pos, cudaStream_t stream,
-    const BatchTokenMeta* tok_meta, const int32_t* ds_page_table) {
+    const BatchTokenMeta* tok_meta, const int32_t* ds_page_table,
+    int max_dspark_slots) {
+    const int eff_max_slots = (max_dspark_slots < MAX_DSPARK_SLOTS) ? max_dspark_slots : MAX_DSPARK_SLOTS;
+    if (eff_max_slots <= 0) return;
     const bool use_half = (dw.layers[0].w_kv_ctx.kind != WeightKind::BF16);
     __half* mix_h_base = use_half ? reinterpret_cast<__half*>(scratch_mix) : nullptr;
     dspark_mix_kernel<<<dim3(B, 4), 256, 0, stream>>>(
         taps, B, dw.fuse_alpha,
         dw.layers[0].dflare_norm, dw.layers[1].dflare_norm, dw.layers[2].dflare_norm,
-        dw.markov_dflare_norm, scratch_mix, mix_h_base, f_ring, d_pos, tok_meta);
+        dw.markov_dflare_norm, scratch_mix, mix_h_base, f_ring, d_pos, tok_meta, eff_max_slots);
     for (int l = 0; l < MTP_LAYERS; ++l) {
         if (use_half) {
             const __half* mix_lh = mix_h_base + (size_t)l * B * HIDDEN;
@@ -1033,16 +1038,16 @@ void launch_dspark_commit(
         const int32_t* pt = is_loc ? nullptr : ds_page_table;
         if (lfmt == KVFormat::FP8) {
             dspark_store_ctx_kv_kernel<1><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
-                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
+                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt, eff_max_slots);
         } else if (lfmt == KVFormat::Q4) {
             dspark_store_ctx_kv_kernel<2><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
-                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
+                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt, eff_max_slots);
         } else if (lfmt == KVFormat::Q4D4) {
             dspark_store_ctx_kv_kernel<3><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
-                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
+                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt, eff_max_slots);
         } else {
             dspark_store_ctx_kv_kernel<0><<<dim3(B, NUM_KV_HEADS), HEAD_DIM, 0, stream>>>(
-                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt);
+                scratch_kv, dw.layers[l].k_norm_ctx, ctx_k[l], ctx_v[l], ctx_ks[l], ctx_vs[l], ctx_cap[l], is_loc, d_pos, tok_meta, pt, eff_max_slots);
         }
     }
 }

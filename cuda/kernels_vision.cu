@@ -398,7 +398,7 @@ void launch_vision_encode(
     const size_t total_ws = off_attn + align256(max(x_bytes, out_b_bytes));
 
     uint8_t* ws = nullptr;
-    CUDA_CHECK(cudaMalloc(&ws, total_ws));
+    CUDA_CHECK(cudaMallocAsync(&ws, total_ws, stream));
 
     auto* d_x    = reinterpret_cast<__nv_bfloat16*>(ws + off_x);
     auto* d_h    = reinterpret_cast<__nv_bfloat16*>(ws + off_h);
@@ -454,8 +454,7 @@ void launch_vision_encode(
     const int out_elems = n_tok * HIDDEN;
     vis_bf16_to_f32_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(d_attn, d_out_embeds, out_elems);
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    CUDA_CHECK(cudaFree(ws));
+    CUDA_CHECK(cudaFreeAsync(ws, stream));
 }
 
 void launch_scatter_vision_embeds(

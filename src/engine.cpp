@@ -1639,11 +1639,11 @@ GenerateStats Engine::generate_with_hint(
     const bool use_mtp = (num_drafts > 0 && mw.dspark.loaded);
     const uint32_t prompt_len = static_cast<uint32_t>(prompt_len_in);
 
-    // Constrained decoding needs the logits row every step: a negative inv_temp keeps greedy
-    // argmax on the GPU but still writes post-softcap logits.
+    // Constrained decoding or first-token logits export needs the logits row: a negative inv_temp
+    // keeps exact greedy argmax on the GPU while still writing post-softcap logits.
     const float inv_temp = (sample_params.temperature >= 1e-4f)
                                ? (1.0f / sample_params.temperature)
-                               : (out_first_logits != nullptr ? 1.0f : (constrained ? -1.0f : 0.0f));
+                               : ((out_first_logits != nullptr || constrained) ? -1.0f : 0.0f);
     auto apply_constraint = [&](int32_t proposed, const float* d_row) -> int32_t {
         int32_t r = constraint.choose(constraint.ctx, proposed, nullptr);
         if (r == kConstraintNeedLogits) {
@@ -2719,7 +2719,8 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
             CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_event, 0));
             launch_dspark_commit(
                 mw.dspark, taps, ds_k_cache, ds_v_cache, ds_k_scale, ds_v_scale, ds_kv_cap,
-                kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, aux_stream, nullptr, ds_pt0);
+                kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, aux_stream, nullptr, ds_pt0,
+                static_cast<int>(max_dspark_slots));
             CUDA_CHECK(cudaEventRecord(join_event, aux_stream));
         }
         launch_lm_head_argmax(
@@ -2737,7 +2738,8 @@ void Engine::record_target_forward(int32_t batch_size, bool commit_dspark, bool 
     } else if (commit_dspark) {
         launch_dspark_commit(
             mw.dspark, taps, ds_k_cache, ds_v_cache, ds_k_scale, ds_v_scale, ds_kv_cap,
-            kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, stream, nullptr, ds_pt0);
+            kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, stream, nullptr, ds_pt0,
+            static_cast<int>(max_dspark_slots));
     }
 }
 
@@ -3067,7 +3069,8 @@ void Engine::record_batched_target_forward(
             CUDA_CHECK(cudaStreamWaitEvent(aux_stream, fork_event, 0));
             launch_dspark_commit(
                 mw.dspark, taps, ds_k_cache, ds_v_cache, ds_k_scale, ds_v_scale, ds_kv_cap,
-                kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, aux_stream, d_tok_meta, ds_pt_all);
+                kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, aux_stream, d_tok_meta, ds_pt_all,
+                static_cast<int>(max_dspark_slots));
             CUDA_CHECK(cudaEventRecord(join_event, aux_stream));
         }
         launch_lm_head_argmax(
@@ -3085,7 +3088,8 @@ void Engine::record_batched_target_forward(
     } else if (commit_dspark && mw.dspark.loaded) {
         launch_dspark_commit(
             mw.dspark, taps, ds_k_cache, ds_v_cache, ds_k_scale, ds_v_scale, ds_kv_cap,
-            kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, stream, d_tok_meta, ds_pt_all);
+            kv_format, ds_f_ring, ds_mix, ds_kv, batch_size, d_pos, stream, d_tok_meta, ds_pt_all,
+            static_cast<int>(max_dspark_slots));
     }
 }
 
@@ -3095,10 +3099,11 @@ cudaGraphExec_t Engine::get_or_capture_batch_graph(
     if (!use_graphs) return nullptr;
     const int32_t w_bucket = (max_seq_width <= 1) ? 1 : (max_seq_width <= 2) ? 2 : (max_seq_width <= 4) ? 4 : 8;
     for (size_t i = 0; i < BATCH_GRAPH_CACHE_MAX; ++i) {
-        const auto& e = batch_graphs[i];
+        auto& e = batch_graphs[i];
         if (e.valid && e.B == batch_size && e.num_seqs == num_seqs && e.w_bucket == w_bucket &&
             e.ctx_bucket == ctx_bucket && e.commit_dspark == commit_dspark &&
             e.is_verify == is_verify && e.draft_sig == draft_sig) {
+            e.last_used = ++batch_graph_clock;
             return e.exec;
         }
     }
@@ -3106,7 +3111,19 @@ cudaGraphExec_t Engine::get_or_capture_batch_graph(
     for (size_t i = 0; i < BATCH_GRAPH_CACHE_MAX; ++i) {
         if (!batch_graphs[i].valid) { free_idx = i; break; }
     }
-    if (free_idx == BATCH_GRAPH_CACHE_MAX) return nullptr;
+    if (free_idx == BATCH_GRAPH_CACHE_MAX) {
+        size_t lru_idx = 0;
+        for (size_t i = 1; i < BATCH_GRAPH_CACHE_MAX; ++i) {
+            if (batch_graphs[i].last_used < batch_graphs[lru_idx].last_used) {
+                lru_idx = i;
+            }
+        }
+        if (batch_graphs[lru_idx].exec) {
+            CUDA_CHECK(cudaGraphExecDestroy(batch_graphs[lru_idx].exec));
+        }
+        batch_graphs[lru_idx] = BatchGraphEntry{};
+        free_idx = lru_idx;
+    }
 
     const ModelWeights& mw = model->mw;
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -3169,7 +3186,7 @@ cudaGraphExec_t Engine::get_or_capture_batch_graph(
     }
     record_batched_target_forward(batch_size, num_seqs, w_bucket, commit_dspark, true, is_verify, ctx_bucket);
     cudaGraphExec_t exec = end_capture_and_instantiate(stream);
-    batch_graphs[free_idx] = {true, batch_size, num_seqs, w_bucket, ctx_bucket, commit_dspark, is_verify, draft_sig, exec};
+    batch_graphs[free_idx] = {true, batch_size, num_seqs, w_bucket, ctx_bucket, commit_dspark, is_verify, draft_sig, ++batch_graph_clock, exec};
     return exec;
 }
 
@@ -3193,7 +3210,7 @@ int32_t Engine::prefill_slot_chunk(
     }
 
     if (is_final) {
-        const float inv_t = (sp.temperature >= 1e-4f) ? (1.0f / sp.temperature) : (out_first_logits ? 1.0f : 0.0f);
+        const float inv_t = (sp.temperature >= 1e-4f) ? (1.0f / sp.temperature) : (out_first_logits ? -1.0f : 0.0f);
         const bool need_logits = (inv_t != 0.0f) || (out_first_logits != nullptr);
         std::memset(h_batch_io->sample_cfgs, 0, sizeof(h_batch_io->sample_cfgs));
         h_batch_io->sample_cfgs[slot_id] = {inv_t, sp.top_p, sp.top_k, 0u, sp.seed};

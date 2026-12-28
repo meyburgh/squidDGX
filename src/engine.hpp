@@ -252,6 +252,7 @@ struct BatchGraphEntry {
     bool commit_dspark = false;
     bool is_verify = false;
     uint64_t draft_sig = 0;
+    uint64_t last_used = 0;
     cudaGraphExec_t exec = nullptr;
 };
 
@@ -416,6 +417,7 @@ struct Engine {
     bool use_prompt_lookup = true;
     cudaGraphExec_t prefill_b8_graph_exec[2]{};
     BatchGraphEntry batch_graphs[BATCH_GRAPH_CACHE_MAX]{};
+    uint64_t batch_graph_clock = 0;
 
     // Pinned coherent decode results & lookup draft staging
     DecodeResult* h_decode_result = nullptr;

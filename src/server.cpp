@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <condition_variable>
@@ -687,7 +688,10 @@ inline size_t utf8_safe_holdback_end(std::string_view full, size_t emitted_len, 
 
 enum class ToolChoiceMode : uint8_t { Auto, None, Required };
 
-bool parse_tool_choice(std::string_view body, size_t& pos, ToolChoiceMode* out) {
+bool parse_tool_choice(std::string_view body, size_t& pos, ToolChoiceMode* out,
+                       char* forced_name_buf = nullptr, size_t forced_name_cap = 0,
+                       std::string_view* forced_name_out = nullptr) {
+    if (forced_name_out) *forced_name_out = {};
     skip_ws(body, pos);
     if (pos >= body.size()) return false;
     if (body[pos] == '"') {
@@ -703,7 +707,59 @@ bool parse_tool_choice(std::string_view body, size_t& pos, ToolChoiceMode* out) 
     skip_json_value(body, pos);
     const std::string_view raw = trim_ascii_ws(body.substr(start, pos - start));
     if (raw == "null") { *out = ToolChoiceMode::Auto; return true; }
-    if (!raw.empty() && raw[0] == '{') { *out = ToolChoiceMode::Required; return true; }
+    if (raw.size() >= 2 && raw.front() == '{' && raw.back() == '}') {
+        char type_buf[32];
+        std::string_view tc_type;
+        if (!extract_string_field(raw, "type", type_buf, sizeof(type_buf), &tc_type) || tc_type != "function") {
+            return false;
+        }
+        std::string_view fn_raw;
+        if (!extract_raw_field(raw, "function", &fn_raw)) return false;
+        fn_raw = trim_ascii_ws(fn_raw);
+        if (fn_raw.size() < 2 || fn_raw.front() != '{' || fn_raw.back() != '}') return false;
+        char local_name_buf[256];
+        char* dst_buf = (forced_name_buf && forced_name_cap > 0) ? forced_name_buf : local_name_buf;
+        const size_t dst_cap = (forced_name_buf && forced_name_cap > 0) ? forced_name_cap : sizeof(local_name_buf);
+        std::string_view fn_name;
+        if (!extract_string_field(fn_raw, "name", dst_buf, dst_cap, &fn_name) || fn_name.empty()) {
+            return false;
+        }
+        *out = ToolChoiceMode::Required;
+        if (forced_name_out) *forced_name_out = fn_name;
+        return true;
+    }
+    return false;
+}
+
+bool filter_tools_by_name(std::string_view tools_json, std::string_view target_name, std::string* out_filtered) {
+    tools_json = trim_ascii_ws(tools_json);
+    if (tools_json.size() < 2 || tools_json.front() != '[' || target_name.empty()) return false;
+    size_t tp = 1;
+    for (uint32_t it = 0; tp < tools_json.size() && it < 256; ++it) {
+        skip_ws(tools_json, tp);
+        if (tp >= tools_json.size() || tools_json[tp] == ']') break;
+        const size_t t_start = tp;
+        skip_json_value(tools_json, tp);
+        const std::string_view tool_obj = trim_ascii_ws(tools_json.substr(t_start, tp - t_start));
+        if (tool_obj.size() >= 2 && tool_obj.front() == '{') {
+            std::string_view fn_obj = tool_obj;
+            (void)extract_raw_field(tool_obj, "function", &fn_obj);
+            char tname_buf[256];
+            std::string_view tname;
+            if (extract_string_field(fn_obj, "name", tname_buf, sizeof(tname_buf), &tname) && tname == target_name) {
+                if (out_filtered) {
+                    out_filtered->clear();
+                    out_filtered->reserve(tool_obj.size() + 2);
+                    out_filtered->push_back('[');
+                    out_filtered->append(tool_obj.data(), tool_obj.size());
+                    out_filtered->push_back(']');
+                }
+                return true;
+            }
+        }
+        skip_ws(tools_json, tp);
+        if (tp < tools_json.size() && tools_json[tp] == ',') ++tp;
+    }
     return false;
 }
 
@@ -1196,6 +1252,10 @@ HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap) {
     return {HttpReadStatus::Ok, {method, path, auth_header, std::string_view(buffer + body_start, content_len)}, ""};
 }
 
+inline float safe_logit(float v) {
+    return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v;
+}
+
 // Picks a token for which valid(t) holds, from one step's logits: greedy at temperature 0,
 // otherwise sampled among the best valid candidates with temperature/top_p/top_k.
 // `order` is [VOCAB_UNPADDED] scratch. Returns -1 if no token is valid.
@@ -1205,7 +1265,7 @@ int32_t pick_valid_token(const float* logits, int32_t* order, float temperature,
     const int32_t V = VOCAB_UNPADDED;
     const int32_t want = (temperature < 1e-4f) ? 1 : (top_k > 0 ? std::min(top_k, 64) : 64);
     constexpr int32_t kTop = 2048;
-    auto by_logit = [logits](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+    auto by_logit = [logits](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
     std::iota(order, order + V, 0);
     std::nth_element(order, order + kTop, order + V, by_logit);
     std::sort(order, order + kTop, by_logit);
@@ -1218,10 +1278,10 @@ int32_t pick_valid_token(const float* logits, int32_t* order, float temperature,
         // Rare: nothing the model favours is valid here. Scan the rest of the vocabulary in O(V).
         if (want == 1) {
             int32_t best_id = -1;
-            float best_val = -INFINITY;
+            float best_val = -std::numeric_limits<float>::infinity();
             for (int32_t i = kTop; i < V; ++i) {
                 const int32_t id = order[i];
-                const float v = logits[id];
+                const float v = safe_logit(logits[id]);
                 if ((best_id < 0 || v > best_val) && valid(id)) {
                     best_id = id;
                     best_val = v;
@@ -1230,7 +1290,7 @@ int32_t pick_valid_token(const float* logits, int32_t* order, float temperature,
             if (best_id >= 0) picked[n++] = best_id;
         } else {
             // Min-heap of size <= want (smallest logit at picked[0]).
-            auto min_cmp = [logits](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+            auto min_cmp = [logits](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
             for (int32_t i = kTop; i < V; ++i) {
                 const int32_t id = order[i];
                 if (n < want) {
@@ -1238,7 +1298,7 @@ int32_t pick_valid_token(const float* logits, int32_t* order, float temperature,
                         picked[n++] = id;
                         if (n == want) std::make_heap(picked, picked + n, min_cmp);
                     }
-                } else if (logits[id] > logits[picked[0]] && valid(id)) {
+                } else if (safe_logit(logits[id]) > safe_logit(logits[picked[0]]) && valid(id)) {
                     std::pop_heap(picked, picked + n, min_cmp);
                     picked[n - 1] = id;
                     std::push_heap(picked, picked + n, min_cmp);
@@ -1251,8 +1311,14 @@ int32_t pick_valid_token(const float* logits, int32_t* order, float temperature,
     if (n == 1) return picked[0];
     double w[64];
     double z = 0.0;
-    const double mx = logits[picked[0]];
-    for (int32_t i = 0; i < n; ++i) { w[i] = std::exp((logits[picked[i]] - mx) / temperature); z += w[i]; }
+    const double mx = safe_logit(logits[picked[0]]);
+    if (!std::isfinite(mx)) return picked[0];
+    for (int32_t i = 0; i < n; ++i) {
+        const double li = safe_logit(logits[picked[i]]);
+        w[i] = std::isfinite(li) ? std::exp((li - mx) / temperature) : 0.0;
+        z += w[i];
+    }
+    if (!(z > 0.0) || !std::isfinite(z)) return picked[0];
     int32_t keep = n;
     double cum = 0.0;
     for (int32_t i = 0; i < n; ++i) {
@@ -1610,6 +1676,8 @@ void handle_chat_completions(
     bool has_max_reasoning = false;
     int32_t req_mtp = static_cast<int32_t>(config.default_mtp);
     ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
+    char forced_tool_buf[256];
+    std::string_view forced_tool_name;
     bool invalid_tool_choice = false;
     StopList stops{};
 
@@ -1637,7 +1705,7 @@ void handle_chat_completions(
         } else if (k == "tools") {
             const size_t start = pos; skip_json_value(body, pos); tools_json = body.substr(start, pos - start);
         } else if (k == "tool_choice") {
-            if (!parse_tool_choice(body, pos, &tool_choice)) invalid_tool_choice = true;
+            if (!parse_tool_choice(body, pos, &tool_choice, forced_tool_buf, sizeof(forced_tool_buf), &forced_tool_name)) invalid_tool_choice = true;
         } else if (k == "model") {
             std::string_view ms;
             if (parse_json_string(body, pos, req_model_buf, sizeof(req_model_buf), &ms)) req_model = ms;
@@ -1729,7 +1797,15 @@ void handle_chat_completions(
         }
     }
 
-    const std::string_view effective_tools_json = (tool_choice == ToolChoiceMode::None) ? std::string_view{} : tools_json;
+    std::string filtered_tools_storage;
+    std::string_view effective_tools_json = (tool_choice == ToolChoiceMode::None) ? std::string_view{} : tools_json;
+    if (!forced_tool_name.empty()) {
+        if (!filter_tools_by_name(tools_json, forced_tool_name, &filtered_tools_storage)) {
+            send_error_json(fd, 400, "Requested 'tool_choice' function not found in 'tools'", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
+            return;
+        }
+        effective_tools_json = filtered_tools_storage;
+    }
     const bool has_tools = json_array_has_items(effective_tools_json);
     const bool require_tool_call = (tool_choice == ToolChoiceMode::Required && has_tools && !json_constrained);
     const bool allow_tool_calls = (tool_choice != ToolChoiceMode::None);
@@ -3829,6 +3905,8 @@ void handle_chat_completions_batched(
     bool has_max_reasoning = false;
     int32_t req_mtp = static_cast<int32_t>(config.default_mtp);
     ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
+    char forced_tool_buf[256];
+    std::string_view forced_tool_name;
     bool invalid_tool_choice = false;
     StopList stops{};
 
@@ -3856,7 +3934,7 @@ void handle_chat_completions_batched(
         } else if (k == "tools") {
             const size_t start = pos; skip_json_value(body, pos); tools_json = body.substr(start, pos - start);
         } else if (k == "tool_choice") {
-            if (!parse_tool_choice(body, pos, &tool_choice)) invalid_tool_choice = true;
+            if (!parse_tool_choice(body, pos, &tool_choice, forced_tool_buf, sizeof(forced_tool_buf), &forced_tool_name)) invalid_tool_choice = true;
         } else if (k == "model") {
             std::string_view ms;
             if (parse_json_string(body, pos, req_model_buf, sizeof(req_model_buf), &ms)) req_model = ms;
@@ -3934,13 +4012,19 @@ void handle_chat_completions_batched(
             return;
         }
     }
+    if (!forced_tool_name.empty()) {
+        if (!filter_tools_by_name(tools_json, forced_tool_name, nullptr)) {
+            send_error_json(fd, 400, "Requested 'tool_choice' function not found in 'tools'", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
+    }
     const std::string_view effective_tools_json = (tool_choice == ToolChoiceMode::None) ? std::string_view{} : tools_json;
     const bool has_tools = json_array_has_items(effective_tools_json);
     const bool allow_tool_calls = (tool_choice != ToolChoiceMode::None);
     const bool has_images_hint = contains_ignore_case(messages_json, "image_url") ||
                                  contains_ignore_case(messages_json, "\"image\"") ||
                                  contains_ignore_case(messages_json, "\"input_image\"");
-    if (json_constrained || has_images_hint || (has_tools && (config.constrain_tool_calls || tool_choice == ToolChoiceMode::Required))) {
+    if (json_constrained || has_images_hint || !forced_tool_name.empty() || (has_tools && (config.constrain_tool_calls || tool_choice == ToolChoiceMode::Required))) {
         EngineLock engine_lock;
         handle_chat_completions(fd, body, engine, tokenizer, config, shared_buffers, prng_state);
         return;

@@ -2203,7 +2203,7 @@ void test_utf8_stop_holdback_and_semif_special_isolation() {
     SQUID_ASSERT(::unlink(tok_path.c_str()) == 0);
     SQUID_ASSERT(::rmdir(tmpdir) == 0);
 
-    // 3. O(V) top-K min-heap fallback parity with full sort
+    // 3. O(V) top-K min-heap fallback parity with full sort (including NaN-safe ordering)
     {
         constexpr int32_t V = 10000;
         constexpr int32_t kWant = 64;
@@ -2213,10 +2213,28 @@ void test_utf8_stop_holdback_and_semif_special_isolation() {
             rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
             logits[i] = static_cast<float>(static_cast<int32_t>(rng & 0xFFFF) - 32768) * 0.01f;
         }
-        auto valid = [](int32_t id) { return (id % 37) == 0; };
-        auto by_logit = [&](int32_t a, int32_t b) { return logits[a] > logits[b]; };
-        auto min_cmp = [&](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+        // Inject NaNs including at early valid indices (0, 37, 74)
+        for (int32_t i = 0; i < 150; i += 37) logits[i] = std::numeric_limits<float>::quiet_NaN();
+        logits[5000] = std::numeric_limits<float>::quiet_NaN();
 
+        auto safe_logit = [](float v) { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; };
+        auto valid = [](int32_t id) { return (id % 37) == 0; };
+        auto by_logit = [&](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
+        auto min_cmp = [&](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
+
+        // want == 1 NaN-safe scan: early valid NaN must not freeze best_val
+        int32_t best_id = -1;
+        float best_val = -std::numeric_limits<float>::infinity();
+        for (int32_t id = 0; id < V; ++id) {
+            const float v = safe_logit(logits[id]);
+            if ((best_id < 0 || v > best_val) && valid(id)) {
+                best_id = id;
+                best_val = v;
+            }
+        }
+        SQUID_ASSERT(best_id >= 0 && std::isfinite(logits[best_id]));
+
+        // want > 1 NaN-safe min-heap
         int32_t heap_picked[kWant];
         int32_t n = 0;
         for (int32_t id = 0; id < V; ++id) {
@@ -2225,7 +2243,7 @@ void test_utf8_stop_holdback_and_semif_special_isolation() {
                     heap_picked[n++] = id;
                     if (n == kWant) std::make_heap(heap_picked, heap_picked + n, min_cmp);
                 }
-            } else if (logits[id] > logits[heap_picked[0]] && valid(id)) {
+            } else if (safe_logit(logits[id]) > safe_logit(logits[heap_picked[0]]) && valid(id)) {
                 std::pop_heap(heap_picked, heap_picked + n, min_cmp);
                 heap_picked[n - 1] = id;
                 std::push_heap(heap_picked, heap_picked + n, min_cmp);
@@ -2237,8 +2255,10 @@ void test_utf8_stop_holdback_and_semif_special_isolation() {
         for (int32_t id = 0; id < V; ++id) if (valid(id)) ref.push_back(id);
         std::sort(ref.begin(), ref.end(), by_logit);
         SQUID_ASSERT(n == kWant);
+        SQUID_ASSERT(best_id == ref[0]);
         for (int32_t i = 0; i < kWant; ++i) {
-            SQUID_ASSERT(logits[heap_picked[i]] == logits[ref[i]]);
+            SQUID_ASSERT(safe_logit(logits[heap_picked[i]]) == safe_logit(logits[ref[i]]));
+            SQUID_ASSERT(std::isfinite(logits[heap_picked[i]]));
         }
     }
 }

@@ -5,6 +5,7 @@ CXX       := g++
 BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/squidDGX
 TEST_BIN  := $(BUILD_DIR)/test_unit
+TEST_CUDA := $(BUILD_DIR)/test_cuda
 
 # GPU targets (space-separated SM numbers; an "a" suffix selects the arch-specific
 # target needed for hardware FP4 conversion). Defaults cover:
@@ -42,7 +43,7 @@ CPP_SRCS  := src/safetensors.cpp src/weights.cpp src/tokenizer.cpp src/json_cons
              src/vision.cpp src/lora.cpp src/direct_io_uring.cpp src/engine.cpp src/server.cpp src/main.cpp
 CPP_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/cpp_%.o,$(CPP_SRCS))
 
-.PHONY: all test clean
+.PHONY: all test test_cuda clean
 
 all: $(TARGET)
 
@@ -63,6 +64,12 @@ $(TEST_BIN): tests/test_unit.cpp cuda/config.hpp cuda/kv_d4_lattice.cuh cuda/kv_
 
 test: $(TEST_BIN)
 	./$(TEST_BIN)
+
+$(TEST_CUDA): tests/test_cuda_kernels.cu $(CUDA_HDRS) $(BUILD_DIR)/cu_kernels_dspark.o $(BUILD_DIR)/cu_kernels_inkling.o $(BUILD_DIR)/cu_kernels_gemv.o $(BUILD_DIR)/cu_kernels_lora.o | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) tests/test_cuda_kernels.cu $(BUILD_DIR)/cu_kernels_dspark.o $(BUILD_DIR)/cu_kernels_inkling.o $(BUILD_DIR)/cu_kernels_gemv.o $(BUILD_DIR)/cu_kernels_lora.o -o $@ -L$(CUDA_PATH)/lib64 -lcudart -lm
+
+test_cuda: $(TEST_CUDA)
+	./$(TEST_CUDA)
 
 clean:
 	rm -rf $(BUILD_DIR)

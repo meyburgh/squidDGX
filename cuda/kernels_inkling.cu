@@ -890,9 +890,9 @@ local_tail_attn_tc_kernel(
     int m_tile = warp >> 2;
 
     // 20.7 KB SMEM total per CTA.
-    __shared__ __half s_r[32][D_REL];      // 1,024 B
-    __shared__ __half s_rp[72][D_REL];     // 2,304 B
-    __shared__ union {
+    __shared__ alignas(16) __half s_r[32][D_REL];      // 1,024 B
+    __shared__ alignas(16) __half s_rp[72][D_REL];     // 2,304 B
+    __shared__ alignas(16) union {
         __half s_kv[64][HEAD_DIM + 8];     // 17,408 B
         struct {
             float m[8][4];
@@ -1359,9 +1359,9 @@ local_tail_attn_tc_batched_kernel(
     const int slice = warp & 3;
     const int m_tile = warp >> 2;
 
-    __shared__ __half s_r[32][D_REL];
-    __shared__ __half s_rp[72][D_REL];
-    __shared__ union {
+    __shared__ alignas(16) __half s_r[32][D_REL];
+    __shared__ alignas(16) __half s_rp[72][D_REL];
+    __shared__ alignas(16) union {
         __half s_kv[64][HEAD_DIM + 8];
         struct {
             float m[8][4];

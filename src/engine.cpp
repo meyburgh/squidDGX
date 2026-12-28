@@ -318,7 +318,8 @@ uint32_t Engine::fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx,
 
 bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in) {
     SQUID_ASSERT(loaded != nullptr);
-    SQUID_ASSERT(max_ctx >= 64);
+    // Global KV is addressed through whole pages; a partial last page would have no page-table entry.
+    SQUID_ASSERT(max_ctx >= static_cast<uint32_t>(KV_PAGE_SIZE) && max_ctx % static_cast<uint32_t>(KV_PAGE_SIZE) == 0);
     SQUID_ASSERT(arena.base_ptr == nullptr);
 
     model = loaded;
@@ -600,7 +601,7 @@ void Engine::reset() {
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-void Engine::release_live_prefix_cache(bool park_first) {
+void Engine::release_live_prefix_cache(bool park_first, int32_t keep_parked_slot) {
     PrefixCache& pc = prefix_cache;
     if (!pc.enabled) return;
     bool has_ckpt = false;
@@ -613,7 +614,7 @@ void Engine::release_live_prefix_cache(bool park_first) {
     // session while identity_page_table_ready is still true, then invalidate live state
     // unconditionally so a later exclusive turn can never reuse overwritten KV pages.
     if (park_first && identity_page_table_ready && pc.session_len >= PARK_MIN_TOKENS) {
-        park_live_session(-1);
+        park_live_session(keep_parked_slot);
     }
     pc.session_len = 0;
     pc.session_use_mtp = false;
@@ -626,9 +627,9 @@ void Engine::release_live_prefix_cache(bool park_first) {
     }
 }
 
-void Engine::reset_slot(int slot_id) {
+void Engine::reset_slot(int slot_id, int32_t keep_parked_slot) {
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
-    release_live_prefix_cache(true);
+    release_live_prefix_cache(true, keep_parked_slot);
     identity_page_table_ready = false;
     kv_pool.release_slot(slot_id);
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
@@ -822,6 +823,7 @@ void Engine::deinit_prefix_cache() {
         ps.tokens_cap = 0;
         ps.global_kv_bytes = 0;
         ps.global_kv_cap = 0;
+        ps.kv_cap_tokens = 0;
     }
     prefix_cache.disk_io.deinit();
     prefix_cache.session_dir.clear();
@@ -829,6 +831,8 @@ void Engine::deinit_prefix_cache() {
     prefix_cache.enabled = false;
     prefix_cache.parked_count = 0;
     prefix_cache.use_clock = 0;
+    for (PromptEnd& e : prefix_cache.prompt_ends) e = PromptEnd{};
+    prefix_cache.prompt_end_next = 0;
     prefix_cache.local_state_bytes = 0;
     prefix_cache.session_len = 0;
     prefix_cache.session_use_mtp = false;
@@ -868,39 +872,49 @@ size_t Engine::compute_global_kv_prefix_bytes(uint32_t token_count) const {
         ds_f_ring != nullptr, static_cast<uint32_t>(ds_kv_cap[1]));
 }
 
-void Engine::save_local_state_checkpoint(size_t slot_idx, uint32_t pos) {
-    SQUID_ASSERT(prefix_cache.enabled && slot_idx < PREFIX_CHECKPOINT_COUNT);
-    LocalStateCheckpoint& ckpt = prefix_cache.checkpoints[slot_idx];
-    uint8_t* dst = ckpt.data;
+// Copies one slot's non-global state (local KV, sconv rings, DSpark local KV and f_ring).
+// Without with_dspark the DSpark part of buf keeps its place but is not transferred.
+void Engine::copy_local_state(int slot_id, uint8_t* buf, bool save_d2h, bool with_dspark) {
+    const size_t s = static_cast<size_t>(slot_id);
     size_t off = 0;
-
+    auto xfer = [&](void* base, size_t slot_bytes, bool enabled = true) {
+        uint8_t* dev = static_cast<uint8_t*>(base) + s * slot_bytes;
+        if (enabled) {
+            if (save_d2h) CUDA_CHECK(cudaMemcpyAsync(buf + off, dev, slot_bytes, cudaMemcpyDeviceToHost, stream));
+            else          CUDA_CHECK(cudaMemcpyAsync(dev, buf + off, slot_bytes, cudaMemcpyHostToDevice, stream));
+        }
+        off += slot_bytes;
+    };
+    constexpr size_t kKvRing = static_cast<size_t>(SCONV_RING_SLOTS) * KV_DIM * 4;
+    constexpr size_t kHRing = static_cast<size_t>(SCONV_RING_SLOTS) * HIDDEN * 4;
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
         if (!schedule[vi].is_global) {
             const size_t kv_bytes = static_cast<size_t>(kv_cap[vi]) * KV_DIM * 2;
-            CUDA_CHECK(cudaMemcpyAsync(dst + off, k_cache[vi], kv_bytes, cudaMemcpyDeviceToHost, stream));
-            off += kv_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(dst + off, v_cache[vi], kv_bytes, cudaMemcpyDeviceToHost, stream));
-            off += kv_bytes;
+            xfer(k_cache[vi], kv_bytes);
+            xfer(v_cache[vi], kv_bytes);
         }
-        constexpr size_t kKvRing = SCONV_RING_SLOTS * KV_DIM * 4;
-        constexpr size_t kHRing = SCONV_RING_SLOTS * HIDDEN * 4;
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, k_ring[vi], kKvRing, cudaMemcpyDeviceToHost, stream)); off += kKvRing;
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, v_ring[vi], kKvRing, cudaMemcpyDeviceToHost, stream)); off += kKvRing;
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, attn_ring[vi], kHRing, cudaMemcpyDeviceToHost, stream)); off += kHRing;
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, mlp_ring[vi], kHRing, cudaMemcpyDeviceToHost, stream)); off += kHRing;
+        xfer(k_ring[vi], kKvRing);
+        xfer(v_ring[vi], kKvRing);
+        xfer(attn_ring[vi], kHRing);
+        xfer(mlp_ring[vi], kHRing);
     }
     if (ds_f_ring) {
+        SQUID_ASSERT(!with_dspark || static_cast<uint32_t>(slot_id) < max_dspark_slots);
         for (int ml = 0; ml < MTP_LAYERS; ++ml) {
-            if (is_mtp_local_layer(ml)) {
-                const size_t kv_bytes = static_cast<size_t>(ds_kv_cap[ml]) * KV_DIM * 2;
-                CUDA_CHECK(cudaMemcpyAsync(dst + off, ds_k_cache[ml], kv_bytes, cudaMemcpyDeviceToHost, stream)); off += kv_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(dst + off, ds_v_cache[ml], kv_bytes, cudaMemcpyDeviceToHost, stream)); off += kv_bytes;
-            }
+            if (!is_mtp_local_layer(ml)) continue;
+            const size_t kv_bytes = static_cast<size_t>(ds_kv_cap[ml]) * KV_DIM * 2;
+            xfer(ds_k_cache[ml], kv_bytes, with_dspark);
+            xfer(ds_v_cache[ml], kv_bytes, with_dspark);
         }
-        constexpr size_t kFr = SCONV_RING_SLOTS * HIDDEN * 4;
-        CUDA_CHECK(cudaMemcpyAsync(dst + off, ds_f_ring, kFr, cudaMemcpyDeviceToHost, stream)); off += kFr;
+        xfer(ds_f_ring, kHRing, with_dspark);
     }
     SQUID_ASSERT(off == prefix_cache.local_state_bytes);
+}
+
+void Engine::save_local_state_checkpoint(size_t slot_idx, uint32_t pos) {
+    SQUID_ASSERT(prefix_cache.enabled && slot_idx < PREFIX_CHECKPOINT_COUNT);
+    LocalStateCheckpoint& ckpt = prefix_cache.checkpoints[slot_idx];
+    copy_local_state(0, ckpt.data, true, true);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     ckpt.pos = pos;
     ckpt.valid = true;
@@ -910,34 +924,7 @@ void Engine::restore_local_state_checkpoint(size_t slot_idx) {
     SQUID_ASSERT(prefix_cache.enabled && slot_idx < PREFIX_CHECKPOINT_COUNT);
     const LocalStateCheckpoint& ckpt = prefix_cache.checkpoints[slot_idx];
     SQUID_ASSERT(ckpt.valid);
-    const uint8_t* src = ckpt.data;
-    size_t off = 0;
-
-    for (int vi = 0; vi < NUM_VISITS; ++vi) {
-        if (!schedule[vi].is_global) {
-            const size_t kv_bytes = static_cast<size_t>(kv_cap[vi]) * KV_DIM * 2;
-            CUDA_CHECK(cudaMemcpyAsync(k_cache[vi], src + off, kv_bytes, cudaMemcpyHostToDevice, stream)); off += kv_bytes;
-            CUDA_CHECK(cudaMemcpyAsync(v_cache[vi], src + off, kv_bytes, cudaMemcpyHostToDevice, stream)); off += kv_bytes;
-        }
-        constexpr size_t kKvRing = SCONV_RING_SLOTS * KV_DIM * 4;
-        constexpr size_t kHRing = SCONV_RING_SLOTS * HIDDEN * 4;
-        CUDA_CHECK(cudaMemcpyAsync(k_ring[vi], src + off, kKvRing, cudaMemcpyHostToDevice, stream)); off += kKvRing;
-        CUDA_CHECK(cudaMemcpyAsync(v_ring[vi], src + off, kKvRing, cudaMemcpyHostToDevice, stream)); off += kKvRing;
-        CUDA_CHECK(cudaMemcpyAsync(attn_ring[vi], src + off, kHRing, cudaMemcpyHostToDevice, stream)); off += kHRing;
-        CUDA_CHECK(cudaMemcpyAsync(mlp_ring[vi], src + off, kHRing, cudaMemcpyHostToDevice, stream)); off += kHRing;
-    }
-    if (ds_f_ring) {
-        for (int ml = 0; ml < MTP_LAYERS; ++ml) {
-            if (is_mtp_local_layer(ml)) {
-                const size_t kv_bytes = static_cast<size_t>(ds_kv_cap[ml]) * KV_DIM * 2;
-                CUDA_CHECK(cudaMemcpyAsync(ds_k_cache[ml], src + off, kv_bytes, cudaMemcpyHostToDevice, stream)); off += kv_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(ds_v_cache[ml], src + off, kv_bytes, cudaMemcpyHostToDevice, stream)); off += kv_bytes;
-            }
-        }
-        constexpr size_t kFr = SCONV_RING_SLOTS * HIDDEN * 4;
-        CUDA_CHECK(cudaMemcpyAsync(ds_f_ring, src + off, kFr, cudaMemcpyHostToDevice, stream)); off += kFr;
-    }
-    SQUID_ASSERT(off == prefix_cache.local_state_bytes);
+    copy_local_state(0, ckpt.data, false, true);
 }
 
 void Engine::copy_global_kv_shield(uint32_t token_count, bool save_d2h) {
@@ -948,48 +935,190 @@ void Engine::copy_global_kv_shield(uint32_t token_count, bool save_d2h) {
 void Engine::rebuild_qbox_pages(uint32_t token_count) {
     if (qbox_topk == 0u || token_count == 0u) return;
     ensure_identity_page_table_slot0();
+    rebuild_qbox_pages(token_count, d_page_table);
+}
+
+void Engine::rebuild_qbox_pages(uint32_t token_count, const int32_t* page_table) {
+    if (qbox_topk == 0u || token_count == 0u) return;
     const uint32_t clamped = std::min<uint32_t>(token_count, context_tokens_max);
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
         if (!schedule[vi].is_global || qbox_pages[vi] == nullptr) continue;
         launch_qbox_build_prefill_pages(
             k_cache[vi], k_scale[vi], kv_format, kv_cap[vi],
-            0, static_cast<int>(clamped), d_page_table, qbox_pages[vi], stream);
+            0, static_cast<int>(clamped), page_table, qbox_pages[vi], stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-void Engine::copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h) {
+void Engine::copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h, uint32_t layout_tokens) {
     SQUID_ASSERT(token_count > 0);
-    const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, token_count);
+    if (layout_tokens == 0) layout_tokens = token_count;
+    SQUID_ASSERT(token_count <= layout_tokens);
     size_t off = 0;
-
-    auto xfer = [&](void* dev, size_t nbytes) {
+    auto xfer = [&](void* dev, size_t nbytes, size_t stride) {
+        if (nbytes == 0) return;
         if (save_d2h) CUDA_CHECK(cudaMemcpyAsync(buf + off, dev, nbytes, cudaMemcpyDeviceToHost, stream));
         else          CUDA_CHECK(cudaMemcpyAsync(dev, buf + off, nbytes, cudaMemcpyHostToDevice, stream));
-        off += nbytes;
+        off += stride;
     };
-
+    auto pair = [&](void* k, void* v, __half* ks, __half* vs, uint32_t cap) {
+        const GlobalKVBytes sz = global_kv_bytes_for_tokens(kv_format, std::min(token_count, cap));
+        const GlobalKVBytes st = global_kv_bytes_for_tokens(kv_format, std::min(layout_tokens, cap));
+        xfer(k, sz.data, st.data);
+        xfer(v, sz.data, st.data);
+        xfer(ks, sz.scale, st.scale);
+        xfer(vs, sz.scale, st.scale);
+    };
     for (int vi = 0; vi < NUM_VISITS; ++vi) {
-        if (!schedule[vi].is_global) continue;
-        xfer(k_cache[vi], sz.data);
-        xfer(v_cache[vi], sz.data);
-        if (sz.scale > 0) {
-            xfer(k_scale[vi], sz.scale);
-            xfer(v_scale[vi], sz.scale);
-        }
+        if (schedule[vi].is_global) pair(k_cache[vi], v_cache[vi], k_scale[vi], v_scale[vi], UINT32_MAX);
     }
-    if (ds_f_ring) {
-        const uint32_t ds_tokens = std::min(token_count, static_cast<uint32_t>(ds_kv_cap[1]));
-        const GlobalKVBytes dsz = global_kv_bytes_for_tokens(kv_format, ds_tokens);
-        xfer(ds_k_cache[1], dsz.data);
-        xfer(ds_v_cache[1], dsz.data);
-        if (dsz.scale > 0) {
-            xfer(ds_k_scale[1], dsz.scale);
-            xfer(ds_v_scale[1], dsz.scale);
-        }
-    }
+    if (ds_f_ring) pair(ds_k_cache[1], ds_v_cache[1], ds_k_scale[1], ds_v_scale[1], static_cast<uint32_t>(ds_kv_cap[1]));
     SQUID_ASSERT(off <= buf_cap);
     CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+// Moves a parked conversation's KV from its capacity layout to the exact-length layout used on disk.
+void Engine::compact_parked_kv(ParkedSession& ps) {
+    if (ps.kv_cap_tokens == ps.len) return;
+    SQUID_ASSERT(ps.global_kv && ps.len < ps.kv_cap_tokens);
+    size_t src = 0, dst = 0;
+    auto move = [&](size_t bpt, uint32_t cap) {  // segments only move down, in ascending order
+        const size_t nbytes = std::min(ps.len, cap) * bpt;
+        if (dst != src) std::memmove(ps.global_kv + dst, ps.global_kv + src, nbytes);
+        dst += nbytes;
+        src += std::min(ps.kv_cap_tokens, cap) * bpt;
+    };
+    const GlobalKVBytes per_tok = global_kv_bytes_for_tokens(kv_format, 1);
+    auto pair = [&](uint32_t cap) {
+        move(per_tok.data, cap);
+        move(per_tok.data, cap);
+        if (per_tok.scale > 0) { move(per_tok.scale, cap); move(per_tok.scale, cap); }
+    };
+    for (int vi = 0; vi < NUM_VISITS; ++vi) {
+        if (schedule[vi].is_global) pair(UINT32_MAX);
+    }
+    if (ds_f_ring) pair(static_cast<uint32_t>(ds_kv_cap[1]));
+    SQUID_ASSERT(dst == ps.global_kv_bytes);
+    ps.kv_cap_tokens = ps.len;
+    ps.global_kv_cap = ps.global_kv_bytes;
+}
+
+// Copies the first token_count tokens of a slot's paged global KV to or from a parked buffer laid
+// out for layout_tokens tokens (the copy_global_kv layout). Adjacent physical pages are merged.
+// Pages that lie entirely below from_token are skipped.
+void Engine::copy_slot_global_kv(int slot_id, uint8_t* buf, uint32_t layout_tokens, uint32_t token_count, bool save_d2h, bool with_dspark, uint32_t from_token) {
+    constexpr uint32_t kPage = static_cast<uint32_t>(KV_PAGE_SIZE);
+    SQUID_ASSERT(token_count > 0 && token_count <= layout_tokens);
+    const uint32_t n_pages = kv_pool.needed_pages_for(token_count);
+    SQUID_ASSERT(n_pages <= kv_pool.slot_num_pages[slot_id]);
+    const int32_t* pages = kv_pool.slot_pages[slot_id];
+    const GlobalKVBytes per_tok = global_kv_bytes_for_tokens(kv_format, 1);
+
+    auto copy = [&](uint8_t* dev, uint8_t* host, size_t nbytes) {
+        if (save_d2h) CUDA_CHECK(cudaMemcpyAsync(host, dev, nbytes, cudaMemcpyDeviceToHost, stream));
+        else          CUDA_CHECK(cudaMemcpyAsync(dev, host, nbytes, cudaMemcpyHostToDevice, stream));
+    };
+    auto paged = [&](void* dev_base, uint8_t* host, size_t bpt) {
+        for (uint32_t p = std::min(from_token, token_count - 1) / kPage; p < n_pages;) {
+            uint32_t run = 1;
+            while (p + run < n_pages && pages[p + run] == pages[p] + static_cast<int32_t>(run)) ++run;
+            const uint32_t t0 = p * kPage;
+            const uint32_t nt = std::min(run * kPage, token_count - t0);
+            copy(static_cast<uint8_t*>(dev_base) + static_cast<size_t>(pages[p]) * kPage * bpt, host + t0 * bpt, nt * bpt);
+            p += run;
+        }
+    };
+
+    size_t off = 0;
+    for (int vi = 0; vi < NUM_VISITS; ++vi) {
+        if (!schedule[vi].is_global) continue;
+        paged(k_cache[vi], buf + off, per_tok.data); off += layout_tokens * per_tok.data;
+        paged(v_cache[vi], buf + off, per_tok.data); off += layout_tokens * per_tok.data;
+        if (per_tok.scale > 0) {
+            paged(k_scale[vi], buf + off, per_tok.scale); off += layout_tokens * per_tok.scale;
+            paged(v_scale[vi], buf + off, per_tok.scale); off += layout_tokens * per_tok.scale;
+        }
+    }
+    if (ds_f_ring && with_dspark) {
+        const uint32_t ds_cap = static_cast<uint32_t>(ds_kv_cap[1]);
+        const bool ds_paged = (ds_cap == context_tokens_max);
+        const uint32_t ds_layout = std::min(layout_tokens, ds_cap);
+        SQUID_ASSERT(ds_paged || slot_id == 0);
+        auto ds = [&](void* dev, size_t bpt) {
+            if (bpt == 0) return;
+            if (ds_paged) paged(dev, buf + off, bpt);
+            else copy(static_cast<uint8_t*>(dev), buf + off, std::min(token_count, ds_cap) * bpt);
+            off += ds_layout * bpt;
+        };
+        ds(ds_k_cache[1], per_tok.data);
+        ds(ds_v_cache[1], per_tok.data);
+        ds(ds_k_scale[1], per_tok.scale);
+        ds(ds_v_scale[1], per_tok.scale);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+// Brings a spilled conversation back into pinned RAM. On failure the entry is dropped.
+bool Engine::load_parked_session_to_ram(uint32_t slot) {
+    PrefixCache& pc = prefix_cache;
+    ParkedSession& ps = pc.parked[slot];
+    SQUID_ASSERT(ps.valid);
+    if (!ps.on_disk) return true;
+    const uint64_t t0 = clock_monotonic_ns();
+    uint8_t* kv = alloc_pinned_bytes(ps.global_kv_bytes);
+    if (!kv) return false;  // still usable from disk by an exclusive request
+    bool alloc_ok = true;
+    for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+        LocalStateCheckpoint& ck = ps.checkpoints[c];
+        if (ck.valid && !ck.data) ck.data = alloc_pinned_bytes(pc.local_state_bytes);
+        if (ck.valid && !ck.data) alloc_ok = false;
+    }
+    bool io_ok = alloc_ok;
+    if (alloc_ok) {
+        Sha256State sha{};
+        if (ps.has_checksum) sha.init();
+        uint64_t off = 0;
+        auto read = [&](uint8_t* dst, size_t n) {
+            if (!io_ok) return;
+            io_ok = pc.disk_io.pread_exact(ps.disk_file, dst, n, off);
+            if (io_ok && ps.has_checksum) sha.update(dst, n);
+            off += n;
+        };
+        read(kv, ps.global_kv_bytes);
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            if (ps.checkpoints[c].valid) read(ps.checkpoints[c].data, pc.local_state_bytes);
+        }
+        if (io_ok && ps.has_checksum) {
+            uint8_t got[32]{};
+            sha.finish(got);
+            io_ok = (std::memcmp(got, ps.data_sha256, 32) == 0);
+        }
+    }
+    if (!io_ok) {
+        free_pinned(kv);
+        for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+            free_pinned(ps.checkpoints[c].data);
+            ps.checkpoints[c].data = nullptr;
+        }
+        if (!alloc_ok) return false;
+        fprintf(stderr, "[cache] failed to load parked conversation from disk slot %u; discarding it\n", slot);
+        ps.valid = false;
+    } else {
+        ps.global_kv = kv;
+        ps.global_kv_cap = ps.global_kv_bytes;
+        ps.kv_cap_tokens = ps.len;
+    }
+    ps.disk_file.close();
+    ps.disk_fd = -1;
+    ps.has_checksum = false;
+    ps.on_disk = false;
+    if (!pc.session_dir.empty()) (void)remove_session_files(pc.session_dir.c_str(), slot);
+    ps.parked_ns = clock_monotonic_ns();
+    if (io_ok) {
+        printf("[cache] loaded parked conversation (%u tokens) from disk slot %u in %.1f ms\n", ps.len, slot,
+               static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
+    }
+    return io_ok;
 }
 
 bool Engine::copy_global_kv_from_disk(DirectIoFile& file, uint32_t token_count, uint64_t* out_end_off, Sha256State* out_sha) {
@@ -1099,6 +1228,7 @@ bool Engine::spill_parked_session_to_disk(uint32_t slot) {
     if (!pc.disk_io.is_initialized() && !pc.disk_io.init(true)) return false;
 
     const uint64_t t0 = clock_monotonic_ns();
+    compact_parked_kv(ps);
     size_t spilled_bytes = ps.global_kv_bytes;
     for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
         if (ps.checkpoints[c].valid && ps.checkpoints[c].data) spilled_bytes += pc.local_state_bytes;
@@ -1181,6 +1311,7 @@ bool Engine::spill_parked_session_to_disk(uint32_t slot) {
     free_pinned(ps.global_kv);
     ps.global_kv = nullptr;
     ps.global_kv_cap = 0;
+    ps.kv_cap_tokens = 0;
     for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
         free_pinned(ps.checkpoints[c].data);
         ps.checkpoints[c].data = nullptr;
@@ -1268,6 +1399,7 @@ uint32_t Engine::reload_persistent_sessions() {
         ps.global_kv = nullptr;
         ps.global_kv_bytes = static_cast<size_t>(m.global_kv_bytes);
         ps.global_kv_cap = 0;
+        ps.kv_cap_tokens = 0;
         ps.use_mtp = (m.use_mtp != 0);
         ps.adapter_uid = matched_adapter_uid;
         if (m.has_adapter != 0) {
@@ -1297,12 +1429,13 @@ uint32_t Engine::reload_persistent_sessions() {
     return loaded;
 }
 
-uint32_t Engine::spill_stale_parked_sessions(uint64_t timeout_ns) {
+uint32_t Engine::spill_stale_parked_sessions(uint64_t timeout_ns, int32_t exclude_slot) {
     PrefixCache& pc = prefix_cache;
     if (!pc.enabled || pc.parked_count == 0) return 0;
     const uint64_t now = clock_monotonic_ns();
     uint32_t spilled = 0;
     for (uint32_t i = 0; i < pc.parked_count; ++i) {
+        if (static_cast<int32_t>(i) == exclude_slot) continue;
         const ParkedSession& ps = pc.parked[i];
         if (ps.valid && !ps.on_disk && (now - ps.parked_ns) >= timeout_ns) {
             if (spill_parked_session_to_disk(i)) ++spilled;
@@ -1320,38 +1453,28 @@ uint32_t common_prefix_len(const int32_t* a, uint32_t a_len, const int32_t* b, u
 }
 } // namespace
 
-// Copies the live conversation (tokens, global KV, valid checkpoints) into a parked slot:
-// a free one, else the least recently used one other than `exclude_slot`.
-void Engine::park_live_session(int32_t exclude_slot) {
+// Sizes a parked slot's token and pinned KV buffers for `len` tokens and detaches any disk copy.
+// Returns false when out of pinned memory (an existing on-disk session is then left intact).
+bool Engine::prepare_parked_buffers(uint32_t slot, uint32_t len) {
     PrefixCache& pc = prefix_cache;
-    if (pc.parked_count == 0 || pc.session_len < PARK_MIN_TOKENS) return;
-    spill_stale_parked_sessions(PARK_DISK_SPILL_NS);
-    int32_t slot = -1;
-    for (uint32_t i = 0; i < pc.parked_count; ++i) {
-        if (static_cast<int32_t>(i) == exclude_slot) continue;
-        if (!pc.parked[i].valid) { slot = static_cast<int32_t>(i); break; }
-        if (slot < 0 || pc.parked[i].last_used < pc.parked[slot].last_used) slot = static_cast<int32_t>(i);
-    }
-    if (slot < 0) return;
     ParkedSession& ps = pc.parked[slot];
-    const uint32_t len = pc.session_len;
-    const size_t kv_bytes = compute_global_kv_prefix_bytes(len);
-
     // Allocate pinned global_kv BEFORE closing/unlinking any existing persistent disk files for `slot`,
     // so an OOM failure preserves the prior on-disk session intact.
-    if (ps.global_kv_cap < kv_bytes) {
-        const size_t new_cap = compute_global_kv_prefix_bytes(std::min(context_tokens_max, len + len / 4 + 1024));
+    if (ps.global_kv == nullptr || ps.kv_cap_tokens < len) {
+        const uint32_t new_cap_tokens = std::min(context_tokens_max, len + len / 4 + 1024);
+        const size_t new_cap = compute_global_kv_prefix_bytes(new_cap_tokens);
         if (!ps.on_disk && ps.global_kv) {
             free_pinned(ps.global_kv);
             ps.global_kv = nullptr;
             ps.global_kv_cap = 0;
+            ps.kv_cap_tokens = 0;
         }
         uint8_t* new_kv = alloc_pinned_bytes(new_cap);
         while (!new_kv) {
             // Memory pressure: spill oldest in-RAM parked session to disk and retry.
             int32_t spill_idx = -1;
             for (uint32_t i = 0; i < pc.parked_count; ++i) {
-                if (static_cast<int32_t>(i) == slot) continue;
+                if (i == slot) continue;
                 if (pc.parked[i].valid && !pc.parked[i].on_disk) {
                     if (spill_idx < 0 || pc.parked[i].last_used < pc.parked[spill_idx].last_used) {
                         spill_idx = static_cast<int32_t>(i);
@@ -1363,18 +1486,19 @@ void Engine::park_live_session(int32_t exclude_slot) {
         }
         if (!new_kv) {  // out of pinned memory: preserve any existing on-disk session in `slot`
             if (!ps.on_disk) ps.valid = false;
-            fprintf(stderr, "[cache] could not pin %.1f MiB to park a conversation\n", static_cast<double>(kv_bytes) / 1048576.0);
-            return;
+            fprintf(stderr, "[cache] could not pin %.1f MiB to park a conversation\n", static_cast<double>(new_cap) / 1048576.0);
+            return false;
         }
         ps.global_kv = new_kv;
         ps.global_kv_cap = new_cap;
+        ps.kv_cap_tokens = new_cap_tokens;
     }
 
     ps.disk_file.close();
     ps.disk_fd = -1;
     ps.has_checksum = false;
     if (!pc.session_dir.empty()) {
-        (void)remove_session_files(pc.session_dir.c_str(), static_cast<uint32_t>(slot));
+        (void)remove_session_files(pc.session_dir.c_str(), slot);
     }
     ps.on_disk = false;
 
@@ -1383,9 +1507,29 @@ void Engine::park_live_session(int32_t exclude_slot) {
         ps.tokens_cap = std::min(context_tokens_max, len + len / 4 + 1024);
         ps.tokens = alloc_host_zeroed<int32_t>(ps.tokens_cap);
     }
+    return true;
+}
+
+// Copies the live conversation (tokens, global KV, valid checkpoints) into a parked slot:
+// a free one, else the least recently used one other than `exclude_slot`. Live checkpoints past
+// `reusable_len` cannot serve the next request, so their buffers are swapped instead of copied.
+void Engine::park_live_session(int32_t exclude_slot, uint32_t reusable_len) {
+    PrefixCache& pc = prefix_cache;
+    if (pc.parked_count == 0 || pc.session_len < PARK_MIN_TOKENS) return;
+    spill_stale_parked_sessions(PARK_DISK_SPILL_NS, exclude_slot);
+    int32_t slot = -1;
+    for (uint32_t i = 0; i < pc.parked_count; ++i) {
+        if (static_cast<int32_t>(i) == exclude_slot) continue;
+        if (!pc.parked[i].valid) { slot = static_cast<int32_t>(i); break; }
+        if (slot < 0 || pc.parked[i].last_used < pc.parked[slot].last_used) slot = static_cast<int32_t>(i);
+    }
+    if (slot < 0) return;
+    ParkedSession& ps = pc.parked[slot];
+    const uint32_t len = pc.session_len;
+    if (!prepare_parked_buffers(static_cast<uint32_t>(slot), len)) return;
     const uint64_t t0 = clock_monotonic_ns();
     std::memcpy(ps.tokens, pc.session_tokens, static_cast<size_t>(len) * sizeof(int32_t));
-    copy_global_kv(ps.global_kv, ps.global_kv_cap, len, true);
+    copy_global_kv(ps.global_kv, ps.global_kv_cap, len, true, ps.kv_cap_tokens);
     for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
         const LocalStateCheckpoint& src = pc.checkpoints[c];
         LocalStateCheckpoint& dst = ps.checkpoints[c];
@@ -1394,10 +1538,16 @@ void Engine::park_live_session(int32_t exclude_slot) {
         if (!dst.valid) continue;
         if (!dst.data) dst.data = alloc_pinned_bytes(pc.local_state_bytes);
         if (!dst.data) { dst.valid = false; continue; }
-        std::memcpy(dst.data, src.data, pc.local_state_bytes);
+        if (src.pos > reusable_len) {
+            std::swap(dst.data, pc.checkpoints[c].data);
+            pc.checkpoints[c].valid = false;
+        } else {
+            std::memcpy(dst.data, src.data, pc.local_state_bytes);
+        }
     }
     ps.len = len;
-    ps.global_kv_bytes = kv_bytes;
+    ps.global_kv_bytes = compute_global_kv_prefix_bytes(len);
+    ps.probation = false;
     ps.use_mtp = pc.session_use_mtp;
     ps.adapter_uid = pc.session_adapter_uid;
     ps.adapter_name = pc.session_adapter_name;
@@ -1473,13 +1623,15 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
             ps.parked_ns = clock_monotonic_ns();
         }
     } else {
-        copy_global_kv(ps.global_kv, ps.global_kv_cap, ps.len, false);
+        copy_global_kv(ps.global_kv, ps.global_kv_cap, ps.len, false, ps.kv_cap_tokens);
         for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
             LocalStateCheckpoint& dst = pc.checkpoints[c];
-            const LocalStateCheckpoint& src = ps.checkpoints[c];
+            LocalStateCheckpoint& src = ps.checkpoints[c];
             dst.valid = src.valid;
             dst.pos = src.pos;
-            if (src.valid) std::memcpy(dst.data, src.data, pc.local_state_bytes);
+            if (!src.valid) continue;
+            if (keep_parked) std::memcpy(dst.data, src.data, pc.local_state_bytes);
+            else             std::swap(dst.data, src.data);
         }
         if (keep_parked) ps.parked_ns = clock_monotonic_ns();
     }
@@ -1491,6 +1643,7 @@ void Engine::restore_parked_session(uint32_t slot, bool keep_parked) {
     std::memcpy(pc.session_adapter_fingerprint, ps.adapter_fingerprint, 32);
     pc.gpu_live_at_pos = -1;
     ps.valid = keep_parked;
+    ps.probation = false;
     printf("[cache] restored parked conversation (%u tokens) from slot %u%s in %.1f ms\n", ps.len, slot,
            from_disk ? " (disk)" : "",
            static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
@@ -1507,6 +1660,179 @@ uint32_t prompt_anchor(const LocalStateCheckpoint* ckpts) {
     return a;
 }
 } // namespace
+
+// Best parked conversation for a batch slot: the one with the deepest checkpoint inside the common
+// prefix. At least one prompt token is always left to prefill.
+int32_t Engine::find_parked_match(uint64_t uid, const int32_t* prompt, uint32_t prompt_len, bool use_mtp, uint32_t* out_start) const {
+    const PrefixCache& pc = prefix_cache;
+    int32_t best = -1;
+    uint32_t best_start = 0;
+    if (pc.enabled && prompt_len > PARK_MIN_TOKENS) {
+        const uint32_t ds_cap = (ds_f_ring != nullptr) ? static_cast<uint32_t>(ds_kv_cap[1]) : 0u;
+        for (uint32_t i = 0; i < pc.parked_count; ++i) {
+            const ParkedSession& ps = pc.parked[i];
+            if (!ps.valid || ps.adapter_uid != uid) continue;
+            if (use_mtp && !ps.use_mtp) continue;
+            // An unpaged DSpark ring that wrapped only holds the state at the very end.
+            const bool only_end = use_mtp && ds_cap < context_tokens_max && ps.len > ds_cap;
+            const uint32_t common = common_prefix_len(ps.tokens, ps.len, prompt, prompt_len - 1);
+            for (const LocalStateCheckpoint& ck : ps.checkpoints) {
+                if (only_end && ck.pos != ps.len) continue;
+                if (ck.valid && ck.pos <= common && ck.pos >= PARK_MIN_TOKENS && ck.pos > best_start) {
+                    best = static_cast<int32_t>(i);
+                    best_start = ck.pos;
+                }
+            }
+        }
+    }
+    if (out_start) *out_start = best_start;
+    return best;
+}
+
+int32_t Engine::protect_parked_match(int slot_id, const int32_t* prompt, uint32_t prompt_len, bool use_mtp) {
+    PrefixCache& pc = prefix_cache;
+    const uint64_t uid = active_adapter_uid(slot_id);
+    uint32_t start = 0;
+    const int32_t m = find_parked_match(uid, prompt, prompt_len, use_mtp, &start);
+    if (m < 0) return -1;
+    if (pc.session_len > 0 && pc.session_adapter_uid == uid &&
+        common_prefix_len(pc.session_tokens, pc.session_len, prompt, prompt_len) > start) return -1;  // the live one is closer
+    pc.parked[m].last_used = ++pc.use_clock;
+    pc.parked[m].parked_ns = clock_monotonic_ns();  // about to be used: do not spill it either
+    return m;
+}
+
+uint32_t Engine::restore_slot_prefix(int slot_id, const int32_t* prompt, uint32_t prompt_len, bool use_mtp) {
+    PrefixCache& pc = prefix_cache;
+    uint32_t start = 0;
+    const int32_t m = find_parked_match(active_adapter_uid(slot_id), prompt, prompt_len, use_mtp, &start);
+    if (m < 0 || !load_parked_session_to_ram(static_cast<uint32_t>(m))) return 0;
+    ParkedSession& ps = pc.parked[m];
+    const LocalStateCheckpoint* ck = nullptr;
+    for (const LocalStateCheckpoint& c : ps.checkpoints) {
+        if (c.valid && c.pos == start) { ck = &c; break; }
+    }
+    SQUID_ASSERT(ck != nullptr && ck->data != nullptr);
+    const uint64_t t0 = clock_monotonic_ns();
+    copy_local_state(slot_id, ck->data, false, use_mtp);
+    copy_slot_global_kv(slot_id, ps.global_kv, ps.kv_cap_tokens, start, false, use_mtp);  // syncs both copies
+    rebuild_qbox_pages(start, d_page_table + static_cast<size_t>(slot_id) * MAX_KV_PAGES);
+    ps.last_used = ++pc.use_clock;
+    ps.parked_ns = clock_monotonic_ns();
+    ps.probation = false;
+    printf("[cache] batch slot %d reuses %u of %u prompt tokens from parked slot %d in %.1f ms\n", slot_id, start, prompt_len, m,
+           static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
+    return start;
+}
+
+uint64_t Engine::note_prompt_end(uint64_t adapter_uid, const int32_t* prompt, uint32_t len) {
+    PrefixCache& pc = prefix_cache;
+    const PromptEnd* known[PROMPT_END_HISTORY];
+    size_t n = 0;
+    for (const PromptEnd& e : pc.prompt_ends) {
+        if (e.len > 0 && e.len <= len) known[n++] = &e;
+    }
+    std::sort(known, known + n, [](const PromptEnd* a, const PromptEnd* b) { return a->len < b->len; });
+    uint64_t h = adapter_uid + 0x9E3779B97F4A7C15ULL;
+    uint64_t prev = 0;
+    size_t k = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        h = (h ^ static_cast<uint32_t>(prompt[i])) * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 31;
+        for (; k < n && known[k]->len == i + 1; ++k) {
+            if (known[k]->hash == h) prev = std::max(prev, known[k]->clock);
+        }
+    }
+    pc.prompt_ends[pc.prompt_end_next] = PromptEnd{h, ++pc.use_clock, len};
+    pc.prompt_end_next = (pc.prompt_end_next + 1) % PROMPT_END_HISTORY;
+    return prev;
+}
+
+void Engine::park_slot_prefix(int slot_id, const int32_t* prompt, uint32_t len, bool use_mtp, bool system_prefix) {
+    PrefixCache& pc = prefix_cache;
+    if (!pc.enabled || pc.parked_count == 0 || len < PARK_MIN_TOKENS) return;
+    const uint64_t uid = active_adapter_uid(slot_id);
+    // The final park of the same prompt follows a system-prefix one, so that one is not recorded.
+    const uint64_t prev_turn = system_prefix ? 0 : note_prompt_end(uid, prompt, len);
+    int32_t slot = -1;
+    uint32_t common = 0;
+    for (uint32_t i = 0; i < pc.parked_count; ++i) {
+        const ParkedSession& ps = pc.parked[i];
+        if (!ps.valid || ps.adapter_uid != uid) continue;
+        const uint32_t c = common_prefix_len(ps.tokens, ps.len, prompt, len);
+        if (c == len && (ps.use_mtp || !use_mtp)) {
+            for (const LocalStateCheckpoint& ck : ps.checkpoints) {
+                if (ck.valid && ck.pos == len) {  // already parked, e.g. a regenerated reply
+                    pc.parked[i].last_used = ++pc.use_clock;
+                    return;
+                }
+            }
+        }
+        // Same conversation, one turn earlier: replace it. A prefix shared only through the
+        // system prompt is a different conversation and stays.
+        const uint32_t anchor = prompt_anchor(ps.checkpoints);
+        const bool continues = (c == ps.len) || (anchor >= PARK_MIN_TOKENS && c >= anchor);
+        if (continues && c > common) { common = c; slot = static_cast<int32_t>(i); }
+    }
+    if (slot >= 0 && pc.parked[slot].use_mtp && !use_mtp) return;  // keep the entry that can still draft
+    const bool continues = (slot >= 0);
+    if (!continues) {
+        // Take a free slot, else one idle for a while. A prompt seen for the first time may be a
+        // one-shot: it only replaces the newest entry that is itself unproven. A returning
+        // conversation replaces the oldest unproven entry, or a proven one that was last used
+        // before this conversation's previous turn.
+        const uint64_t now = clock_monotonic_ns();
+        int32_t stale = -1, newest = -1, oldest = -1, lru = -1;
+        for (uint32_t i = 0; i < pc.parked_count; ++i) {
+            const ParkedSession& ps = pc.parked[i];
+            const int32_t si = static_cast<int32_t>(i);
+            if (!ps.valid) { slot = si; break; }
+            if (lru < 0 || ps.last_used < pc.parked[lru].last_used) lru = si;
+            if (now - ps.parked_ns >= PARK_STALE_NS && (stale < 0 || ps.last_used < pc.parked[stale].last_used)) stale = si;
+            if (ps.probation && (newest < 0 || ps.last_used > pc.parked[newest].last_used)) newest = si;
+            if (ps.probation && (oldest < 0 || ps.last_used < pc.parked[oldest].last_used)) oldest = si;
+        }
+        if (slot < 0) slot = stale;
+        if (slot < 0) slot = (prev_turn > 0) ? oldest : newest;
+        if (slot < 0 && pc.parked[lru].last_used < prev_turn) slot = lru;
+        if (slot < 0) return;
+    }
+    ParkedSession& ps = pc.parked[slot];
+    // Entries saved without draft state cannot lend their checkpoints or KV to one that has it.
+    const bool had_ram_ckpts = continues && !ps.on_disk && (ps.use_mtp || !use_mtp);
+    // Tokens before `common` are already in the buffer unless it has to be replaced.
+    const uint32_t ds_cap = (ds_f_ring != nullptr) ? static_cast<uint32_t>(ds_kv_cap[1]) : UINT32_MAX;
+    const bool append = had_ram_ckpts && ps.global_kv && ps.kv_cap_tokens >= len && ds_cap >= len;
+    const uint64_t t0 = clock_monotonic_ns();
+    if (!prepare_parked_buffers(static_cast<uint32_t>(slot), len)) return;
+    ps.valid = false;  // buffers are being rewritten
+
+    LocalStateCheckpoint* ck = ps.checkpoints;
+    for (size_t c = 0; c < PREFIX_CHECKPOINT_COUNT; ++c) {
+        if (!had_ram_ckpts || !ck[c].data || ck[c].pos > common) ck[c].valid = false;
+    }
+    // Slot 0 = system prefix, 1 = previous prompt end (serves an edited last message), 2 = this prompt end.
+    const size_t dst = system_prefix ? 0 : 2;
+    if (!system_prefix && ck[2].valid) std::swap(ck[1], ck[2]);
+    if (!ck[dst].data) ck[dst].data = alloc_pinned_bytes(pc.local_state_bytes);
+    if (!ck[dst].data) { ck[dst].valid = false; return; }
+    copy_local_state(slot_id, ck[dst].data, true, use_mtp);
+    copy_slot_global_kv(slot_id, ps.global_kv, ps.kv_cap_tokens, len, true, use_mtp, append ? common : 0u);  // syncs both copies
+    ck[dst].pos = len;
+    ck[dst].valid = true;
+
+    std::memcpy(ps.tokens, prompt, static_cast<size_t>(len) * sizeof(int32_t));
+    ps.len = len;
+    ps.global_kv_bytes = compute_global_kv_prefix_bytes(len);
+    ps.use_mtp = use_mtp;
+    active_adapter_info(slot_id, &ps.adapter_uid, &ps.adapter_name, ps.adapter_fingerprint);
+    if (!continues) ps.probation = (prev_turn == 0);
+    ps.last_used = ++pc.use_clock;
+    ps.parked_ns = clock_monotonic_ns();
+    ps.valid = true;
+    printf("[cache] parked batch slot %d prompt (%u tokens) in slot %d in %.1f ms\n", slot_id, len, slot,
+           static_cast<double>(clock_monotonic_ns() - t0) / 1e6);
+}
 
 // Before a request: if it continues a parked conversation better than the live one, swap that
 // conversation in; if it starts a different conversation that would wipe the live one, park the
@@ -1544,7 +1870,7 @@ void Engine::select_session_for_prompt(const int32_t* prompt, uint32_t prompt_le
     // Conversations that share a long system prompt have a large common prefix but are still
     // different conversations: park the live one unless the request continues its last prompt.
     const bool continues_live = live_common >= 512 && live_common >= prompt_anchor(pc.checkpoints);
-    if (!shielded && !continues_live) park_live_session(-1);
+    if (!shielded && !continues_live) park_live_session(-1, live_common);
 }
 
 float* Engine::encode_images(const PreprocessedImage* images, size_t n_images, size_t* out_total_tokens) {
@@ -1560,17 +1886,29 @@ float* Engine::encode_images(const PreprocessedImage* images, size_t n_images, s
     }
     if (total_tokens == 0 || max_patch_elems == 0) return nullptr;
 
+    // Out of device memory fails this request, not the server.
     float* d_embeds = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_embeds, total_tokens * HIDDEN * sizeof(float)));
     __nv_bfloat16* d_patches = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_patches, max_patch_elems * sizeof(__nv_bfloat16)));
+    auto fail = [&](cudaError_t err) -> float* {
+        fprintf(stderr, "[vision] could not encode %zu image(s) (%zu tokens): %s\n", n_images, total_tokens, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (d_patches) CUDA_CHECK(cudaFree(d_patches));
+        if (d_embeds) CUDA_CHECK(cudaFree(d_embeds));
+        return nullptr;
+    };
+    cudaError_t err = cudaMalloc(&d_embeds, total_tokens * HIDDEN * sizeof(float));
+    if (err != cudaSuccess) { d_embeds = nullptr; return fail(err); }
+    err = cudaMalloc(&d_patches, max_patch_elems * sizeof(__nv_bfloat16));
+    if (err != cudaSuccess) { d_patches = nullptr; return fail(err); }
 
     size_t tok_off = 0;
     for (size_t i = 0; i < n_images; ++i) {
         const PreprocessedImage& img = images[i];
         const size_t pbytes = static_cast<size_t>(img.num_patches) * VIS_PATCH_DIM * sizeof(__nv_bfloat16);
         CUDA_CHECK(cudaMemcpyAsync(d_patches, img.patches, pbytes, cudaMemcpyHostToDevice, stream));
-        launch_vision_encode(model->mw.vision, d_patches, img.grid_rows, img.grid_cols, d_embeds + tok_off * HIDDEN, stream);
+        err = launch_vision_encode(model->mw.vision, d_patches, img.grid_rows, img.grid_cols, d_embeds + tok_off * HIDDEN, stream);
+        if (err != cudaSuccess) return fail(err);
         tok_off += static_cast<size_t>(img.num_tokens);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1586,8 +1924,9 @@ void Engine::scatter_chunk_vision(const int32_t* host_tokens, int batch_size, fl
     int32_t h_src[PREFILL_BATCH_MAX];
     int n_slots = 0;
     for (int b = 0; b < batch_size; ++b) {
-        if (host_tokens[b] == IMAGE_TOKEN_ID) {
-            SQUID_ASSERT(active_vision_cursor < active_vision.count);
+        // A continuation prompt can contain an image token the model itself generated: only the
+        // first `count` placeholders belong to images.
+        if (host_tokens[b] == IMAGE_TOKEN_ID && active_vision_cursor < active_vision.count) {
             h_dst[n_slots] = b;
             h_src[n_slots] = static_cast<int32_t>(active_vision_cursor++);
             ++n_slots;
@@ -1809,7 +2148,6 @@ GenerateStats Engine::generate_with_hint(
                 prefix_cache.checkpoints[s].valid = false;
             }
         }
-        if (prompt_len >= 128) save_local_state_checkpoint(2, prompt_len);
     }
     stats.prefill_ms = static_cast<double>(clock_monotonic_ns() - prefill_start_ns) / 1e6;
 
@@ -1817,7 +2155,10 @@ GenerateStats Engine::generate_with_hint(
     if (out_cap > 0) out_tokens[0] = first_tok;
     stats.generated_tokens = 1;
     stats.last_token_id = first_tok;
-    if (on_token && !on_token(cb_ctx, first_tok)) return stats;
+    const bool keep_going = !on_token || on_token(cb_ctx, first_tok);
+    // Saved after the first token is delivered (it is a ~230 MiB copy), before any decode step.
+    if (use_prefix_cache && shield_tokens == 0 && prompt_len >= 128) save_local_state_checkpoint(2, prompt_len);
+    if (!keep_going) return stats;
     if (first_tok == EOS_TOKEN || stats.generated_tokens >= max_new_tokens) return stats;
 
     const bool use_adaptive = use_mtp && use_graphs && num_drafts == static_cast<uint32_t>(MTP_MAX_DRAFTS) && spec_threshold > 0.0f;
@@ -2819,11 +3160,10 @@ void Engine::ensure_adaptive_graphs() {
 
     CUDA_CHECK(adaptive_graph_create(
         d_anchor, d_drafts, d_draft_conf, spec_threshold, d_tokens, &d_decode_result->verify_width, stream, &adaptive_graph));
-    static constexpr int32_t kWidths[5] = {1, 2, 3, 4, 8};
-    for (int bidx = 0; bidx < 5; ++bidx) {
+    for (int bidx = 0; bidx < ADAPTIVE_BRANCHES; ++bidx) {
         CUDA_CHECK(adaptive_graph_branch_begin(adaptive_graph, bidx, stream));
-        record_target_forward(kWidths[bidx], true, true, true);
-        launch_spec_verify(d_next_tokens, d_drafts, kWidths[bidx], d_decode_result->tokens, &d_decode_result->accepted_count, d_pos, d_anchor, stream);
+        record_target_forward(ADAPTIVE_WIDTHS[bidx], true, true, true);
+        launch_spec_verify(d_next_tokens, d_drafts, ADAPTIVE_WIDTHS[bidx], d_decode_result->tokens, &d_decode_result->accepted_count, d_pos, d_anchor, stream);
         CUDA_CHECK(adaptive_graph_branch_end(stream));
     }
     CUDA_CHECK(adaptive_graph_instantiate(adaptive_graph));
@@ -3220,6 +3560,8 @@ int32_t Engine::prefill_slot_chunk(
 
     uint32_t last_batch = 0;
     while (cur < chunk_len) {
+        // h_batch_io is pinned: the previous iteration's uploads must finish before it is rewritten.
+        if (last_batch > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
         const uint32_t b = std::min<uint32_t>(MTP_BLOCK_SIZE, chunk_len - cur);
         const bool is_last = is_final && (cur + b == chunk_len);
         const int32_t p0 = static_cast<int32_t>(start_pos + cur);
@@ -3245,7 +3587,10 @@ int32_t Engine::prefill_slot_chunk(
         last_batch = b;
     }
 
-    if (!is_final) return -1;
+    if (!is_final) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));  // h_batch_io is reused by the next call
+        return -1;
+    }
 
     int32_t first_tok = 0;
     CUDA_CHECK(cudaMemcpyAsync(&first_tok, d_next_tokens + (last_batch - 1), sizeof(int32_t), cudaMemcpyDeviceToHost, stream));

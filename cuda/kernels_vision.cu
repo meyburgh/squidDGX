@@ -9,10 +9,15 @@ namespace squid {
 
 namespace {
 
+// Returns nullptr when the handle's device workspace cannot be allocated.
 static cublasHandle_t get_vis_cublas() {
     static cublasHandle_t handle = nullptr;
     if (!handle) {
         cublasStatus_t st = cublasCreate(&handle);
+        if (st == CUBLAS_STATUS_ALLOC_FAILED) {
+            handle = nullptr;
+            return nullptr;
+        }
         if (st != CUBLAS_STATUS_SUCCESS) {
             fprintf(stderr, "[vision] cublasCreate failed: %d\n", static_cast<int>(st));
             std::exit(1);
@@ -22,8 +27,9 @@ static cublasHandle_t get_vis_cublas() {
     return handle;
 }
 
-// Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (FP32 accumulation on Tensor Cores)
-static void vis_gemm_bf16(
+// Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (FP32 accumulation on Tensor Cores).
+// Returns false when cuBLAS cannot allocate workspace.
+[[nodiscard]] static bool vis_gemm_bf16(
     cublasHandle_t h,
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
@@ -41,11 +47,13 @@ static void vis_gemm_bf16(
         &beta,
         y, CUDA_R_16BF, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st == CUBLAS_STATUS_ALLOC_FAILED) return false;
     if (st != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "[vision] cublasGemmEx failed: %d (M=%d N=%d K=%d)\n",
                 static_cast<int>(st), M, N, K);
         std::exit(1);
     }
+    return true;
 }
 
 // Populate CLS token at X[0] and add bilinearly interpolated 2D position embeddings to X[1..N_patch].
@@ -236,73 +244,162 @@ __global__ void vis_add_bias_rope_qkv_kernel(
     v_out[dst_off + d1] = __float2bfloat16(v1);
 }
 
-// Bidirectional tiled FlashAttention for VIS_HEAD_DIM=64 (O(S) memory, FP32 online softmax).
-// Grid = dim3((S + 3) / 4, VIS_HEADS=16), Block = 128 (4 warps, 1 warp per query row).
-__global__ void __launch_bounds__(128)
+// Bidirectional tensor-core FlashAttention for VIS_HEAD_DIM=64 (O(S) memory, online softmax).
+// Each block owns one head x 128 query rows (16 per warp); every tile of 64 keys is loaded into SMEM
+// once and shared by all of them. Scores and outputs accumulate in FP32. P is rounded to BF16 for the
+// P @ V MMA and the denominator sums the same rounded values, so the weights stay normalized.
+// Grid = dim3(ceil(S / VIS_ATTN_QUERIES), VIS_HEADS), Block = VIS_ATTN_WARPS * 32.
+constexpr int VIS_ATTN_WARPS = 8;
+constexpr int VIS_ATTN_QUERIES = VIS_ATTN_WARPS * 16;
+constexpr int VIS_ATTN_KEYS = 64;
+
+__global__ void __launch_bounds__(VIS_ATTN_WARPS * 32)
 vis_flash_attn_kernel(
     const __nv_bfloat16* __restrict__ q,   // [16, S, 64]
     const __nv_bfloat16* __restrict__ k,   // [16, S, 64]
     const __nv_bfloat16* __restrict__ v,   // [16, S, 64]
     __nv_bfloat16* __restrict__ out,       // [S, 1024]
     int S) {
-    constexpr int BR = 4;
-    constexpr int BC = 32;
+    constexpr int THREADS = VIS_ATTN_WARPS * 32;
+    constexpr int KT = VIS_HEAD_DIM / 16;  // k16 steps of Q @ K^T
+    constexpr int NT = VIS_HEAD_DIM / 8;   // n8 column tiles of P @ V
+    constexpr int ROW_U4 = VIS_HEAD_DIM / 8; // uint4 per 64-dim BF16 row
+    constexpr float SCALE = 0.125f;        // 1 / sqrt(64)
+    constexpr float MASKED = -1e30f;
+
     const int head = blockIdx.y;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int q_idx = blockIdx.x * BR + warp;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int tid4 = lane & 3;
+    const size_t head_off = (size_t)head * S * VIS_HEAD_DIM;
+    const uint4* k_head = reinterpret_cast<const uint4*>(k + head_off);
+    const uint4* v_head = reinterpret_cast<const uint4*>(v + head_off);
 
-    const __nv_bfloat16* q_head = q + (size_t)head * S * VIS_HEAD_DIM;
-    const __nv_bfloat16* k_head = k + (size_t)head * S * VIS_HEAD_DIM;
-    const __nv_bfloat16* v_head = v + (size_t)head * S * VIS_HEAD_DIM;
+    // This warp's 16 query rows; thread fragments cover rows q0 and q1.
+    const int q_base = blockIdx.x * VIS_ATTN_QUERIES + (tid >> 5) * 16;
+    const int q0 = q_base + grp;
+    const int q1 = q0 + 8;
+    const bool warp_active = q_base < S;
+    const int c0 = tid4 * 2;
 
-    constexpr float scale = 0.125f; // 1 / sqrt(64)
-    float q0 = 0.0f, q1 = 0.0f;
-    if (q_idx < S) {
-        q0 = __bfloat162float(q_head[(size_t)q_idx * VIS_HEAD_DIM + lane]) * scale;
-        q1 = __bfloat162float(q_head[(size_t)q_idx * VIS_HEAD_DIM + lane + 32]) * scale;
+    auto load_q2 = [&](int row, int col) -> uint32_t {
+        return (row < S) ? *reinterpret_cast<const uint32_t*>(q + head_off + (size_t)row * VIS_HEAD_DIM + col) : 0u;
+    };
+    uint32_t q_reg[KT][4];
+    #pragma unroll
+    for (int kt = 0; kt < KT; ++kt) {
+        q_reg[kt][0] = load_q2(q0, kt * 16 + c0);
+        q_reg[kt][1] = load_q2(q1, kt * 16 + c0);
+        q_reg[kt][2] = load_q2(q0, kt * 16 + c0 + 8);
+        q_reg[kt][3] = load_q2(q1, kt * 16 + c0 + 8);
     }
 
-    __shared__ __nv_bfloat16 sK[BC][VIS_HEAD_DIM];
-    __shared__ __nv_bfloat16 sV[BC][VIS_HEAD_DIM];
+    __shared__ alignas(16) __nv_bfloat16 s_k[VIS_ATTN_KEYS][VIS_HEAD_DIM];
+    __shared__ alignas(16) __nv_bfloat16 s_v[VIS_ATTN_KEYS][VIS_HEAD_DIM];
 
-    float m_i = -1e30f;
-    float l_i = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f;
+    float m0 = MASKED, m1 = MASKED;
+    float d0 = 0.0f, d1 = 0.0f;
+    float o[NT][4];
+    #pragma unroll
+    for (int nt = 0; nt < NT; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0f;
 
-    for (int j0 = 0; j0 < S; j0 += BC) {
-        const int tile_len = min(BC, S - j0);
-        // Collaborative load of [tile_len, 64] K and V into SMEM (128 threads * 16 elems = 2048 elems).
-        for (int idx = threadIdx.x; idx < tile_len * VIS_HEAD_DIM; idx += 128) {
-            const int r = idx >> 6;
-            const int d = idx & 63;
-            sK[r][d] = k_head[(size_t)(j0 + r) * VIS_HEAD_DIM + d];
-            sV[r][d] = v_head[(size_t)(j0 + r) * VIS_HEAD_DIM + d];
+    for (int t0 = 0; t0 < S; t0 += VIS_ATTN_KEYS) {
+        const int tile_len = min(VIS_ATTN_KEYS, S - t0);
+        #pragma unroll
+        for (int idx = tid; idx < VIS_ATTN_KEYS * ROW_U4; idx += THREADS) {
+            const int r = idx / ROW_U4;
+            const int c = (idx % ROW_U4) * 8;
+            const bool valid = r < tile_len;
+            const size_t src = (size_t)t0 * ROW_U4 + idx;
+            *reinterpret_cast<uint4*>(&s_k[r][c]) = valid ? k_head[src] : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(&s_v[r][c]) = valid ? v_head[src] : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
-        if (q_idx < S) {
-            for (int r = 0; r < tile_len; ++r) {
-                float dot = q0 * __bfloat162float(sK[r][lane]) + q1 * __bfloat162float(sK[r][lane + 32]);
-                dot = warp_sum(dot);
-                const float m_new = fmaxf(m_i, dot);
-                const float alpha = __expf(m_i - m_new);
-                const float p = __expf(dot - m_new);
-                l_i = l_i * alpha + p;
-                o0 = o0 * alpha + p * __bfloat162float(sV[r][lane]);
-                o1 = o1 * alpha + p * __bfloat162float(sV[r][lane + 32]);
-                m_i = m_new;
+        for (int t_base = 0; warp_active && t_base < tile_len; t_base += 16) {
+            const int w_len = tile_len - t_base;
+
+            // Q @ K^T for 16 queries x 16 keys: row q0 -> a0, a1, b0, b1; row q1 -> a2, a3, b2, b3.
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            const int k_row = t_base + ((lane & 16) >> 1) + (lane & 7);
+            const int k_col = lane & 8;
+            #pragma unroll
+            for (int kt = 0; kt < KT; ++kt) {
+                uint32_t kb0, kb1, kb2, kb3;
+                ldmatrix_x4(kb0, kb1, kb2, kb3, &s_k[k_row][kt * 16 + k_col]);
+                mma_m16n8k16_f32_bf16(a0, a1, a2, a3,
+                                      q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3],
+                                      kb0, kb1, a0, a1, a2, a3);
+                mma_m16n8k16_f32_bf16(b0, b1, b2, b3,
+                                      q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3],
+                                      kb2, kb3, b0, b1, b2, b3);
+            }
+            float s[8] = {a0 * SCALE, a1 * SCALE, b0 * SCALE, b1 * SCALE,
+                          a2 * SCALE, a3 * SCALE, b2 * SCALE, b3 * SCALE};
+            if (w_len < 16) {
+                if (c0 >= w_len)     s[0] = s[4] = MASKED;
+                if (c0 + 1 >= w_len) s[1] = s[5] = MASKED;
+                if (c0 + 8 >= w_len) s[2] = s[6] = MASKED;
+                if (c0 + 9 >= w_len) s[3] = s[7] = MASKED;
+            }
+
+            float n0 = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
+            float n1 = fmaxf(fmaxf(s[4], s[5]), fmaxf(s[6], s[7]));
+            n0 = fmaxf(n0, __shfl_xor_sync(0xffffffffu, n0, 1));
+            n1 = fmaxf(n1, __shfl_xor_sync(0xffffffffu, n1, 1));
+            n0 = fmaxf(m0, fmaxf(n0, __shfl_xor_sync(0xffffffffu, n0, 2)));
+            n1 = fmaxf(m1, fmaxf(n1, __shfl_xor_sync(0xffffffffu, n1, 2)));
+            const float alpha0 = __expf(m0 - n0);
+            const float alpha1 = __expf(m1 - n1);
+            m0 = n0;
+            m1 = n1;
+
+            // Masked keys give exp(-huge) = 0.
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(__expf(s[0] - n0), __expf(s[1] - n0));
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(__expf(s[4] - n1), __expf(s[5] - n1));
+            const __nv_bfloat162 p2 = __floats2bfloat162_rn(__expf(s[2] - n0), __expf(s[3] - n0));
+            const __nv_bfloat162 p3 = __floats2bfloat162_rn(__expf(s[6] - n1), __expf(s[7] - n1));
+            const float2 f0 = __bfloat1622float2(p0), f1 = __bfloat1622float2(p1);
+            const float2 f2 = __bfloat1622float2(p2), f3 = __bfloat1622float2(p3);
+            float r0 = f0.x + f0.y + f2.x + f2.y;
+            float r1 = f1.x + f1.y + f3.x + f3.y;
+            r0 += __shfl_xor_sync(0xffffffffu, r0, 1);
+            r1 += __shfl_xor_sync(0xffffffffu, r1, 1);
+            r0 += __shfl_xor_sync(0xffffffffu, r0, 2);
+            r1 += __shfl_xor_sync(0xffffffffu, r1, 2);
+            d0 = d0 * alpha0 + r0;
+            d1 = d1 * alpha1 + r1;
+
+            const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&p0);
+            const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&p1);
+            const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&p2);
+            const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&p3);
+            const int v_row = t_base + (lane & 15);
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                uint32_t vb0, vb1;
+                ldmatrix_x2_trans(vb0, vb1, &s_v[v_row][nt * 8]);
+                mma_m16n8k16_f32_bf16(o[nt][0], o[nt][1], o[nt][2], o[nt][3],
+                                      pa0, pa1, pa2, pa3, vb0, vb1,
+                                      o[nt][0] * alpha0, o[nt][1] * alpha0, o[nt][2] * alpha1, o[nt][3] * alpha1);
             }
         }
         __syncthreads();
     }
 
-    if (q_idx < S) {
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        __nv_bfloat16* dst = out + (size_t)q_idx * VIS_HIDDEN + head * VIS_HEAD_DIM;
-        dst[lane]      = __float2bfloat16(o0 * inv_l);
-        dst[lane + 32] = __float2bfloat16(o1 * inv_l);
-    }
+    // The largest weight of every row is exactly 1 when added, so d0 and d1 are positive for valid rows.
+    auto store_row = [&](int row, float inv_d, int frag) {
+        if (row >= S) return;
+        __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + (size_t)row * VIS_HIDDEN + head * VIS_HEAD_DIM);
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            dst[nt * 4 + tid4] = __floats2bfloat162_rn(o[nt][frag] * inv_d, o[nt][frag + 1] * inv_d);
+        }
+    };
+    store_row(q0, 1.0f / d0, 0);
+    store_row(q1, 1.0f / d1, 2);
 }
 
 // Fused bias + LayerScale + residual: x[s, c] = bf16(float(x[s, c]) + float(gamma[c]) * (float(y[s, c]) + float(bias[c]))).
@@ -365,7 +462,14 @@ __global__ void scatter_vision_embeds_kernel(
 
 } // namespace
 
-void launch_vision_encode(
+void launch_vision_attention(
+    const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+    __nv_bfloat16* out, int S, cudaStream_t stream) {
+    const dim3 grid((S + VIS_ATTN_QUERIES - 1) / VIS_ATTN_QUERIES, VIS_HEADS);
+    vis_flash_attn_kernel<<<grid, VIS_ATTN_WARPS * 32, 0, stream>>>(q, k, v, out, S);
+}
+
+cudaError_t launch_vision_encode(
     const VisionWeights& vw,
     const __nv_bfloat16* d_patches,
     int grid_rows,
@@ -377,6 +481,10 @@ void launch_vision_encode(
     const int S = n_patch + 1;
 
     cublasHandle_t h = get_vis_cublas();
+    if (!h) {
+        (void)cudaGetLastError();
+        return cudaErrorMemoryAllocation;
+    }
     cublasSetStream(h, stream);
 
     // Allocate compact temporary workspace (freed on exit -> 0 permanent VRAM overhead).
@@ -399,13 +507,14 @@ void launch_vision_encode(
 
     uint8_t* ws = nullptr;
     bool ws_async = true;
-    const cudaError_t alloc_err = cudaMallocAsync(&ws, total_ws, stream);
+    cudaError_t alloc_err = cudaMallocAsync(&ws, total_ws, stream);
     if (alloc_err == cudaErrorNotSupported) {
-        (void)cudaGetLastError();
         ws_async = false;
-        CUDA_CHECK(cudaMalloc(&ws, total_ws));
-    } else {
-        CUDA_CHECK(alloc_err);
+        alloc_err = cudaMalloc(&ws, total_ws);
+    }
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return alloc_err;
     }
 
     auto* d_x    = reinterpret_cast<__nv_bfloat16*>(ws + off_x);
@@ -416,8 +525,23 @@ void launch_vision_encode(
     auto* d_v    = reinterpret_cast<__nv_bfloat16*>(ws + off_v);
     auto* d_attn = reinterpret_cast<__nv_bfloat16*>(ws + off_attn);
 
+    // On a cuBLAS workspace failure: drain and free the workspace, then report it to the caller.
+    auto release_ws = [&]() {
+        if (ws_async) {
+            CUDA_CHECK(cudaFreeAsync(ws, stream));
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(ws));
+        }
+    };
+    auto gemm_alloc_failed = [&]() {
+        (void)cudaGetLastError();
+        release_ws();
+        return cudaErrorMemoryAllocation;
+    };
+
     // 1. Patch embedding: X[1..N_patch] = patches[N_patch, 1200] @ patch_embedding[1024, 1200]^T
-    vis_gemm_bf16(h, d_patches, vw.patch_embedding, d_x + VIS_HIDDEN, n_patch, VIS_HIDDEN, VIS_PATCH_DIM);
+    if (!vis_gemm_bf16(h, d_patches, vw.patch_embedding, d_x + VIS_HIDDEN, n_patch, VIS_HIDDEN, VIS_PATCH_DIM)) return gemm_alloc_failed();
 
     // 2. CLS token + bilinear interpolated 2D position embeddings
     vis_embed_add_posemb_kernel<<<S, 256, 0, stream>>>(
@@ -438,36 +562,32 @@ void launch_vision_encode(
 
         // Attention block
         vis_layernorm_kernel<<<S, 256, 0, stream>>>(d_x, lw.ln_1_w, lw.ln_1_b, d_h);
-        vis_gemm_bf16(h, d_h, lw.qkv_w, d_tmp, S, 3 * VIS_HIDDEN, VIS_HIDDEN);
+        if (!vis_gemm_bf16(h, d_h, lw.qkv_w, d_tmp, S, 3 * VIS_HIDDEN, VIS_HIDDEN)) return gemm_alloc_failed();
         vis_add_bias_rope_qkv_kernel<<<S, 512, 0, stream>>>(d_tmp, lw.qkv_b, d_q, d_k, d_v, S, grid_cols);
-        vis_flash_attn_kernel<<<dim3((S + 3) / 4, VIS_HEADS), 128, 0, stream>>>(d_q, d_k, d_v, d_attn, S);
-        vis_gemm_bf16(h, d_attn, lw.out_proj_w, d_h, S, VIS_HIDDEN, VIS_HIDDEN);
+        launch_vision_attention(d_q, d_k, d_v, d_attn, S, stream);
+        if (!vis_gemm_bf16(h, d_attn, lw.out_proj_w, d_h, S, VIS_HIDDEN, VIS_HIDDEN)) return gemm_alloc_failed();
         vis_bias_layerscale_res_kernel<<<x_blks, 256, 0, stream>>>(d_x, d_h, lw.out_proj_b, lw.ls_1_gamma, x_elems);
 
         // MLP block
         vis_layernorm_kernel<<<S, 256, 0, stream>>>(d_x, lw.ln_2_w, lw.ln_2_b, d_h);
-        vis_gemm_bf16(h, d_h, lw.c_fc_w, d_tmp, S, VIS_INTERMEDIATE, VIS_HIDDEN);
+        if (!vis_gemm_bf16(h, d_h, lw.c_fc_w, d_tmp, S, VIS_INTERMEDIATE, VIS_HIDDEN)) return gemm_alloc_failed();
         vis_bias_gelu_kernel<<<mlp_blks, 256, 0, stream>>>(d_tmp, lw.c_fc_b, VIS_INTERMEDIATE, mlp_elems);
-        vis_gemm_bf16(h, d_tmp, lw.c_proj_w, d_h, S, VIS_HIDDEN, VIS_INTERMEDIATE);
+        if (!vis_gemm_bf16(h, d_tmp, lw.c_proj_w, d_h, S, VIS_HIDDEN, VIS_INTERMEDIATE)) return gemm_alloc_failed();
         vis_bias_layerscale_res_kernel<<<x_blks, 256, 0, stream>>>(d_x, d_h, lw.c_proj_b, lw.ls_2_gamma, x_elems);
     }
 
     // 5. Spatial merger (drop CLS; X[1..N_patch] is already [n_tok, 4096] in merge-block order!) + 2-layer GELU projector
-    vis_gemm_bf16(h, d_x + VIS_HIDDEN, vw.proj_in, d_tmp, n_tok, VIS_PROJ_HIDDEN, VIS_MERGE_SIZE * VIS_MERGE_SIZE * VIS_HIDDEN);
+    if (!vis_gemm_bf16(h, d_x + VIS_HIDDEN, vw.proj_in, d_tmp, n_tok, VIS_PROJ_HIDDEN, VIS_MERGE_SIZE * VIS_MERGE_SIZE * VIS_HIDDEN)) return gemm_alloc_failed();
     const int proj_elems = n_tok * VIS_PROJ_HIDDEN;
     vis_bias_gelu_kernel<<<(proj_elems + 255) / 256, 256, 0, stream>>>(d_tmp, nullptr, VIS_PROJ_HIDDEN, proj_elems);
-    vis_gemm_bf16(h, d_tmp, vw.proj_out, d_attn, n_tok, HIDDEN, VIS_PROJ_HIDDEN);
+    if (!vis_gemm_bf16(h, d_tmp, vw.proj_out, d_attn, n_tok, HIDDEN, VIS_PROJ_HIDDEN)) return gemm_alloc_failed();
 
     // 6. Convert BF16 -> FP32 [n_tok, HIDDEN]
     const int out_elems = n_tok * HIDDEN;
     vis_bf16_to_f32_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(d_attn, d_out_embeds, out_elems);
 
-    if (ws_async) {
-        CUDA_CHECK(cudaFreeAsync(ws, stream));
-    } else {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaFree(ws));
-    }
+    release_ws();
+    return cudaSuccess;
 }
 
 void launch_scatter_vision_embeds(

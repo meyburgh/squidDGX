@@ -29,7 +29,9 @@
 #include <mutex>
 #include <numeric>
 #include <condition_variable>
+#include <memory>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace squid {
@@ -40,16 +42,15 @@ constexpr size_t kRequestBufferBytes = 32 * 1024 * 1024;
 constexpr size_t kPromptRenderBytes = 32 * 1024 * 1024;
 constexpr size_t kResponseBufferBytes = 16 * 1024 * 1024;
 constexpr size_t kContentBufferBytes = 8 * 1024 * 1024;
-constexpr size_t kReasoningBufferBytes = 8 * 1024 * 1024;
-constexpr size_t kToolRawBytes = 65536;
-constexpr size_t kToolStoreBytes = 131072;
 constexpr size_t kScratchStringBytes = 32 * 1024 * 1024;
 constexpr size_t kSseFrameBytes = 64 * 1024;
 constexpr size_t kPromptTokensMax = 1048576;
-constexpr size_t kStopSequencesMax = 8;
-constexpr size_t kStopSequenceMaxBytes = 64;
-constexpr size_t kToolCallsMax = 16;
+constexpr size_t kStopSequencesMax = 64;
+constexpr size_t kStopSequenceMaxBytes = 4096;
 constexpr size_t kMaxImagesPerRequest = 16;
+// Requests that may hold decoded images at once (up to 16 x ~39 MiB of patches each).
+constexpr int kMaxImageRequests = 4;
+constexpr size_t kSseTextChunkBytes = 4096;
 
 std::atomic<bool> g_stop_requested{false};
 std::atomic<int> g_stop_efd{-1};
@@ -118,15 +119,6 @@ bool eql_ignore_case(std::string_view a, std::string_view b) {
     return true;
 }
 
-bool contains_ignore_case(std::string_view haystack, std::string_view needle) {
-    if (needle.empty()) return true;
-    if (haystack.size() < needle.size()) return false;
-    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-        if (eql_ignore_case(haystack.substr(i, needle.size()), needle)) return true;
-    }
-    return false;
-}
-
 int32_t clamp_i64_to_i32(int64_t v, int32_t lo, int32_t hi) {
     if (v < static_cast<int64_t>(lo)) return lo;
     if (v > static_cast<int64_t>(hi)) return hi;
@@ -147,6 +139,37 @@ bool send_all(int fd, std::string_view data) {
     return sent == data.size();
 }
 
+// True once the peer has closed (or half-closed) the connection: nobody is waiting for the answer.
+// One zero-timeout poll(), cheap enough to call per token.
+bool client_gone(int fd) {
+    if (fd < 0) return false;
+    pollfd pfd{fd, POLLRDHUP | POLLERR, 0};
+    return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLERR | POLLHUP | POLLNVAL)) != 0;
+}
+
+bool request_abandoned(int fd) {
+    return g_stop_requested.load(std::memory_order_acquire) || client_gone(fd);
+}
+
+// After an early error reply, the client may still be sending its body. Closing with unread data
+// resets the connection and usually destroys the reply, so discard input for a short while first.
+void drain_before_close(int fd) {
+    constexpr uint64_t kTotalNs = 5ULL * 1000000000ULL;
+    constexpr int kIdleMs = 1000;
+    (void)::shutdown(fd, SHUT_WR);
+    char sink[16384];
+    const uint64_t t0 = clock_monotonic_ns();
+    while (!g_stop_requested.load(std::memory_order_acquire) && clock_monotonic_ns() - t0 < kTotalNs) {
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, kIdleMs);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return;
+        const ssize_t n = ::recv(fd, sink, sizeof(sink), MSG_DONTWAIT);
+        if (n == 0) return;
+        if (n < 0 && errno != EINTR && errno != EAGAIN) return;
+    }
+}
+
 void send_json_response(int fd, uint16_t status_code, std::string_view body) {
     const char* status_text = "OK";
     switch (status_code) {
@@ -160,6 +183,7 @@ void send_json_response(int fd, uint16_t status_code, std::string_view body) {
         case 431: status_text = "Request Header Fields Too Large"; break;
         case 500: status_text = "Internal Server Error"; break;
         case 501: status_text = "Not Implemented"; break;
+        case 503: status_text = "Service Unavailable"; break;
         default: break;
     }
     char hdr[512];
@@ -178,6 +202,8 @@ void send_json_response(int fd, uint16_t status_code, std::string_view body) {
 }
 
 void send_error_json(int fd, uint16_t status_code, std::string_view message, std::string_view err_type, char* buf, size_t buf_cap) {
+    message = message.substr(0, 1000);  // messages may quote client input of any length
+    message = message.substr(0, valid_utf8_prefix_len(message));
     ByteWriter bw(buf, buf_cap);
     bw.append_slice("{\"error\":{\"message\":");
     bw.append_json_escaped(message);
@@ -275,18 +301,23 @@ bool extract_raw_field(std::string_view obj, std::string_view target_key, std::s
     if (pos >= obj.size() || obj[pos] != '{') return false;
     ++pos;
     char kbuf[128];
-    for (uint32_t iter = 0; pos < obj.size() && iter < 64; ++iter) {
+    while (pos < obj.size()) {
         skip_ws(obj, pos);
-        if (pos >= obj.size() || obj[pos] == '}') break;
+        if (pos >= obj.size() || obj[pos] != '"') break;
+        const size_t key_start = pos;
         std::string_view k;
-        if (!parse_json_string(obj, pos, kbuf, sizeof(kbuf), &k)) break;
+        const bool key_ok = parse_json_string(obj, pos, kbuf, sizeof(kbuf), &k);
+        if (!key_ok) {  // longer than any key looked up here, or bad escapes: skip the field
+            pos = key_start;
+            skip_json_value(obj, pos);
+        }
         skip_ws(obj, pos);
         if (pos >= obj.size() || obj[pos] != ':') break;
         ++pos;
         skip_ws(obj, pos);
         const size_t start = pos;
         skip_json_value(obj, pos);
-        if (k == target_key) {
+        if (key_ok && k == target_key) {
             *out = obj.substr(start, pos - start);
             return true;
         }
@@ -310,17 +341,148 @@ bool extract_bool_field(std::string_view obj, std::string_view target_key) {
     return parse_json_bool(raw, p);
 }
 
+// Like parse_json_string, but an unpaired \uD800-\uDFFF escape (clients that cut a string inside
+// an emoji send these) decodes to U+FFFD instead of failing. Still false for invalid JSON.
+bool parse_json_text(std::string_view data, size_t& pos, char* out_buf, size_t out_cap, std::string_view* out) {
+    const size_t start = pos;
+    if (parse_json_string(data, pos, out_buf, out_cap, out)) return true;
+    pos = start;
+    skip_ws(data, pos);
+    if (pos >= data.size() || data[pos] != '"') return false;
+    const size_t body_start = ++pos;
+    auto surrogate_at = [&](size_t p) -> uint32_t {  // the \uXXXX escape at p if it is a surrogate, else 0
+        if (p + 6 > data.size() || data[p] != '\\' || data[p + 1] != 'u') return 0;
+        uint32_t v = 0;
+        for (size_t i = p + 2; i < p + 6; ++i) {
+            const char c = data[i];
+            const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                        : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+            if (d < 0) return 0;
+            v = v * 16 + static_cast<uint32_t>(d);
+        }
+        return (v >= 0xD800 && v <= 0xDFFF) ? v : 0;
+    };
+    std::string fixed = "\"";
+    size_t p = body_start;
+    while (p < data.size() && data[p] != '"') {
+        if (data[p] != '\\') { fixed.push_back(data[p++]); continue; }
+        const uint32_t hi = surrogate_at(p);
+        if (hi == 0) {
+            const size_t n = std::min<size_t>(2, data.size() - p);
+            fixed.append(data.data() + p, n);
+            p += n;
+            continue;
+        }
+        const uint32_t lo = (hi < 0xDC00) ? surrogate_at(p + 6) : 0;
+        if (lo >= 0xDC00) {
+            fixed.append(data.data() + p, 12);
+            p += 12;
+        } else {
+            fixed += "\\uFFFD";
+            p += 6;
+        }
+    }
+    if (p >= data.size()) return false;
+    fixed.push_back('"');
+    pos = p + 1;
+    size_t fp = 0;
+    return parse_json_string(fixed, fp, out_buf, out_cap, out);
+}
+
+enum class TextField : uint8_t { Absent, Ok, Bad };  // Absent: missing or not a string
+
+TextField extract_text_field(std::string_view obj, std::string_view key, char* out_buf, size_t out_cap, std::string_view* out) {
+    std::string_view raw;
+    if (!extract_raw_field(obj, key, &raw) || raw.empty() || raw[0] != '"') return TextField::Absent;
+    size_t p = 0;
+    return parse_json_text(raw, p, out_buf, out_cap, out) ? TextField::Ok : TextField::Bad;
+}
+
+// Appends `text` with every invalid UTF-8 sequence replaced by U+FFFD: JSON bodies must be valid
+// UTF-8, and a model can emit any byte token. `Out` needs try_append_slice(string_view).
+template <class Out>
+bool append_utf8_clean(Out& out, std::string_view text) {
+    size_t good = 0, i = 0;
+    const auto at = [&](size_t k) { return static_cast<uint8_t>(text[k]); };
+    while (i < text.size()) {
+        const uint8_t c = at(i);
+        if (c < 0x80) { ++i; continue; }
+        const size_t n = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        bool ok = n != 0 && i + n <= text.size();
+        for (size_t k = 1; ok && k < n; ++k) ok = (at(i + k) & 0xC0) == 0x80;
+        if (ok && n == 3) ok = !(c == 0xE0 && at(i + 1) < 0xA0) && !(c == 0xED && at(i + 1) > 0x9F);
+        if (ok && n == 4) ok = !(c == 0xF0 && at(i + 1) < 0x90) && !(c == 0xF4 && at(i + 1) > 0x8F);
+        if (ok) { i += n; continue; }
+        if (!out.try_append_slice(text.substr(good, i - good)) || !out.try_append_slice("\xEF\xBF\xBD")) return false;
+        good = ++i;
+    }
+    return out.try_append_slice(text.substr(good));
+}
+
+bool is_valid_utf8(std::string_view text) {
+    struct Counter {
+        size_t n = 0;
+        bool replaced = false;
+        bool try_append_slice(std::string_view s) { replaced = replaced || s == "\xEF\xBF\xBD"; n += s.size(); return true; }
+    } c;
+    (void)append_utf8_clean(c, text);
+    return !c.replaced || text == "\xEF\xBF\xBD";
+}
+
+// Byte buffer that grows on demand, so a request pays for what it generates and output is never
+// dropped for lack of room. Bounded by the output token cap.
+struct GrowBuffer {
+    char* buffer = nullptr;
+    size_t capacity = 0;
+    size_t length = 0;
+
+    GrowBuffer() = default;
+    GrowBuffer(const GrowBuffer&) = delete;
+    GrowBuffer& operator=(const GrowBuffer&) = delete;
+    ~GrowBuffer() { std::free(buffer); }
+
+    void reset() { length = 0; }
+    std::string_view slice() const { return std::string_view(buffer, length); }
+    bool try_append_slice(std::string_view text) {
+        if (text.empty()) return true;
+        if (text.size() > capacity - length) {
+            const size_t cap = std::max({capacity * 2, length + text.size(), size_t{4096}});
+            void* grown = std::realloc(buffer, cap);
+            SQUID_ASSERT(grown != nullptr);
+            buffer = static_cast<char*>(grown);
+            capacity = cap;
+        }
+        std::memcpy(buffer + length, text.data(), text.size());
+        length += text.size();
+        return true;
+    }
+};
+
+// `fixed` when `need` fits in it, else a malloc'd block freed with this object. For replies that
+// are almost always small but may legitimately be large.
+struct ReplyBuffer {
+    char* ptr;
+    size_t cap;
+    char* owned = nullptr;
+    ReplyBuffer(char* fixed, size_t fixed_cap, size_t need) : ptr(fixed), cap(fixed_cap) {
+        if (need <= fixed_cap) return;
+        owned = static_cast<char*>(std::malloc(need));
+        if (owned) { ptr = owned; cap = need; }
+    }
+    ReplyBuffer(const ReplyBuffer&) = delete;
+    ReplyBuffer& operator=(const ReplyBuffer&) = delete;
+    ~ReplyBuffer() { std::free(owned); }
+};
+
 struct StopList {
     size_t count = 0;
-    size_t lengths[kStopSequencesMax]{};
-    char storage[kStopSequencesMax][kStopSequenceMaxBytes]{};
+    std::vector<std::string> items;
     size_t max_len = 0;
 
     void add(std::string_view text) {
-        if (text.empty() || count >= kStopSequencesMax || text.size() > kStopSequenceMaxBytes) return;
-        std::memcpy(storage[count], text.data(), text.size());
-        lengths[count] = text.size();
-        if (text.size() > max_len) max_len = text.size();
+        if (text.empty()) return;
+        items.emplace_back(text);
+        max_len = std::max(max_len, text.size());
         ++count;
     }
 
@@ -328,8 +490,7 @@ struct StopList {
         bool found = false;
         size_t best = 0;
         for (size_t i = 0; i < count; ++i) {
-            std::string_view needle(storage[i], lengths[i]);
-            const size_t p = haystack.find(needle);
+            const size_t p = haystack.find(items[i]);
             if (p != std::string_view::npos && (!found || p < best)) {
                 best = p;
                 found = true;
@@ -340,30 +501,39 @@ struct StopList {
     }
 };
 
-void parse_stop_field(std::string_view data, size_t& pos, StopList& stops) {
+// False when a stop sequence cannot be honoured (invalid string, too long or too many).
+bool parse_stop_field(std::string_view data, size_t& pos, StopList& stops) {
     skip_ws(data, pos);
+    const size_t start = pos;
+    skip_json_value(data, pos);
+    const std::string_view raw = data.substr(start, pos - start);
     char tmp[kStopSequenceMaxBytes];
     std::string_view s;
-    if (pos < data.size() && data[pos] == '"') {
-        if (parse_json_string(data, pos, tmp, sizeof(tmp), &s)) stops.add(s);
-    } else if (pos < data.size() && data[pos] == '[') {
-        ++pos;
-        for (uint32_t iter = 0; pos < data.size() && iter < 4096; ++iter) {
-            skip_ws(data, pos);
-            if (pos >= data.size()) break;
-            if (data[pos] == ']') { ++pos; break; }
-            if (data[pos] == '"') {
-                if (parse_json_string(data, pos, tmp, sizeof(tmp), &s)) stops.add(s);
+    if (!raw.empty() && raw[0] == '"') {
+        size_t p = 0;
+        if (!parse_json_text(raw, p, tmp, sizeof(tmp), &s)) return false;
+        stops.add(s);
+    } else if (!raw.empty() && raw[0] == '[') {
+        size_t p = 1;
+        while (p < raw.size()) {
+            skip_ws(raw, p);
+            if (p >= raw.size() || raw[p] == ']') break;
+            const size_t item = p;
+            if (raw[p] == '"') {
+                if (!parse_json_text(raw, p, tmp, sizeof(tmp), &s)) return false;
+                stops.add(s);
             } else {
-                skip_json_value(data, pos);
+                skip_json_value(raw, p);
             }
-            skip_ws(data, pos);
-            if (pos < data.size() && data[pos] == ',') ++pos;
+            skip_ws(raw, p);
+            if (p < raw.size() && raw[p] == ',') ++p;
+            if (p == item) break;
         }
-    } else {
-        skip_json_value(data, pos);
     }
+    return stops.count <= kStopSequencesMax;
 }
+
+constexpr const char* kStopFieldError = "'stop' must be a string or an array of at most 64 strings of at most 4096 bytes";
 
 struct ToolCallRecord {
     char id_hex[12]{};
@@ -376,12 +546,8 @@ struct ToolCallRecord {
 struct ServerBuffers {
     char* render_buf = nullptr;
     char* response_buf = nullptr;
-    char* content_buf = nullptr;
-    char* reasoning_buf = nullptr;
-    char* tool_raw_buf = nullptr;
-    char* tool_store_buf = nullptr;
+    char* content_buf = nullptr;    // string arena for /score
     char* scratch_str_buf = nullptr;
-    char* sse_buf = nullptr;
     int32_t* prompt_tokens = nullptr;
     float* logits_buf = nullptr;
     int32_t* order_buf = nullptr;   // [VOCAB_UNPADDED] candidate ordering for constrained decoding
@@ -392,11 +558,7 @@ struct ServerBuffers {
         render_buf = alloc_host_zeroed<char>(kPromptRenderBytes);
         response_buf = alloc_host_zeroed<char>(kResponseBufferBytes);
         content_buf = alloc_host_zeroed<char>(kContentBufferBytes);
-        reasoning_buf = alloc_host_zeroed<char>(kReasoningBufferBytes);
-        tool_raw_buf = alloc_host_zeroed<char>(kToolRawBytes);
-        tool_store_buf = alloc_host_zeroed<char>(kToolStoreBytes);
         scratch_str_buf = alloc_host_zeroed<char>(kScratchStringBytes);
-        sse_buf = alloc_host_zeroed<char>(kSseFrameBytes);
         prompt_tokens = alloc_host_zeroed<int32_t>(kPromptTokensMax);
         logits_buf = alloc_host_zeroed<float>(VOCAB_UNPADDED);
         order_buf = alloc_host_zeroed<int32_t>(VOCAB_UNPADDED);
@@ -415,11 +577,7 @@ struct ServerBuffers {
         free_host(render_buf);
         free_host(response_buf);
         free_host(content_buf);
-        free_host(reasoning_buf);
-        free_host(tool_raw_buf);
-        free_host(tool_store_buf);
         free_host(scratch_str_buf);
-        free_host(sse_buf);
         free_host(prompt_tokens);
         free_host(logits_buf);
         free_host(order_buf);
@@ -437,12 +595,14 @@ struct InklingStreamParser {
     InklingSection section = InklingSection::None;
     char pending_utf8[16]{};
     size_t pending_utf8_len = 0;
-    ByteWriter content_writer;
-    ByteWriter reasoning_writer;
-    ByteWriter tool_raw_writer;
-    ByteWriter tool_store_writer;
-    ToolCallRecord tool_calls[kToolCallsMax]{};
+    GrowBuffer content_writer;
+    GrowBuffer reasoning_writer;
+    GrowBuffer tool_raw_writer;
+    GrowBuffer tool_store_writer;
+    std::vector<ToolCallRecord> tool_calls;
     size_t tool_call_count = 0;
+    GrowBuffer lost_text;         // tool blocks that were not a complete call
+    bool tool_call_lost = false;
     uint64_t prng_state = 0;
 
     struct FeedDelta {
@@ -450,35 +610,62 @@ struct InklingStreamParser {
         std::string_view content;
     };
 
-    void init_with_bufs(const Tokenizer* tok, bool raw, char* cbuf, size_t ccap, char* rbuf, size_t rcap,
-                        char* trbuf, size_t trcap, char* tsbuf, size_t tscap, uint64_t seed) {
+    void init(const Tokenizer* tok, bool raw, uint64_t seed) {
         tokenizer = tok;
         raw_thinking = raw;
         parse_tool_calls = true;
         section = InklingSection::None;
         pending_utf8_len = 0;
-        content_writer = ByteWriter(cbuf, ccap);
-        reasoning_writer = ByteWriter(rbuf, rcap);
-        tool_raw_writer = ByteWriter(trbuf, trcap);
-        tool_store_writer = ByteWriter(tsbuf, tscap);
+        content_writer.reset();
+        reasoning_writer.reset();
+        tool_raw_writer.reset();
+        tool_store_writer.reset();
+        lost_text.reset();
+        tool_calls.clear();
         tool_call_count = 0;
+        tool_call_lost = false;
         prng_state = seed;
     }
 
-    void init(const Tokenizer* tok, bool raw, ServerBuffers& buf, uint64_t seed) {
-        init_with_bufs(tok, raw, buf.content_buf, kContentBufferBytes, buf.reasoning_buf, kReasoningBufferBytes,
-                       buf.tool_raw_buf, kToolRawBytes, buf.tool_store_buf, kToolStoreBytes, seed);
+    // Generation ended inside a tool call (token limit, loop guard): that call was not recorded.
+    bool tool_call_unfinished() const { return section == InklingSection::Tool; }
+
+    // "tool_calls" promises complete calls, so it is only used when none was cut off or lost.
+    bool finished_with_tool_calls() const {
+        return tool_call_count > 0 && !tool_call_lost && !tool_call_unfinished();
+    }
+
+    void end_tool_block() {
+        section = InklingSection::None;
+        if (tool_raw_writer.length > 0 && !parse_and_record_tool_call()) {
+            tool_call_lost = true;
+            (void)append_utf8_clean(lost_text, tool_raw_writer.slice());
+        }
+        tool_raw_writer.reset();
+    }
+
+    // Once generation is over, malformed tool blocks are handed to the client as plain content.
+    void surface_lost_text() {
+        (void)content_writer.try_append_slice(lost_text.slice());
+        lost_text.reset();
     }
 
     FeedDelta feed(int32_t token_id) {
-        if (token_id == tokenizer->id_eos) return {};
+        if (token_id == tokenizer->id_eos) {
+            if (!raw_thinking && section == InklingSection::Tool) end_tool_block();
+            return {};
+        }
         if (raw_thinking) {
             return push_utf8_bytes(tokenizer->decode_token_bytes(token_id, false), false);
+        }
+        if (section == InklingSection::Tool &&
+            (token_id == tokenizer->id_message_model || token_id == tokenizer->id_thinking ||
+             token_id == tokenizer->id_text || token_id == tokenizer->id_tool_json)) {
+            end_tool_block();  // a new section interrupts the call
         }
         if (token_id == tokenizer->id_message_model) {
             section = InklingSection::Header;
             pending_utf8_len = 0;
-            tool_raw_writer.reset();
             return {};
         }
         if (token_id == tokenizer->id_thinking) {
@@ -497,12 +684,9 @@ struct InklingStreamParser {
             return {};
         }
         if (token_id == tokenizer->id_end_message) {
-            if (section == InklingSection::Tool && tool_raw_writer.length > 0) {
-                parse_and_record_tool_call();
-                tool_raw_writer.reset();
-            }
-            section = InklingSection::None;
             pending_utf8_len = 0;
+            if (section == InklingSection::Tool) end_tool_block();
+            section = InklingSection::None;
             return {};
         }
         if (section == InklingSection::Header) return {};
@@ -538,29 +722,31 @@ struct InklingStreamParser {
         const std::string_view ready = input.substr(0, valid_len);
         if (is_reasoning) {
             const size_t start = reasoning_writer.length;
-            if (!reasoning_writer.try_append_slice(ready)) return {};
+            (void)append_utf8_clean(reasoning_writer, ready);
             return {std::string_view(reasoning_writer.buffer + start, reasoning_writer.length - start), {}};
         } else {
             const size_t start = content_writer.length;
-            if (!content_writer.try_append_slice(ready)) return {};
+            (void)append_utf8_clean(content_writer, ready);
             return {{}, std::string_view(content_writer.buffer + start, content_writer.length - start)};
         }
     }
 
-    void parse_and_record_tool_call() {
-        if (tool_call_count >= kToolCallsMax) return;
+    // False if the block is not one complete {"name": ..., "args": ...} object.
+    bool parse_and_record_tool_call() {
         const std::string_view raw = tool_raw_writer.slice();
         size_t pos = 0;
         skip_ws(raw, pos);
-        if (pos >= raw.size() || raw[pos] != '{') return;
+        if (pos >= raw.size() || raw[pos] != '{') return false;
         ++pos;
 
-        char key_buf[128], name_buf[256];
+        char key_buf[128];
+        std::string name_buf;
         std::string_view name_slice;
         std::string_view args_slice = "{}";
-        for (uint32_t iter = 0; pos < raw.size() && iter < 32; ++iter) {
+        bool closed = false;
+        while (pos < raw.size()) {
             skip_ws(raw, pos);
-            if (pos < raw.size() && raw[pos] == '}') break;
+            if (pos < raw.size() && raw[pos] == '}') { closed = true; break; }
             std::string_view k;
             if (!parse_json_string(raw, pos, key_buf, sizeof(key_buf), &k)) break;
             skip_ws(raw, pos);
@@ -569,7 +755,8 @@ struct InklingStreamParser {
             skip_ws(raw, pos);
 
             if (k == "name") {
-                if (!parse_json_string(raw, pos, name_buf, sizeof(name_buf), &name_slice)) name_slice = {};
+                name_buf.resize(raw.size());
+                if (!parse_json_text(raw, pos, name_buf.data(), name_buf.size(), &name_slice)) return false;
             } else if (k == "args" || k == "arguments") {
                 const size_t start = pos;
                 skip_json_value(raw, pos);
@@ -580,21 +767,48 @@ struct InklingStreamParser {
             skip_ws(raw, pos);
             if (pos < raw.size() && raw[pos] == ',') ++pos;
         }
-        if (name_slice.empty()) return;
+        if (!closed || name_slice.empty() || name_slice.size() > 1024) return false;
 
-        const size_t name_off = tool_store_writer.length;
-        if (!tool_store_writer.try_append_slice(name_slice)) return;
-        const size_t args_off = tool_store_writer.length;
-        if (!tool_store_writer.try_append_slice(args_slice)) return;
-
-        ToolCallRecord& rec = tool_calls[tool_call_count++];
-        rec.name_offset = name_off;
-        rec.name_len = name_slice.size();
-        rec.args_offset = args_off;
-        rec.args_len = args_slice.size();
+        ToolCallRecord rec{};
+        rec.name_offset = tool_store_writer.length;
+        (void)append_utf8_clean(tool_store_writer, name_slice);
+        rec.name_len = tool_store_writer.length - rec.name_offset;
+        rec.args_offset = tool_store_writer.length;
+        (void)append_utf8_clean(tool_store_writer, args_slice);
+        rec.args_len = tool_store_writer.length - rec.args_offset;
         fill_random_hex(prng_state, rec.id_hex, sizeof(rec.id_hex));
+        tool_calls.push_back(rec);
+        ++tool_call_count;
+        return true;
     }
 };
+
+// Derived numbers shared by the response body, the SSE usage chunk and the log line.
+struct Timings {
+    double tps = 0.0;
+    double acc_pct = 0.0;
+    double dl = 1.0;   // tokens per speculative step
+};
+
+Timings derive_timings(const GenerateStats& st) {
+    Timings t;
+    const double dec_toks = static_cast<double>(st.generated_tokens > 0 ? st.generated_tokens - 1 : 0);
+    if (st.decode_ms > 0.0) t.tps = dec_toks * 1000.0 / st.decode_ms;
+    if (st.total_drafts > 0) t.acc_pct = 100.0 * static_cast<double>(st.total_accepted) / st.total_drafts;
+    if (st.spec_steps > 0) t.dl = 1.0 + static_cast<double>(st.total_accepted) / st.spec_steps;
+    return t;
+}
+
+// Folds a continuation pass into `st`: `kept` tokens of the earlier output remain before it.
+void add_continuation_stats(GenerateStats& st, uint32_t kept, const GenerateStats& s2) {
+    st.generated_tokens = kept + s2.generated_tokens;
+    st.last_token_id = s2.last_token_id;
+    st.decode_ms += s2.prefill_ms + s2.decode_ms;
+    st.spec_steps += s2.spec_steps;
+    st.lookup_steps += s2.lookup_steps;
+    st.total_drafts += s2.total_drafts;
+    st.total_accepted += s2.total_accepted;
+}
 
 enum class DeltaKind { Role, Content, Reasoning, Empty };
 
@@ -611,6 +825,13 @@ ByteWriter chat_sse_frame_prefix(char* sse_buf, std::string_view req_id, int64_t
 bool send_chat_sse_delta(
     int fd, ByteWriter frame_prefix, DeltaKind kind, std::string_view text,
     const char* finish_reason, const GenerateStats* usage) {
+    // Frames live in a fixed buffer: split long text at UTF-8 boundaries.
+    while (text.size() > kSseTextChunkBytes) {
+        size_t end = kSseTextChunkBytes;
+        for (size_t back = 0; back < 3 && (static_cast<uint8_t>(text[end]) & 0xC0) == 0x80; ++back) --end;
+        if (!send_chat_sse_delta(fd, frame_prefix, kind, text.substr(0, end), nullptr, nullptr)) return false;
+        text.remove_prefix(end);
+    }
     ByteWriter bw = frame_prefix;
     switch (kind) {
         case DeltaKind::Role:
@@ -627,19 +848,96 @@ bool send_chat_sse_delta(
     else bw.append_slice("null");
     bw.append_slice("}]");
     if (usage) {
-        const double dec_toks = static_cast<double>(usage->generated_tokens > 0 ? usage->generated_tokens - 1 : 0);
-        const double tps = (usage->decode_ms > 0.0) ? (dec_toks * 1000.0 / usage->decode_ms) : 0.0;
-        const double acc_pct = (usage->total_drafts > 0) ? (100.0 * static_cast<double>(usage->total_accepted) / usage->total_drafts) : 0.0;
-        const double dl = (usage->spec_steps > 0) ? (dec_toks / usage->spec_steps) : 1.0;
+        const Timings t = derive_timings(*usage);
         bw.append_fmt(
             ",\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
             "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f,\"cached_tokens\":%u,\"spec_acc_pct\":%.1f,\"spec_dl\":%.2f}",
             usage->prompt_tokens, usage->generated_tokens,
             usage->prompt_tokens + usage->generated_tokens, usage->cached_tokens,
-            usage->prefill_ms, usage->decode_ms, tps, usage->cached_tokens, acc_pct, dl);
+            usage->prefill_ms, usage->decode_ms, t.tps, usage->cached_tokens, t.acc_pct, t.dl);
     }
     bw.append_slice("}\n\n");
     return send_all(fd, bw.slice());
+}
+
+// Ends a stream that already sent its 200 with an OpenAI-style error event.
+void send_sse_error(int fd, std::string_view message) {
+    char buf[1024];
+    ByteWriter bw(buf, sizeof(buf));
+    bw.append_slice("data: {\"error\":{\"message\":");
+    bw.append_json_escaped(message);
+    bw.append_slice(",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+    (void)send_all(fd, bw.slice());
+}
+
+// SSE comments that keep idle connections open while tokens produce no visible output (tool
+// arguments are sent only once the call is complete). Clients ignore comment lines.
+struct SseKeepalive {
+    int fd;
+    uint64_t interval_ns;
+    uint64_t last_ns = clock_monotonic_ns();
+
+    void sent() { last_ns = clock_monotonic_ns(); }
+    bool tick() {
+        const uint64_t now = clock_monotonic_ns();
+        if (interval_ns == 0 || now - last_ns < interval_ns) return true;
+        last_ns = now;
+        return send_all(fd, ": keep-alive\n\n");
+    }
+};
+
+constexpr const char* kConstraintDeadEnd = "Constrained decoding reached a state no token can continue";
+
+// The non-streaming chat.completion reply, for both the batched and the exclusive path.
+void send_chat_response(int fd, const InklingStreamParser& parser, std::string_view req_id, int64_t created,
+                        std::string_view req_model, const char* finish_reason, const GenerateStats& stats,
+                        char* fixed_buf, size_t fixed_cap) {
+    const size_t text_bytes = parser.content_writer.length + parser.reasoning_writer.length + parser.tool_store_writer.length;
+    ReplyBuffer reply(fixed_buf, fixed_cap, 6 * text_bytes + 128 * parser.tool_call_count + 8192);
+    ByteWriter bw(reply.ptr, reply.cap);
+    bool ok = true;
+    ok = ok && bw.try_append_slice("{\"id\":");
+    ok = ok && bw.try_append_json_escaped(req_id);
+    ok = ok && bw.try_append_fmt(",\"object\":\"chat.completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
+    ok = ok && bw.try_append_json_escaped(req_model);
+    ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    if (parser.content_writer.length > 0 || parser.tool_call_count == 0) {
+        ok = ok && bw.try_append_json_escaped(parser.content_writer.slice());
+    } else {
+        ok = ok && bw.try_append_slice("null");
+    }
+    if (parser.reasoning_writer.length > 0) {
+        ok = ok && bw.try_append_slice(",\"reasoning_content\":");
+        ok = ok && bw.try_append_json_escaped(parser.reasoning_writer.slice());
+    }
+    if (parser.tool_call_count > 0) {
+        ok = ok && bw.try_append_slice(",\"tool_calls\":[");
+        for (size_t ti = 0; ti < parser.tool_call_count && ok; ++ti) {
+            if (ti > 0) ok = ok && bw.try_append_byte(',');
+            const ToolCallRecord& tc = parser.tool_calls[ti];
+            ok = ok && bw.try_append_slice("{\"id\":\"call_");
+            ok = ok && bw.try_append_slice(std::string_view(tc.id_hex, sizeof(tc.id_hex)));
+            ok = ok && bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
+            ok = ok && bw.try_append_json_escaped(parser.tool_store_writer.slice().substr(tc.name_offset, tc.name_len));
+            ok = ok && bw.try_append_slice(",\"arguments\":");
+            ok = ok && bw.try_append_json_escaped(parser.tool_store_writer.slice().substr(tc.args_offset, tc.args_len));
+            ok = ok && bw.try_append_slice("}}");
+        }
+        ok = ok && bw.try_append_byte(']');
+    }
+    const Timings t = derive_timings(stats);
+    ok = ok && bw.try_append_slice("},\"finish_reason\":");
+    ok = ok && bw.try_append_json_escaped(finish_reason);
+    ok = ok && bw.try_append_fmt(
+        "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
+        "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f,\"cached_tokens\":%u,\"spec_acc_pct\":%.1f,\"spec_dl\":%.2f}}",
+        stats.prompt_tokens, stats.generated_tokens, stats.prompt_tokens + stats.generated_tokens, stats.cached_tokens,
+        stats.prefill_ms, stats.decode_ms, t.tps, stats.cached_tokens, t.acc_pct, t.dl);
+    if (!ok) {
+        send_error_json(fd, 500, "Response exceeded available memory", "server_error", fixed_buf, fixed_cap);
+        return;
+    }
+    send_json_response(fd, 200, bw.slice());
 }
 
 bool send_chat_sse_tool_calls(int fd, ByteWriter frame_prefix, const InklingStreamParser& parser) {
@@ -742,11 +1040,12 @@ bool filter_tools_by_name(std::string_view tools_json, std::string_view target_n
     tools_json = trim_ascii_ws(tools_json);
     if (tools_json.size() < 2 || tools_json.front() != '[' || target_name.empty()) return false;
     size_t tp = 1;
-    for (uint32_t it = 0; tp < tools_json.size() && it < 256; ++it) {
+    while (tp < tools_json.size()) {
         skip_ws(tools_json, tp);
         if (tp >= tools_json.size() || tools_json[tp] == ']') break;
         const size_t t_start = tp;
         skip_json_value(tools_json, tp);
+        if (tp == t_start && tools_json[tp] != ',') break;
         const std::string_view tool_obj = trim_ascii_ws(tools_json.substr(t_start, tp - t_start));
         if (tool_obj.size() >= 2 && tool_obj.front() == '{') {
             std::string_view fn_obj = tool_obj;
@@ -788,52 +1087,30 @@ void append_encoded_segment(
     if (out_len >= kPromptTokensMax) overflow = true;
 }
 
-bool resolve_tool_name_by_id(std::string_view prior_prefix, std::string_view target_id, char* out_buf, size_t out_cap, std::string_view* out) {
-    if (prior_prefix.size() < 2 || target_id.empty()) return false;
-    size_t pos = 1;
-    for (uint32_t miter = 0; pos < prior_prefix.size() && miter < 1024; ++miter) {
-        skip_ws(prior_prefix, pos);
-        if (pos >= prior_prefix.size() || prior_prefix[pos] != '{') {
-            if (pos < prior_prefix.size()) ++pos;
-            continue;
-        }
-        const size_t obj_start = pos;
-        skip_json_value(prior_prefix, pos);
-        const std::string_view msg_obj = prior_prefix.substr(obj_start, pos - obj_start);
-        std::string_view tc_arr;
-        if (extract_raw_field(msg_obj, "tool_calls", &tc_arr) && tc_arr.size() > 2 && tc_arr[0] == '[') {
-            size_t tcp = 1;
-            for (uint32_t tc_iter = 0; tcp < tc_arr.size() && tc_iter < 32; ++tc_iter) {
-                skip_ws(tc_arr, tcp);
-                if (tcp >= tc_arr.size() || tc_arr[tcp] == ']') break;
-                const size_t tc_start = tcp;
-                skip_json_value(tc_arr, tcp);
-                const std::string_view tc_obj = tc_arr.substr(tc_start, tcp - tc_start);
-                char id_buf[128];
-                std::string_view id_val;
-                if (extract_string_field(tc_obj, "id", id_buf, sizeof(id_buf), &id_val) && id_val == target_id) {
-                    std::string_view fn_obj;
-                    if (extract_raw_field(tc_obj, "function", &fn_obj)) {
-                        return extract_string_field(fn_obj, "name", out_buf, out_cap, out);
-                    }
-                }
-                skip_ws(tc_arr, tcp);
-                if (tcp < tc_arr.size() && tc_arr[tcp] == ',') ++tcp;
-            }
-        }
-        skip_ws(prior_prefix, pos);
-        if (pos < prior_prefix.size() && prior_prefix[pos] == ',') ++pos;
-    }
-    return false;
-}
+std::mutex g_image_gate_mu;
+std::condition_variable g_image_gate_cv;
+int g_image_gate_used = 0;
 
+// Decoded images of one request, in prompt order. Holds a place in the image gate, which bounds
+// the host memory of concurrent image requests, until release().
 struct RequestImages {
     PreprocessedImage items[kMaxImagesPerRequest]{};
     size_t count = 0;
+    bool gated = false;
 
-    ~RequestImages() {
+    RequestImages() = default;
+    RequestImages(const RequestImages&) = delete;
+    RequestImages& operator=(const RequestImages&) = delete;
+    ~RequestImages() { release(); }
+
+    void release() {
         for (size_t i = 0; i < count; ++i) items[i].deinit();
         count = 0;
+        if (!gated) return;
+        gated = false;
+        std::lock_guard<std::mutex> lk(g_image_gate_mu);
+        --g_image_gate_used;
+        g_image_gate_cv.notify_one();
     }
 };
 
@@ -841,8 +1118,94 @@ struct ChatEncodeResult {
     size_t prompt_len = 0;
     uint32_t system_prefix_tokens = 0;
     bool overflow = false;
-    bool image_error = false;
+    const char* error = nullptr;  // the request is unusable: answer 400 with this message
 };
+
+bool is_image_part(std::string_view part_obj) {
+    char ptype_buf[32];
+    std::string_view ptype;
+    return extract_string_field(part_obj, "type", ptype_buf, sizeof(ptype_buf), &ptype) &&
+           (ptype == "image_url" || ptype == "image" || ptype == "input_image");
+}
+
+// Image parts of all messages, in the order encode_chat_template_zero_alloc visits them.
+void collect_image_parts(std::string_view messages_json, std::vector<std::string_view>& out) {
+    if (messages_json.size() < 2 || messages_json[0] != '[') return;
+    size_t pos = 1;
+    while (pos < messages_json.size()) {
+        skip_ws(messages_json, pos);
+        if (pos >= messages_json.size() || messages_json[pos] != '{') return;
+        const size_t start = pos;
+        skip_json_value(messages_json, pos);
+        std::string_view content;
+        if (extract_raw_field(messages_json.substr(start, pos - start), "content", &content) &&
+            !content.empty() && content[0] == '[') {
+            size_t cp = 1;
+            while (cp < content.size()) {
+                skip_ws(content, cp);
+                if (cp >= content.size() || content[cp] == ']') break;
+                const size_t ps = cp;
+                skip_json_value(content, cp);
+                const std::string_view part = content.substr(ps, cp - ps);
+                if (!part.empty() && part[0] == '{' && is_image_part(part)) out.push_back(part);
+                skip_ws(content, cp);
+                if (cp < content.size() && content[cp] == ',') ++cp;
+                if (cp == ps) break;
+            }
+        }
+        skip_ws(messages_json, pos);
+        if (pos < messages_json.size() && messages_json[pos] == ',') ++pos;
+    }
+}
+
+std::string_view image_part_source(std::string_view part_obj, char* buf, size_t cap) {
+    std::string_view src, iu_raw;
+    if (extract_raw_field(part_obj, "image_url", &iu_raw)) {
+        if (!iu_raw.empty() && iu_raw[0] == '{') {
+            (void)extract_string_field(iu_raw, "url", buf, cap, &src);
+        } else if (!iu_raw.empty() && iu_raw[0] == '"') {
+            size_t ip = 0;
+            (void)parse_json_string(iu_raw, ip, buf, cap, &src);
+        }
+    }
+    if (src.empty()) (void)extract_string_field(part_obj, "image", buf, cap, &src);
+    if (src.empty()) (void)extract_string_field(part_obj, "url", buf, cap, &src);
+    return src;
+}
+
+// Downloads and decodes a request's images. Runs before any engine lock is taken, so a slow image
+// host delays only its own request. Returns false once an error was sent (or nobody is waiting).
+bool prepare_request_images(int fd, const std::vector<std::string_view>& parts, const ServerConfig& config,
+                            RequestImages& images, char* err_buf, size_t err_cap) {
+    if (parts.empty()) return true;
+    if (parts.size() > kMaxImagesPerRequest) {
+        send_error_json(fd, 400, "Too many images (at most 16 per request)", "invalid_request_error", err_buf, err_cap);
+        return false;
+    }
+    {
+        std::unique_lock<std::mutex> lk(g_image_gate_mu);
+        while (g_image_gate_used >= kMaxImageRequests) {
+            g_image_gate_cv.wait_for(lk, std::chrono::milliseconds(200));
+            if (request_abandoned(fd)) return false;
+        }
+        ++g_image_gate_used;
+        images.gated = true;
+    }
+    const uint64_t deadline_ns = clock_monotonic_ns() + static_cast<uint64_t>(config.image_timeout_ms) * 1000000ULL;
+    for (const std::string_view part : parts) {
+        if (request_abandoned(fd)) return false;
+        std::unique_ptr<char[]> src_buf(new char[part.size() + 1]);
+        const std::string_view src = image_part_source(part, src_buf.get(), part.size() + 1);
+        if (src.empty() || clock_monotonic_ns() >= deadline_ns ||
+            !preprocess_image_source(src, images.items[images.count], deadline_ns)) {
+            images.release();
+            send_error_json(fd, 400, "Failed to fetch or decode image input", "invalid_request_error", err_buf, err_cap);
+            return false;
+        }
+        ++images.count;
+    }
+    return true;
+}
 
 ChatEncodeResult encode_chat_template_zero_alloc(
     const Tokenizer& tokenizer,
@@ -854,9 +1217,11 @@ ChatEncodeResult encode_chat_template_zero_alloc(
     ServerBuffers& buffers,
     RequestImages* images) {
     size_t out_len = 0;
+    size_t next_image = 0;
     bool overflow = false;
-    bool image_error = false;
+    const char* error = nullptr;
     char* scratch = buffers.scratch_str_buf;
+    std::unordered_map<std::string, std::string> tool_name_by_id;  // latest call wins: ids may be reused
 
     if (json_array_has_items(tools_json)) {
         append_encoded_segment(tokenizer, "<|message_system|>tool_declare<|content_xml|>", true, buffers, out_len, overflow);
@@ -864,11 +1229,12 @@ ChatEncodeResult encode_chat_template_zero_alloc(
         bool ok = rw.try_append_byte('[');
         size_t tp = 1;
         uint32_t emitted_tools = 0;
-        for (uint32_t t_iter = 0; tp < tools_json.size() && t_iter < 256 && ok; ++t_iter) {
+        while (tp < tools_json.size() && ok) {
             skip_ws(tools_json, tp);
             if (tp >= tools_json.size() || tools_json[tp] == ']') break;
             const size_t t_start = tp;
             skip_json_value(tools_json, tp);
+            if (tp == t_start && tools_json[tp] != ',') break;
             const std::string_view tool_obj = tools_json.substr(t_start, tp - t_start);
             if (tool_obj.size() >= 2 && tool_obj[0] == '{') {
                 std::string_view fn_obj = tool_obj;
@@ -877,7 +1243,9 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                 std::string_view ttype = "function", tname = "", tdesc = "", tparams = "{}";
                 (void)extract_string_field(tool_obj, "type", type_buf, sizeof(type_buf), &ttype);
                 (void)extract_string_field(fn_obj, "name", tname_buf, sizeof(tname_buf), &tname);
-                (void)extract_string_field(fn_obj, "description", scratch, kScratchStringBytes, &tdesc);
+                if (extract_text_field(fn_obj, "description", scratch, kScratchStringBytes, &tdesc) == TextField::Bad) {
+                    error = "A tool description is not a valid JSON string";
+                }
                 (void)extract_raw_field(fn_obj, "parameters", &tparams);
 
                 if (emitted_tools > 0) ok = ok && rw.try_append_byte(',');
@@ -905,14 +1273,12 @@ ChatEncodeResult encode_chat_template_zero_alloc(
     bool effort_emitted = false;
     char effort_render[128];
     size_t pos = 1;
-    for (uint32_t msg_iter = 0; pos < messages_json.size() && msg_iter < 1024 && !overflow; ++msg_iter) {
+    while (pos < messages_json.size() && !overflow && !error) {
         skip_ws(messages_json, pos);
         if (pos >= messages_json.size() || messages_json[pos] == ']') break;
         if (messages_json[pos] != '{') {
-            skip_json_value(messages_json, pos);
-            skip_ws(messages_json, pos);
-            if (pos < messages_json.size() && messages_json[pos] == ',') ++pos;
-            continue;
+            error = "Each entry of 'messages' must be an object";
+            break;
         }
         const size_t obj_start = pos;
         skip_json_value(messages_json, pos);
@@ -940,10 +1306,13 @@ ChatEncodeResult encode_chat_template_zero_alloc(
         std::string_view resolved_name;
         bool has_resolved_name = extract_string_field(msg_obj, "name", name_buf, sizeof(name_buf), &resolved_name);
         if (role == "tool" && (!has_resolved_name || resolved_name.empty())) {
-            char tcid_buf[128];
             std::string_view tcid;
-            if (extract_string_field(msg_obj, "tool_call_id", tcid_buf, sizeof(tcid_buf), &tcid)) {
-                has_resolved_name = resolve_tool_name_by_id(messages_json.substr(0, obj_start), tcid, name_buf, sizeof(name_buf), &resolved_name);
+            if (extract_text_field(msg_obj, "tool_call_id", scratch, kScratchStringBytes, &tcid) == TextField::Ok) {
+                const auto it = tool_name_by_id.find(std::string(tcid));
+                if (it != tool_name_by_id.end()) {
+                    has_resolved_name = true;
+                    resolved_name = it->second;
+                }
             }
         }
 
@@ -952,7 +1321,9 @@ ChatEncodeResult encode_chat_template_zero_alloc(
         bool has_reasoning = false;
         if (is_assistant && keep_history_thinking) {
             std::string_view rc;
-            if (extract_string_field(msg_obj, "reasoning_content", scratch, kScratchStringBytes, &rc) && !rc.empty()) {
+            const TextField rf = extract_text_field(msg_obj, "reasoning_content", scratch, kScratchStringBytes, &rc);
+            if (rf == TextField::Bad) error = "A message has reasoning_content that is not a valid JSON string";
+            if (rf == TextField::Ok && !rc.empty()) {
                 has_reasoning = true;
                 emitted_assistant_block = true;
                 append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
@@ -971,7 +1342,9 @@ ChatEncodeResult encode_chat_template_zero_alloc(
             if (!c_raw.empty() && c_raw[0] == '"') {
                 size_t cp = 0;
                 std::string_view cs;
-                if (parse_json_string(c_raw, cp, scratch, kScratchStringBytes, &cs)) {
+                if (!parse_json_text(c_raw, cp, scratch, kScratchStringBytes, &cs)) {
+                    error = "A message has content that is not a valid JSON string";
+                } else {
                     if (!cs.empty() || !(is_assistant && (has_tool_calls || has_reasoning))) {
                         emitted_assistant_block = true;
                         append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
@@ -983,12 +1356,15 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                 }
             } else if (!c_raw.empty() && c_raw[0] == '[') {
                 size_t ap = 1;
-                for (uint32_t piter = 0; ap < c_raw.size() && piter < 64 && !overflow; ++piter) {
+                while (ap < c_raw.size() && !overflow && !error) {
                     skip_ws(c_raw, ap);
                     if (ap >= c_raw.size() || c_raw[ap] == ']') break;
+                    const size_t part_start = ap;
                     if (c_raw[ap] == '"') {
                         std::string_view ps;
-                        if (parse_json_string(c_raw, ap, scratch, kScratchStringBytes, &ps)) {
+                        if (!parse_json_text(c_raw, ap, scratch, kScratchStringBytes, &ps)) {
+                            error = "A message has a content part that is not a valid JSON string";
+                        } else {
                             emitted_assistant_block = true;
                             append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
                             if (has_resolved_name) append_encoded_segment(tokenizer, resolved_name, false, buffers, out_len, overflow);
@@ -1000,37 +1376,13 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                         const size_t ps_start = ap;
                         skip_json_value(c_raw, ap);
                         const std::string_view part_obj = c_raw.substr(ps_start, ap - ps_start);
-                        char ptype_buf[32];
-                        std::string_view ptype;
-                        const bool has_ptype = extract_string_field(part_obj, "type", ptype_buf, sizeof(ptype_buf), &ptype);
-                        if (has_ptype && (ptype == "image_url" || ptype == "image" || ptype == "input_image")) {
-                            if (images == nullptr) {
-                                image_error = true;
+                        if (is_image_part(part_obj)) {
+                            // Decoded beforehand by prepare_request_images, in this same order.
+                            if (images == nullptr || next_image >= images->count) {
+                                error = "Image input is not supported here";
                                 break;
                             }
-                            std::string_view img_src;
-                            std::string_view iu_raw;
-                            if (extract_raw_field(part_obj, "image_url", &iu_raw)) {
-                                if (!iu_raw.empty() && iu_raw[0] == '{') {
-                                    (void)extract_string_field(iu_raw, "url", scratch, kScratchStringBytes, &img_src);
-                                } else if (!iu_raw.empty() && iu_raw[0] == '"') {
-                                    size_t ip = 0;
-                                    (void)parse_json_string(iu_raw, ip, scratch, kScratchStringBytes, &img_src);
-                                }
-                            }
-                            if (img_src.empty()) {
-                                (void)extract_string_field(part_obj, "image", scratch, kScratchStringBytes, &img_src);
-                            }
-                            if (img_src.empty()) {
-                                (void)extract_string_field(part_obj, "url", scratch, kScratchStringBytes, &img_src);
-                            }
-                            if (img_src.empty() || images->count >= kMaxImagesPerRequest ||
-                                !preprocess_image_source(img_src, images->items[images->count])) {
-                                image_error = true;
-                                break;
-                            }
-                            const int n_img_toks = images->items[images->count].num_tokens;
-                            ++images->count;
+                            const int n_img_toks = images->items[next_image++].num_tokens;
                             emitted_assistant_block = true;
                             append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
                             if (has_resolved_name) append_encoded_segment(tokenizer, resolved_name, false, buffers, out_len, overflow);
@@ -1045,7 +1397,9 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                             append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, out_len, overflow);
                         } else {
                             std::string_view ts;
-                            if (extract_string_field(part_obj, "text", scratch, kScratchStringBytes, &ts)) {
+                            const TextField tf = extract_text_field(part_obj, "text", scratch, kScratchStringBytes, &ts);
+                            if (tf == TextField::Bad) error = "A message has a text part that is not a valid JSON string";
+                            if (tf == TextField::Ok) {
                                 emitted_assistant_block = true;
                                 append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
                                 if (has_resolved_name) append_encoded_segment(tokenizer, resolved_name, false, buffers, out_len, overflow);
@@ -1059,23 +1413,31 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                     }
                     skip_ws(c_raw, ap);
                     if (ap < c_raw.size() && c_raw[ap] == ',') ++ap;
+                    if (ap == part_start) break;
                 }
+            } else if (!c_raw.empty() && c_raw != "null") {
+                error = "Message content must be a string, an array of parts or null";
             }
         }
 
         if (has_tool_calls) {
             size_t tcp = 1;
-            for (uint32_t tc_iter = 0; tcp < tc_arr.size() && tc_iter < 32 && !overflow; ++tc_iter) {
+            while (tcp < tc_arr.size() && !overflow && !error) {
                 skip_ws(tc_arr, tcp);
                 if (tcp >= tc_arr.size() || tc_arr[tcp] == ']') break;
                 const size_t tc_start = tcp;
                 skip_json_value(tc_arr, tcp);
+                if (tcp == tc_start && tc_arr[tcp] != ',') break;
                 const std::string_view tc_obj = tc_arr.substr(tc_start, tcp - tc_start);
                 std::string_view fn_obj;
                 if (extract_raw_field(tc_obj, "function", &fn_obj)) {
                     char fname_buf[256];
                     std::string_view fname;
                     if (extract_string_field(fn_obj, "name", fname_buf, sizeof(fname_buf), &fname)) {
+                        std::string_view call_id;
+                        if (extract_text_field(tc_obj, "id", scratch, kScratchStringBytes, &call_id) == TextField::Ok && !call_id.empty()) {
+                            tool_name_by_id[std::string(call_id)] = std::string(fname);
+                        }
                         emitted_assistant_block = true;
                         append_encoded_segment(tokenizer, "<|message_model|>", true, buffers, out_len, overflow);
                         append_encoded_segment(tokenizer, fname, false, buffers, out_len, overflow);
@@ -1089,11 +1451,11 @@ ChatEncodeResult encode_chat_template_zero_alloc(
                             if (!args_raw.empty() && args_raw[0] == '"') {
                                 size_t ap2 = 0;
                                 std::string_view args_str;
-                                if (parse_json_string(args_raw, ap2, scratch, kScratchStringBytes, &args_str)) {
+                                if (parse_json_text(args_raw, ap2, scratch, kScratchStringBytes, &args_str)) {
                                     const std::string_view trimmed = trim_ascii_ws(args_str);
                                     tok_ok = tok_ok && tw.try_append_slice(trimmed.empty() ? "{}" : trimmed);
                                 } else {
-                                    tok_ok = tok_ok && tw.try_append_slice("{}");
+                                    error = "A tool call has arguments that are not a valid JSON string";
                                 }
                             } else {
                                 tok_ok = tok_ok && tw.try_append_slice(args_raw);
@@ -1123,6 +1485,7 @@ ChatEncodeResult encode_chat_template_zero_alloc(
         if (pos < messages_json.size() && messages_json[pos] == ',') ++pos;
     }
 
+    if (error) return {out_len, system_prefix_tokens, overflow, error};
     if (!effort_emitted && !overflow) {
         ByteWriter ew(effort_render, sizeof(effort_render));
         (void)Tokenizer::try_emit_thinking_effort(ew, effort);
@@ -1132,7 +1495,7 @@ ChatEncodeResult encode_chat_template_zero_alloc(
     if (!enable_thinking && !overflow) {
         append_encoded_segment(tokenizer, "<|message_model|><|content_text|>", true, buffers, out_len, overflow);
     }
-    return {out_len, system_prefix_tokens, overflow, image_error};
+    return {out_len, system_prefix_tokens, overflow, nullptr};
 }
 
 struct ParsedHttp {
@@ -1150,7 +1513,41 @@ bool request_authorized(const ParsedHttp& req, const ServerConfig& config) {
            constant_time_eql(req.auth_header.substr(kPrefix.size()), config.api_key);
 }
 
-enum class HttpReadStatus { Ok, BadRequest, PayloadTooLarge, HeaderFieldsTooLarge, NotImplemented, Closed };
+enum class HttpReadStatus { Ok, BadRequest, PayloadTooLarge, HeaderFieldsTooLarge, NotImplemented, Busy, Closed };
+
+// Connections beyond kMaxWorkRequests are kept for reading headers and answering GETs, so
+// /health still works while every request slot is taken.
+constexpr int kMaxWorkRequests = 16;
+constexpr int kReservedConns = 8;
+std::atomic<int> g_work_requests{0};
+
+struct WorkPermit {
+    bool held = false;
+    bool acquire() {
+        if (g_work_requests.fetch_add(1, std::memory_order_acq_rel) >= kMaxWorkRequests) {
+            g_work_requests.fetch_sub(1, std::memory_order_acq_rel);
+            return false;
+        }
+        return held = true;
+    }
+    ~WorkPermit() { if (held) g_work_requests.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+// recv() that gives up (returns 0) after 30 s of silence or once deadline_ns has passed.
+ssize_t recv_until(int fd, char* dst, size_t n, uint64_t deadline_ns) {
+    constexpr uint64_t kIdleMs = 30000;
+    for (;;) {
+        const uint64_t now = clock_monotonic_ns();
+        if (now >= deadline_ns) return 0;
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<uint64_t>(kIdleMs, (deadline_ns - now) / 1000000ULL + 1)));
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return pr;
+        const ssize_t got = ::recv(fd, dst, n, 0);
+        if (got < 0 && errno == EINTR) continue;
+        return got;
+    }
+}
 
 struct HttpReadResult {
     HttpReadStatus status = HttpReadStatus::Closed;
@@ -1158,26 +1555,23 @@ struct HttpReadResult {
     const char* err_msg = "";
 };
 
-HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap) {
+HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap, uint32_t header_timeout_ms, WorkPermit& permit) {
     SQUID_ASSERT(fd >= 0 && buf_cap > 4096);
     size_t received = 0;
     size_t header_end = SIZE_MAX;
 
-    for (uint32_t riter = 0; header_end == SIZE_MAX && riter < 4096; ++riter) {
+    const uint64_t header_deadline = clock_monotonic_ns() + static_cast<uint64_t>(header_timeout_ms) * 1000000ULL;
+    while (header_end == SIZE_MAX) {
         if (received >= 65536) return {HttpReadStatus::BadRequest, {}, "HTTP headers exceed 64 KiB limit"};
         const size_t want = std::min<size_t>(8192, buf_cap - received);
-        ssize_t n = ::recv(fd, buffer + received, want, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return {HttpReadStatus::Closed, {}, ""};
-        }
+        const ssize_t n = recv_until(fd, buffer + received, want, header_deadline);
+        if (n <= 0) return {HttpReadStatus::Closed, {}, ""};
         const size_t scan_start = (received >= 3) ? (received - 3) : 0;
         received += static_cast<size_t>(n);
         const std::string_view seg(buffer + scan_start, received - scan_start);
         const size_t off = seg.find("\r\n\r\n");
         if (off != std::string_view::npos) header_end = scan_start + off;
     }
-    if (header_end == SIZE_MAX) return {HttpReadStatus::Closed, {}, ""};
 
     const std::string_view hdr_block(buffer, header_end);
     const size_t line_end_pos = hdr_block.find("\r\n");
@@ -1244,17 +1638,16 @@ HttpReadResult read_http_request(int fd, char* buffer, size_t buf_cap) {
     if (has_te) return {HttpReadStatus::NotImplemented, {}, "Transfer-Encoding is not supported"};
     const size_t body_start = header_end + 4;
     if (content_len > buf_cap - body_start) return {HttpReadStatus::PayloadTooLarge, {}, ""};
+    if ((method == "POST" || content_len > 0) && !permit.acquire()) return {HttpReadStatus::Busy, {}, ""};
     if (expect_continue) (void)send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
 
-    for (uint32_t biter = 0; received < body_start + content_len && biter < 262144; ++biter) {
-        ssize_t n = ::recv(fd, buffer + received, body_start + content_len - received, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return {HttpReadStatus::Closed, {}, ""};
-        }
+    // 30 s plus the time the body takes at 64 KiB/s: slow uploads work, trickled ones do not.
+    const uint64_t body_deadline = clock_monotonic_ns() + (30ULL + content_len / 65536) * 1000000000ULL;
+    while (received < body_start + content_len) {
+        const ssize_t n = recv_until(fd, buffer + received, body_start + content_len - received, body_deadline);
+        if (n <= 0) return {HttpReadStatus::Closed, {}, ""};
         received += static_cast<size_t>(n);
     }
-    if (received < body_start + content_len) return {HttpReadStatus::Closed, {}, ""};
 
     return {HttpReadStatus::Ok, {method, path, auth_header, std::string_view(buffer + body_start, content_len)}, ""};
 }
@@ -1357,6 +1750,7 @@ struct JsonConstraintCtx {
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
     int32_t* order = nullptr;
     uint32_t replaced = 0;
+    bool dead_end = false;  // no token is valid: generation must stop with an error
 
     void init(const Tokenizer* t, const JsonSchema* schema, bool thinking, const SampleParams& sp, int32_t* order_buf) {
         tok = t;
@@ -1368,6 +1762,7 @@ struct JsonConstraintCtx {
         rng = sp.seed ? sp.seed : 0x9e3779b97f4a7c15ULL;
         order = order_buf;
         replaced = 0;
+        dead_end = false;
     }
 
     bool valid(int32_t t) const {
@@ -1403,7 +1798,7 @@ struct JsonConstraintCtx {
         ++replaced;
         const int32_t choice = pick_valid_token(logits, order, temperature, top_p, top_k, rng,
                                                 [this](int32_t t) { return valid(t); });
-        if (choice < 0) return proposed;  // nothing valid at all; leave the model's choice
+        if (choice < 0) { dead_end = true; return proposed; }  // the token callback stops here
         accept(choice);
         return choice;
     }
@@ -1418,36 +1813,63 @@ struct JsonConstraintCtx {
 // The model names the tool in the message header first, so the matcher is rooted at that
 // tool's schema; if the header is not a tool name, the name must still be one of the tools.
 // Everything outside the arguments JSON is left to the model.
+
+// One log line per request with what its lenient schemas leave unenforced. Quotes client input,
+// so its length is bounded and control characters are replaced.
+void log_schema_notes(const JsonSchema& schema) {
+    std::string line = schema.error();
+    for (const std::string& w : schema.warnings()) {
+        if (line.size() > 500) break;
+        if (!line.empty()) line += "; ";
+        line += w;
+    }
+    if (line.empty()) return;
+    if (line.size() > 500) line = line.substr(0, 500) + "...";
+    for (char& c : line) if (static_cast<uint8_t>(c) < 0x20 || c == 0x7F) c = ' ';
+    printf("[http] schema only partly enforced: %s\n", line.c_str());
+}
+
 struct ToolSchemas {
     JsonSchema schema;
     std::vector<std::string> names;
     std::vector<int32_t> entries;
 
-    // tools_json is the request's "tools" array.
-    bool build(std::string_view tools_json, char* scratch, size_t scratch_cap) {
+    // tools_json is the request's "tools" array. A tool with "strict": true whose schema cannot be
+    // enforced in full fails with *strict_err. Otherwise only the unsupported parts are ignored
+    // (an unusable schema accepts any object).
+    bool build(std::string_view tools_json, std::string* strict_err) {
+        if (g_schema_compile_hook) g_schema_compile_hook();
         schema.init_empty();
         names.clear();
         entries.clear();
         size_t tp = 1;
-        for (uint32_t it = 0; tp < tools_json.size() && it < 256; ++it) {
+        while (tp < tools_json.size()) {
             skip_ws(tools_json, tp);
             if (tp >= tools_json.size() || tools_json[tp] == ']') break;
             const size_t t_start = tp;
             skip_json_value(tools_json, tp);
+            if (tp == t_start && tools_json[tp] != ',') break;
             const std::string_view tool_obj = tools_json.substr(t_start, tp - t_start);
             std::string_view fn_obj = tool_obj;
             (void)extract_raw_field(tool_obj, "function", &fn_obj);
             std::string_view tname, tparams;
-            if (extract_string_field(fn_obj, "name", scratch, scratch_cap, &tname) && !tname.empty()) {
+            std::string name_buf(fn_obj.size(), '\0');
+            if (extract_string_field(fn_obj, "name", name_buf.data(), name_buf.size(), &tname) && !tname.empty()) {
                 const std::string name(tname);
                 if (!extract_raw_field(fn_obj, "parameters", &tparams)) tparams = {};
-                entries.push_back(schema.add_tool(name, trim_ascii_ws(tparams)));
+                const bool strict = extract_bool_field(fn_obj, "strict");
+                entries.push_back(schema.add_tool(name, trim_ascii_ws(tparams), strict));
+                if (strict && !schema.last_error().empty()) {
+                    *strict_err = schema.last_error();
+                    return false;
+                }
                 names.push_back(name);
             }
             skip_ws(tools_json, tp);
             if (tp < tools_json.size() && tools_json[tp] == ',') ++tp;
         }
         if (names.empty()) return false;
+        log_schema_notes(schema);
         schema.finish_tools(names);
         return true;
     }
@@ -1467,6 +1889,7 @@ struct ToolCallConstraintCtx {
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
     int32_t* order = nullptr;
     uint32_t replaced = 0;
+    bool dead_end = false;  // see JsonConstraintCtx
     bool require_tool_call = false;
     bool saw_tool_call = false;
 
@@ -1482,6 +1905,7 @@ struct ToolCallConstraintCtx {
         rng = sp.seed ? sp.seed : 0x9e3779b97f4a7c15ULL;
         order = order_buf;
         replaced = 0;
+        dead_end = false;
         require_tool_call = require_call;
         saw_tool_call = false;
     }
@@ -1531,7 +1955,7 @@ struct ToolCallConstraintCtx {
         ++replaced;
         const int32_t choice = pick_valid_token(logits, order, temperature, top_p, top_k, rng,
                                                 [this](int32_t t) { return valid(t); });
-        if (choice < 0) return proposed;
+        if (choice < 0) { dead_end = true; return proposed; }
         accept(choice);
         return choice;
     }
@@ -1553,7 +1977,7 @@ struct LoopGuard {
     // legitimately (tables, arrays), so there: four copies spanning >= 200 tokens.
     static constexpr uint32_t kMinSpanThinking = 48;
     static constexpr uint32_t kMinSpanText = 200;
-    bool enabled = true;
+    bool enabled = true;        // repetition detection; the reasoning cap applies either way
     const int32_t* gen = nullptr;
     uint32_t base = 0;          // index in gen[] of the first token this guard has seen
     uint32_t n = 0;             // tokens seen since base
@@ -1574,14 +1998,13 @@ struct LoopGuard {
     }
 
     Act observe(InklingSection sec) {
-        if (!enabled) return None;
         const uint32_t i = base + n;  // index of the token just generated
         ++n;
         if (sec == InklingSection::Thinking) ++reasoning_tokens;
         const bool thinking = (sec == InklingSection::Thinking);
         const uint32_t copies = thinking ? 2 : 3;  // repeats after the first copy
         const uint32_t min_span = thinking ? kMinSpanThinking : kMinSpanText;
-        const uint32_t pmax = std::min<uint32_t>(kMaxPeriod, n - 1);
+        const uint32_t pmax = enabled ? std::min<uint32_t>(kMaxPeriod, n - 1) : 0;
         for (uint32_t p = 1; p <= pmax; ++p) {
             run[p] = (gen[i] == gen[i - p]) ? run[p] + 1 : 0;
             if (run[p] >= copies * p && run[p] + p >= min_span) {
@@ -1619,7 +2042,7 @@ int64_t find_invalid_tool_call(const Tokenizer& tok, const ToolSchemas& ts, cons
 }
 
 // Reads OpenAI `response_format`. Returns false (with *err) on an unusable value.
-bool parse_response_format(std::string_view raw, JsonSchema* schema, bool* active, const char** err) {
+bool parse_response_format(std::string_view raw, JsonSchema* schema, bool* active, std::string* err) {
     *active = false;
     raw = trim_ascii_ws(raw);
     if (raw.empty() || raw == "null") return true;
@@ -1635,7 +2058,10 @@ bool parse_response_format(std::string_view raw, JsonSchema* schema, bool* activ
             return false;
         }
         std::string msg;
-        if (!schema->compile(trim_ascii_ws(schema_raw), &msg)) { *err = "response_format.json_schema.schema is not valid JSON"; return false; }
+        const bool strict = extract_bool_field(trim_ascii_ws(js_raw), "strict");
+        if (g_schema_compile_hook) g_schema_compile_hook();
+        if (!schema->compile(trim_ascii_ws(schema_raw), &msg, strict)) { *err = "response_format.json_schema.schema: " + msg; return false; }
+        log_schema_notes(*schema);
         *active = true;
         return true;
     }
@@ -1652,1020 +2078,128 @@ uint64_t next_prng_seed(std::atomic<uint64_t>& prng_state) {
     return nxt ^ clock_monotonic_ns();
 }
 
-void handle_chat_completions(
-    int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& buffers, std::atomic<uint64_t>& prng_state) {
-    size_t pos = 0;
-    skip_ws(body, pos);
-    if (pos >= body.size() || body[pos] != '{') {
-        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
+// Reads the fields of a request that ask for something this server cannot do. Returns the error to
+// send with a 400, or nullptr. Values that ask for nothing (n=1, logprobs=false) are fine.
+const char* unsupported_choice_field(std::string_view key, std::string_view raw, bool chat) {
+    size_t p = 0;
+    int64_t v = 0;
+    if ((key == "n" || key == "best_of") && parse_json_i64_opt(raw, p, &v) && v > 1) {
+        return key == "n" ? "'n' greater than 1 is not supported" : "'best_of' greater than 1 is not supported";
     }
-    ++pos;
-
-    std::string_view messages_json, tools_json;
-    char req_model_buf[128], effort_buf[32], key_buf[128];
-    std::string_view req_model = config.model_name;
-    std::string_view effort = config.default_effort;
-    const int32_t output_cap = static_cast<int32_t>(std::min(config.max_output_tokens, config.context_tokens_max));
-    int32_t max_tokens = output_cap;
-    bool has_max_completion_tokens = false;
-    float req_temp = config.default_temperature;
-    float req_top_p = config.default_top_p;
-    int32_t req_top_k = config.default_top_k;
-    bool has_seed = false;
-    uint64_t req_seed = 0;
-    bool stream = false;
-    bool include_usage = false;
-    bool enable_thinking = true;
-    std::string_view response_format_raw;
-    uint32_t max_reasoning_tokens = config.max_reasoning_tokens;
-    bool has_max_reasoning = false;
-    int32_t req_mtp = static_cast<int32_t>(config.default_mtp);
-    ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
-    char forced_tool_buf[256];
-    std::string_view forced_tool_name;
-    bool invalid_tool_choice = false;
-    StopList stops{};
-
-    for (uint32_t fiter = 0; pos < body.size() && fiter < 64; ++fiter) {
-        skip_ws(body, pos);
-        if (pos < body.size() && body[pos] == '}') break;
-        std::string_view k;
-        if (!parse_json_string(body, pos, key_buf, sizeof(key_buf), &k)) {
-            send_error_json(fd, 400, "Malformed JSON key", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        skip_ws(body, pos);
-        if (pos >= body.size() || body[pos] != ':') {
-            send_error_json(fd, 400, "Expected ':' in JSON", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        ++pos;
-        skip_ws(body, pos);
-
-        int64_t iv = 0;
-        double dv = 0.0;
-        bool bv = false;
-        if (k == "messages") {
-            const size_t start = pos; skip_json_value(body, pos); messages_json = body.substr(start, pos - start);
-        } else if (k == "tools") {
-            const size_t start = pos; skip_json_value(body, pos); tools_json = body.substr(start, pos - start);
-        } else if (k == "tool_choice") {
-            if (!parse_tool_choice(body, pos, &tool_choice, forced_tool_buf, sizeof(forced_tool_buf), &forced_tool_name)) invalid_tool_choice = true;
-        } else if (k == "model") {
-            std::string_view ms;
-            if (parse_json_string(body, pos, req_model_buf, sizeof(req_model_buf), &ms)) req_model = ms;
-            else skip_json_value(body, pos);
-        } else if (k == "reasoning_effort") {
-            if (pos < body.size() && body[pos] == '"') {
-                std::string_view es;
-                if (parse_json_string(body, pos, effort_buf, sizeof(effort_buf), &es)) effort = es;
-            } else {
-                const size_t start = pos; skip_json_value(body, pos);
-                const std::string_view rn = trim_ascii_ws(body.substr(start, pos - start));
-                if (!rn.empty() && rn.size() <= sizeof(effort_buf) && rn != "null") {
-                    std::memcpy(effort_buf, rn.data(), rn.size());
-                    effort = std::string_view(effort_buf, rn.size());
-                }
-            }
-        } else if (k == "max_completion_tokens") {
-            if (parse_json_i64_opt(body, pos, &iv)) {
-                max_tokens = clamp_i64_to_i32(iv, 1, output_cap);
-                has_max_completion_tokens = true;
-            }
-        } else if (k == "max_tokens") {
-            if (parse_json_i64_opt(body, pos, &iv) && !has_max_completion_tokens) {
-                max_tokens = clamp_i64_to_i32(iv, 1, output_cap);
-            }
-        } else if (k == "temperature") {
-            if (parse_json_f64_opt(body, pos, &dv)) req_temp = static_cast<float>(dv);
-        } else if (k == "top_p") {
-            if (parse_json_f64_opt(body, pos, &dv)) req_top_p = static_cast<float>(dv);
-        } else if (k == "top_k") {
-            if (parse_json_i64_opt(body, pos, &iv)) req_top_k = clamp_i64_to_i32(iv, 0, VOCAB_UNPADDED);
-        } else if (k == "seed") {
-            if (parse_json_i64_opt(body, pos, &iv)) { req_seed = static_cast<uint64_t>(iv); has_seed = true; }
-        } else if (k == "stream") {
-            stream = parse_json_bool(body, pos);
-        } else if (k == "enable_thinking") {
-            if (parse_json_bool_opt(body, pos, &bv)) enable_thinking = bv;
-        } else if (k == "chat_template_kwargs") {
-            const size_t start = pos; skip_json_value(body, pos);
-            std::string_view et;
-            if (extract_raw_field(body.substr(start, pos - start), "enable_thinking", &et)) {
-                et = trim_ascii_ws(et);
-                if (et == "false") enable_thinking = false;
-                else if (et == "true") enable_thinking = true;
-            }
-        } else if (k == "max_reasoning_tokens") {
-            if (parse_json_i64_opt(body, pos, &iv)) {
-                max_reasoning_tokens = static_cast<uint32_t>(std::clamp<int64_t>(iv, 0, INT32_MAX));
-                has_max_reasoning = true;
-            }
-        } else if (k == "response_format") {
-            const size_t start = pos; skip_json_value(body, pos);
-            response_format_raw = body.substr(start, pos - start);
-        } else if (k == "stream_options") {
-            const size_t start = pos; skip_json_value(body, pos);
-            include_usage = extract_bool_field(body.substr(start, pos - start), "include_usage");
-        } else if (k == "mtp") {
-            if (parse_json_i64_opt(body, pos, &iv)) req_mtp = clamp_i64_to_i32(iv, 0, MTP_MAX_DRAFTS);
-        } else if (k == "stop") {
-            parse_stop_field(body, pos, stops);
-        } else {
-            skip_json_value(body, pos);
-        }
-        skip_ws(body, pos);
-        if (pos < body.size() && body[pos] == ',') ++pos;
+    if (chat && key == "logprobs") {
+        raw = trim_ascii_ws(raw);
+        if (raw == "true" || (parse_json_i64_opt(raw, p, &v) && v > 0)) return "'logprobs' is not supported for chat completions";
     }
-
-    if (invalid_tool_choice) {
-        send_error_json(fd, 400, "Invalid 'tool_choice' (expected 'none', 'auto', 'required', or function object)", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    if (messages_json.size() < 2 || messages_json[0] != '[') {
-        send_error_json(fd, 400, "'messages' must be a non-empty array", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    if (max_tokens < 1) max_tokens = 1;
-    if (!std::isfinite(req_temp) || req_temp < 0.0f) req_temp = 0.0f;
-    if (!std::isfinite(req_top_p) || req_top_p <= 0.0f || req_top_p > 1.0f) req_top_p = 1.0f;
-    if (req_top_k < 0) req_top_k = 0;
-    req_mtp = std::clamp(req_mtp, 0, MTP_MAX_DRAFTS);
-
-    JsonSchema json_schema;
-    bool json_constrained = false;
-    {
-        const char* rf_err = nullptr;
-        if (!parse_response_format(response_format_raw, &json_schema, &json_constrained, &rf_err)) {
-            send_error_json(fd, 400, rf_err, "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-    }
-
-    std::string filtered_tools_storage;
-    std::string_view effective_tools_json = (tool_choice == ToolChoiceMode::None) ? std::string_view{} : tools_json;
-    if (!forced_tool_name.empty()) {
-        if (!filter_tools_by_name(tools_json, forced_tool_name, &filtered_tools_storage)) {
-            send_error_json(fd, 400, "Requested 'tool_choice' function not found in 'tools'", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        effective_tools_json = filtered_tools_storage;
-    }
-    const bool has_tools = json_array_has_items(effective_tools_json);
-    const bool require_tool_call = (tool_choice == ToolChoiceMode::Required && has_tools && !json_constrained);
-    const bool allow_tool_calls = (tool_choice != ToolChoiceMode::None);
-
-    RequestImages req_images{};
-    const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-        tokenizer, messages_json, effective_tools_json, effort, config.keep_history_thinking,
-        enable_thinking || require_tool_call, buffers, &req_images);
-    if (enc.image_error) {
-        send_error_json(fd, 400, "Failed to fetch or decode image input (or exceeded 16 images)", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    if (enc.overflow) {
-        send_error_json(fd, 413, "Rendered prompt exceeds static buffer or max_context", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    if (enc.prompt_len == 0 || enc.prompt_len >= config.context_tokens_max) {
-        send_error_json(fd, 400, "Prompt empty or exceeds max_context", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-
-    struct VisionEmbedsGuard {
-        float* ptr = nullptr;
-        ~VisionEmbedsGuard() {
-            if (ptr) CUDA_CHECK(cudaFree(ptr));
-        }
-    } vis_guard{};
-    Engine::VisionInput vision_in{};
-    if (req_images.count > 0) {
-        if (!engine.model || !engine.model->mw.vision.loaded) {
-            send_error_json(fd, 400, "Loaded checkpoint does not include vision encoder weights", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        size_t total_vis_toks = 0;
-        vis_guard.ptr = engine.encode_images(req_images.items, req_images.count, &total_vis_toks);
-        if (!vis_guard.ptr || total_vis_toks == 0) {
-            send_error_json(fd, 500, "Vision encoder failed to produce image embeddings", "server_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        vision_in = {vis_guard.ptr, total_vis_toks};
-    }
-    const uint32_t gen_limit = std::min<uint32_t>(static_cast<uint32_t>(max_tokens),
-                                                  config.context_tokens_max - static_cast<uint32_t>(enc.prompt_len));
-
-    uint64_t local_prng = next_prng_seed(prng_state);
-    char req_id_buf[33];
-    std::memcpy(req_id_buf, "chatcmpl-", 9);
-    fill_random_hex(local_prng, req_id_buf + 9, 24);
-    const std::string_view req_id(req_id_buf, 33);
-    const int64_t created = epoch_seconds();
-
-    InklingStreamParser parser{};
-    parser.init(&tokenizer, config.raw_thinking, buffers, local_prng);
-    if (!enable_thinking && !require_tool_call) parser.section = InklingSection::Text;
-    parser.parse_tool_calls = allow_tool_calls;
-    local_prng = local_prng * 6364136223846793005ULL + 1;
-    if (!has_seed) {
-        req_seed = local_prng ^ clock_monotonic_ns();
-        local_prng = local_prng * 6364136223846793005ULL + 1;
-    }
-    engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
-
-    struct ConstraintGuard {
-        Engine& e;
-        ~ConstraintGuard() { e.constraint = {}; }
-    } constraint_guard{engine};
-    JsonConstraintCtx json_ctx{};
-    ToolSchemas tool_schemas;
-    ToolCallConstraintCtx tool_ctx{};
-    if (json_constrained) {
-        json_ctx.init(&tokenizer, &json_schema, enable_thinking, engine.sample_params, buffers.order_buf);
-        engine.constraint = {&JsonConstraintCtx::choose_cb, &json_ctx, buffers.logits_buf};
-        req_mtp = 0;
-    }
-    // Tool calls are generated freely (with speculative drafts); a call whose arguments miss
-    // its schema is regenerated from its <|content_invoke_tool_json|> token with the schema
-    // enforced (see repair_tool_call below).
-    // Default reasoning budget: the server's for low effort, four times that for medium and up.
-    if (!has_max_reasoning && !(effort == "none" || effort == "minimal" || effort == "low")) {
-        max_reasoning_tokens = static_cast<uint32_t>(std::min<uint64_t>(4ULL * max_reasoning_tokens, INT32_MAX));
-    }
-    LoopGuard loop_guard{};
-    loop_guard.enabled = config.loop_guard;
-    loop_guard.max_reasoning = max_reasoning_tokens;
-    loop_guard.start(buffers.gen_tokens, 0);
-    const bool tool_schemas_built = !json_constrained && has_tools && (config.constrain_tool_calls || require_tool_call) &&
-                                    tool_schemas.build(effective_tools_json, buffers.scratch_str_buf, kScratchStringBytes);
-    const bool check_tool_calls = tool_schemas_built && config.constrain_tool_calls;
-    if (require_tool_call && tool_schemas_built) {
-        tool_ctx.init(&tokenizer, &tool_schemas, engine.sample_params, buffers.order_buf, /*require_call=*/true);
-        engine.constraint = {&ToolCallConstraintCtx::choose_cb, &tool_ctx, buffers.logits_buf};
-        req_mtp = 0;
-    }
-    // Returns false if no repair was needed or possible. `reset_ctx` re-syncs the caller's
-    // token callback after the parser is rebuilt from the kept tokens.
-    auto repair_tool_call = [&](GenerateStats& stats, TokenCallbackFn cb, void* cb_ctx, auto&& reset_ctx) -> bool {
-        if (!check_tool_calls) return false;
-        const int64_t bad = find_invalid_tool_call(tokenizer, tool_schemas, buffers.gen_tokens,
-                                                   stats.generated_tokens, buffers.order_buf);
-        if (bad < 0) return false;
-        const uint32_t keep = static_cast<uint32_t>(bad) + 1;
-        const uint32_t len2 = static_cast<uint32_t>(enc.prompt_len) + keep;
-        if (keep >= gen_limit || len2 >= config.context_tokens_max || len2 >= kPromptTokensMax) return false;
-        std::memcpy(buffers.prompt_tokens + enc.prompt_len, buffers.gen_tokens, static_cast<size_t>(keep) * sizeof(int32_t));
-        tool_ctx.init(&tokenizer, &tool_schemas, engine.sample_params, buffers.order_buf);
-        for (uint32_t i = 0; i < keep; ++i) tool_ctx.accept(buffers.gen_tokens[i]);
-        parser.init(&tokenizer, config.raw_thinking, buffers, local_prng);
-        if (!enable_thinking && !require_tool_call) parser.section = InklingSection::Text;
-        parser.parse_tool_calls = allow_tool_calls;
-        for (uint32_t i = 0; i < keep; ++i) (void)parser.feed(buffers.gen_tokens[i]);
-        reset_ctx();
-        engine.constraint = {&ToolCallConstraintCtx::choose_cb, &tool_ctx, buffers.logits_buf};
-        loop_guard.start(buffers.gen_tokens, keep);
-        loop_guard.max_reasoning = 0;
-        const GenerateStats s2 = engine.generate_with_hint(
-            buffers.prompt_tokens, len2, enc.system_prefix_tokens, gen_limit - keep, 0,
-            buffers.gen_tokens + keep, gen_limit - keep, cb, cb_ctx, vision_in);
-        engine.constraint = {};
-        if (loop_guard.pending != LoopGuard::None) { loop_guard.stopped = true; loop_guard.pending = LoopGuard::None; }
-        printf("[http] tool call arguments for '%.*s' missed their schema; regenerated %u tokens from token %u (%u replaced)\n",
-               static_cast<int>(tool_ctx.header_len), tool_ctx.header, s2.generated_tokens, keep, tool_ctx.replaced);
-        stats.generated_tokens = keep + s2.generated_tokens;
-        stats.last_token_id = s2.last_token_id;
-        stats.decode_ms += s2.prefill_ms + s2.decode_ms;
-        return true;
-    };
-
-    // After the guard stopped generation: in reasoning, drop the repeats, close the reasoning
-    // block and let the model go on (at most twice); otherwise the generation ends as "length".
-    auto resolve_loops = [&](GenerateStats& stats, TokenCallbackFn cb, void* cb_ctx, auto&& reset_ctx) {
-        for (int round = 0; loop_guard.pending != LoopGuard::None; ++round) {
-            const LoopGuard::Act act = loop_guard.pending;
-            const uint32_t keep = loop_guard.cut;
-            printf("[http] %s: %s at token %u (period %u, reasoning %u tokens)\n",
-                   act == LoopGuard::EndThinking && round < 2 ? "closing reasoning" : "stopping",
-                   loop_guard.period > 0 ? "repetition loop" : "reasoning budget reached",
-                   keep, loop_guard.period, loop_guard.reasoning_tokens);
-            if (act != LoopGuard::EndThinking || round >= 2) { loop_guard.stopped = true; loop_guard.pending = LoopGuard::None; break; }
-            const uint32_t len2 = static_cast<uint32_t>(enc.prompt_len) + keep + 1;
-            if (keep + 1 >= gen_limit || len2 >= config.context_tokens_max || len2 >= kPromptTokensMax) {
-                loop_guard.stopped = true; loop_guard.pending = LoopGuard::None; break;
-            }
-            buffers.gen_tokens[keep] = tokenizer.id_end_message;
-            std::memcpy(buffers.prompt_tokens + enc.prompt_len, buffers.gen_tokens, static_cast<size_t>(keep + 1) * sizeof(int32_t));
-            parser.init(&tokenizer, config.raw_thinking, buffers, local_prng);
-            if (!enable_thinking && !require_tool_call) parser.section = InklingSection::Text;
-            parser.parse_tool_calls = allow_tool_calls;
-            for (uint32_t i = 0; i <= keep; ++i) (void)parser.feed(buffers.gen_tokens[i]);
-            if (require_tool_call && tool_schemas_built) {
-                tool_ctx.init(&tokenizer, &tool_schemas, engine.sample_params, buffers.order_buf, /*require_call=*/true);
-                for (uint32_t i = 0; i <= keep; ++i) tool_ctx.accept(buffers.gen_tokens[i]);
-                engine.constraint = {&ToolCallConstraintCtx::choose_cb, &tool_ctx, buffers.logits_buf};
-            }
-            reset_ctx();
-            loop_guard.start(buffers.gen_tokens, keep + 1);
-            loop_guard.reasoning_tokens = 0;
-            loop_guard.max_reasoning = (round == 0 && max_reasoning_tokens > 0) ? max_reasoning_tokens / 2 : max_reasoning_tokens;
-            const GenerateStats s2 = engine.generate_with_hint(
-                buffers.prompt_tokens, len2, enc.system_prefix_tokens, gen_limit - keep - 1, static_cast<uint32_t>(req_mtp),
-                buffers.gen_tokens + keep + 1, gen_limit - keep - 1, cb, cb_ctx, vision_in);
-            stats.generated_tokens = keep + 1 + s2.generated_tokens;
-            stats.last_token_id = s2.last_token_id;
-            stats.decode_ms += s2.prefill_ms + s2.decode_ms;
-        }
-    };
-
-    if (!stream) {
-        struct NonStreamCtx {
-            InklingStreamParser* parser;
-            const StopList* stops;
-            LoopGuard* guard;
-            size_t scanned_len = 0;
-            bool hit_stop = false;
-            static bool on_token(void* p, int32_t tid) {
-                if (g_stop_requested.load(std::memory_order_acquire)) return false;
-                auto* self = static_cast<NonStreamCtx*>(p);
-                (void)self->parser->feed(tid);
-                if (self->guard->observe(self->parser->section) != LoopGuard::None) return false;
-                if (self->stops->count > 0) {
-                    const std::string_view full = self->parser->content_writer.slice();
-                    const size_t overlap = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
-                    const size_t scan_from = (self->scanned_len > overlap) ? (self->scanned_len - overlap) : 0;
-                    size_t rel_idx = 0;
-                    if (self->stops->find_first(full.substr(scan_from), &rel_idx)) {
-                        self->parser->content_writer.length = scan_from + rel_idx;
-                        self->hit_stop = true;
-                        return false;
-                    }
-                    self->scanned_len = full.size();
-                }
-                return true;
-            }
-        } ctx{&parser, &stops, &loop_guard};
-
-        GenerateStats stats = engine.generate_with_hint(
-            buffers.prompt_tokens, enc.prompt_len, enc.system_prefix_tokens,
-            gen_limit, static_cast<uint32_t>(req_mtp), buffers.gen_tokens, gen_limit, NonStreamCtx::on_token, &ctx, vision_in);
-        if (g_stop_requested.load(std::memory_order_acquire)) return;
-        if (!ctx.hit_stop) {
-            resolve_loops(stats, NonStreamCtx::on_token, &ctx, [&] { ctx.scanned_len = 0; });
-            if (g_stop_requested.load(std::memory_order_acquire)) return;
-            if (!loop_guard.stopped) (void)repair_tool_call(stats, NonStreamCtx::on_token, &ctx, [&] { ctx.scanned_len = 0; });
-            if (g_stop_requested.load(std::memory_order_acquire)) return;
-        }
-
-        const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
-        const char* finish_reason = (parser.tool_call_count > 0) ? "tool_calls"
-                                  : loop_guard.stopped           ? "length"
-                                  : (ctx.hit_stop || hit_eos)    ? "stop" : "length";
-        const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
-        const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
-        const double acc_pct = (stats.total_drafts > 0) ? (100.0 * static_cast<double>(stats.total_accepted) / stats.total_drafts) : 0.0;
-        const double dl = (stats.spec_steps > 0) ? (dec_toks / stats.spec_steps) : 1.0;
-
-        ByteWriter bw(buffers.response_buf, kResponseBufferBytes);
-        bool ok = true;
-        ok = ok && bw.try_append_slice("{\"id\":");
-        ok = ok && bw.try_append_json_escaped(req_id);
-        ok = ok && bw.try_append_fmt(",\"object\":\"chat.completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
-        ok = ok && bw.try_append_json_escaped(req_model);
-        ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        if (parser.content_writer.length > 0 || parser.tool_call_count == 0) {
-            ok = ok && bw.try_append_json_escaped(parser.content_writer.slice());
-        } else {
-            ok = ok && bw.try_append_slice("null");
-        }
-        if (parser.reasoning_writer.length > 0) {
-            ok = ok && bw.try_append_slice(",\"reasoning_content\":");
-            ok = ok && bw.try_append_json_escaped(parser.reasoning_writer.slice());
-        }
-        if (parser.tool_call_count > 0) {
-            ok = ok && bw.try_append_slice(",\"tool_calls\":[");
-            for (size_t ti = 0; ti < parser.tool_call_count && ok; ++ti) {
-                if (ti > 0) ok = ok && bw.try_append_byte(',');
-                const ToolCallRecord& tc = parser.tool_calls[ti];
-                std::string_view tname(parser.tool_store_writer.buffer + tc.name_offset, tc.name_len);
-                std::string_view targs(parser.tool_store_writer.buffer + tc.args_offset, tc.args_len);
-                ok = ok && bw.try_append_slice("{\"id\":\"call_");
-                ok = ok && bw.try_append_slice(std::string_view(tc.id_hex, sizeof(tc.id_hex)));
-                ok = ok && bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-                ok = ok && bw.try_append_json_escaped(tname);
-                ok = ok && bw.try_append_slice(",\"arguments\":");
-                ok = ok && bw.try_append_json_escaped(targs);
-                ok = ok && bw.try_append_slice("}}");
-            }
-            ok = ok && bw.try_append_byte(']');
-        }
-        ok = ok && bw.try_append_slice("},\"finish_reason\":");
-        ok = ok && bw.try_append_json_escaped(finish_reason);
-        ok = ok && bw.try_append_fmt(
-            "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
-            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f,\"cached_tokens\":%u,\"spec_acc_pct\":%.1f,\"spec_dl\":%.2f}}",
-            stats.prompt_tokens, stats.generated_tokens, stats.prompt_tokens + stats.generated_tokens, stats.cached_tokens,
-            stats.prefill_ms, stats.decode_ms, tps, stats.cached_tokens, acc_pct, dl);
-        if (!ok) {
-            send_error_json(fd, 500, "Response exceeded 16 MiB static response buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        printf("[http] POST /v1/chat/completions prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
-               stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
-        std::fflush(stdout);
-        send_json_response(fd, 200, bw.slice());
-        return;
-    }
-
-    // --- STREAMING SSE ---
-    if (!send_sse_headers(fd)) return;
-    const ByteWriter frame_prefix = chat_sse_frame_prefix(buffers.sse_buf, req_id, created, req_model);
-    if (!send_chat_sse_delta(fd, frame_prefix, DeltaKind::Role, "assistant", nullptr, nullptr)) return;
-
-    struct StreamCtx {
-        int fd;
-        ByteWriter frame_prefix;
-        InklingStreamParser* parser;
-        const StopList* stops;
-        LoopGuard* guard;
-        size_t emitted_len = 0;
-        size_t scanned_len = 0;
-        bool hit_stop = false;
-        bool conn_ok = true;
-
-        static bool on_token(void* p, int32_t tid) {
-            auto* self = static_cast<StreamCtx*>(p);
-            if (g_stop_requested.load(std::memory_order_acquire)) {
-                self->conn_ok = false;
-                return false;
-            }
-            const auto delta = self->parser->feed(tid);
-            const bool loop_hit = self->guard->observe(self->parser->section) != LoopGuard::None;
-            if (!delta.reasoning.empty()) {
-                if (!send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Reasoning, delta.reasoning, nullptr, nullptr)) {
-                    self->conn_ok = false;
-                    return false;
-                }
-            }
-            if (!delta.content.empty()) {
-                if (self->stops->count > 0) {
-                    const std::string_view full = self->parser->content_writer.slice();
-                    const size_t hold = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
-                    const size_t scan_from = (self->scanned_len > hold) ? (self->scanned_len - hold) : 0;
-                    size_t rel_idx = 0;
-                    if (self->stops->find_first(full.substr(scan_from), &rel_idx)) {
-                        const size_t idx = scan_from + rel_idx;
-                        if (idx > self->emitted_len) {
-                            (void)send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Content,
-                                                      full.substr(self->emitted_len, idx - self->emitted_len), nullptr, nullptr);
-                        }
-                        self->emitted_len = idx;
-                        self->hit_stop = true;
-                        return false;
-                    }
-                    self->scanned_len = full.size();
-                    const size_t send_end = utf8_safe_holdback_end(full, self->emitted_len, hold);
-                    if (send_end > self->emitted_len) {
-                        if (!send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Content,
-                                                 full.substr(self->emitted_len, send_end - self->emitted_len), nullptr, nullptr)) {
-                            self->conn_ok = false;
-                            return false;
-                        }
-                        self->emitted_len = send_end;
-                    }
-                } else {
-                    if (!send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Content, delta.content, nullptr, nullptr)) {
-                        self->conn_ok = false;
-                        return false;
-                    }
-                    self->emitted_len = self->parser->content_writer.length;
-                }
-            }
-            return !loop_hit;
-        }
-    } sctx{fd, frame_prefix, &parser, &stops, &loop_guard};
-
-    GenerateStats stats = engine.generate_with_hint(
-        buffers.prompt_tokens, enc.prompt_len, enc.system_prefix_tokens,
-        gen_limit, static_cast<uint32_t>(req_mtp), buffers.gen_tokens, gen_limit, StreamCtx::on_token, &sctx, vision_in);
-    if (!sctx.conn_ok) return;
-    if (!sctx.hit_stop) {
-        // Text already streamed stays sent; the rebuilt parser resumes after it.
-        auto resync = [&] {
-            sctx.emitted_len = std::min(sctx.emitted_len, parser.content_writer.length);
-            sctx.scanned_len = std::min(sctx.scanned_len, parser.content_writer.length);
-        };
-        resolve_loops(stats, StreamCtx::on_token, &sctx, resync);
-        if (!sctx.conn_ok) return;
-        if (!loop_guard.stopped) (void)repair_tool_call(stats, StreamCtx::on_token, &sctx, resync);
-        if (!sctx.conn_ok) return;
-    }
-
-    if (stops.count > 0 && !sctx.hit_stop && sctx.emitted_len < parser.content_writer.length) {
-        const std::string_view rem = parser.content_writer.slice().substr(sctx.emitted_len);
-        if (!send_chat_sse_delta(fd, frame_prefix, DeltaKind::Content, rem, nullptr, nullptr)) return;
-    }
-    if (parser.tool_call_count > 0) {
-        if (!send_chat_sse_tool_calls(fd, frame_prefix, parser)) return;
-    }
-
-    const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
-    const char* finish_reason = (parser.tool_call_count > 0) ? "tool_calls"
-                              : loop_guard.stopped           ? "length"
-                              : (sctx.hit_stop || hit_eos)   ? "stop" : "length";
-    (void)send_chat_sse_delta(fd, frame_prefix, DeltaKind::Empty, "", finish_reason, include_usage ? &stats : nullptr);
-    (void)send_all(fd, "data: [DONE]\n\n");
-
-    const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
-    const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
-    const double dl = (stats.spec_steps > 0) ? (dec_toks / stats.spec_steps) : 1.0;
-    printf("[http] POST /v1/chat/completions (stream) prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
-           stats.prompt_tokens, stats.cached_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
-    std::fflush(stdout);
+    return nullptr;
 }
 
-void handle_text_completions(
-    int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& buffers, std::atomic<uint64_t>& prng_state) {
-    size_t pos = 0;
-    skip_ws(body, pos);
-    if (pos >= body.size() || body[pos] != '{') {
-        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    ++pos;
+// Token callbacks of a chat request, for both the batched and the exclusive path.
+struct ChatSink {
+    InklingStreamParser* parser;
+    const StopList* stops;
+    LoopGuard* guard;
+    int fd = -1;  // polled for disconnects; -1 = the caller does that (run_batched)
+    const JsonConstraintCtx* json_ctx = nullptr;
+    const ToolCallConstraintCtx* tool_ctx = nullptr;
+    size_t scanned_len = 0;
+    bool hit_stop = false;
+    bool gone = false;
 
-    std::string_view prompt;
-    bool has_token_prompt = false;
-    size_t token_prompt_len = 0;
-    const int32_t output_cap = static_cast<int32_t>(std::min(config.max_output_tokens, config.context_tokens_max));
-    int32_t max_tokens = output_cap;
-    float req_temp = config.default_temperature;
-    float req_top_p = config.default_top_p;
-    int32_t req_top_k = config.default_top_k;
-    bool has_seed = false;
-    uint64_t req_seed = 0;
-    bool stream = false;
-    bool echo = false;
-    int32_t req_logprobs = 0;
-    bool return_tokens_as_token_ids = false;
-    struct LogitBiasEntry { int32_t token_id; float bias; };
-    LogitBiasEntry logit_biases[128]{};
-    size_t logit_bias_count = 0;
-    int32_t req_mtp = static_cast<int32_t>(config.default_mtp);
-    char req_model_buf[128], key_buf[128];
-    std::string_view req_model = config.model_name;
-    StopList stops{};
+    bool dead_end() const { return (json_ctx && json_ctx->dead_end) || (tool_ctx && tool_ctx->dead_end); }
 
-    for (uint32_t fiter = 0; pos < body.size() && fiter < 64; ++fiter) {
-        skip_ws(body, pos);
-        if (pos < body.size() && body[pos] == '}') break;
-        std::string_view k;
-        if (!parse_json_string(body, pos, key_buf, sizeof(key_buf), &k)) break;
-        skip_ws(body, pos);
-        if (pos >= body.size() || body[pos] != ':') break;
-        ++pos;
-        skip_ws(body, pos);
-
-        int64_t iv = 0;
-        double dv = 0.0;
-        bool bv = false;
-        if (k == "prompt") {
-            if (pos < body.size() && body[pos] == '"') {
-                if (!parse_json_string(body, pos, buffers.render_buf, kPromptRenderBytes, &prompt)) prompt = {};
-            } else if (pos < body.size() && body[pos] == '[') {
-                ++pos;
-                has_token_prompt = true;
-                token_prompt_len = 0;
-                while (pos < body.size()) {
-                    skip_ws(body, pos);
-                    if (pos >= body.size()) break;
-                    if (body[pos] == ']') { ++pos; break; }
-                    int64_t tid = 0;
-                    if (parse_json_i64_opt(body, pos, &tid) && tid >= 0 && tid < VOCAB_UNPADDED) {
-                        if (token_prompt_len < kPromptTokensMax) {
-                            buffers.prompt_tokens[token_prompt_len++] = static_cast<int32_t>(tid);
-                        }
-                    }
-                    skip_ws(body, pos);
-                    if (pos < body.size() && body[pos] == ',') ++pos;
-                }
-            } else {
-                skip_json_value(body, pos);
-            }
-        } else if (k == "model") {
-            std::string_view ms;
-            if (parse_json_string(body, pos, req_model_buf, sizeof(req_model_buf), &ms)) req_model = ms;
-            else skip_json_value(body, pos);
-        } else if (k == "max_tokens") {
-            if (parse_json_i64_opt(body, pos, &iv)) max_tokens = clamp_i64_to_i32(iv, 1, output_cap);
-        } else if (k == "temperature") {
-            if (parse_json_f64_opt(body, pos, &dv)) req_temp = static_cast<float>(dv);
-        } else if (k == "top_p") {
-            if (parse_json_f64_opt(body, pos, &dv)) req_top_p = static_cast<float>(dv);
-        } else if (k == "top_k") {
-            if (parse_json_i64_opt(body, pos, &iv)) req_top_k = clamp_i64_to_i32(iv, 0, VOCAB_UNPADDED);
-        } else if (k == "seed") {
-            if (parse_json_i64_opt(body, pos, &iv)) { req_seed = static_cast<uint64_t>(iv); has_seed = true; }
-        } else if (k == "stream") {
-            stream = parse_json_bool(body, pos);
-        } else if (k == "echo") {
-            echo = parse_json_bool(body, pos);
-        } else if (k == "logprobs") {
-            if (pos < body.size() && (body[pos] == 't' || body[pos] == 'f')) {
-                if (parse_json_bool_opt(body, pos, &bv)) req_logprobs = bv ? 1 : 0;
-            } else if (parse_json_i64_opt(body, pos, &iv)) {
-                req_logprobs = clamp_i64_to_i32(iv, 0, 64);
-            }
-        } else if (k == "return_tokens_as_token_ids") {
-            return_tokens_as_token_ids = parse_json_bool(body, pos);
-        } else if (k == "logit_bias") {
-            if (pos < body.size() && body[pos] == '{') {
-                ++pos;
-                char bk_buf[32];
-                for (uint32_t bi = 0; pos < body.size() && bi < 256; ++bi) {
-                    skip_ws(body, pos);
-                    if (pos >= body.size()) break;
-                    if (body[pos] == '}') { ++pos; break; }
-                    std::string_view bk;
-                    if (!parse_json_string(body, pos, bk_buf, sizeof(bk_buf), &bk)) { skip_json_value(body, pos); break; }
-                    skip_ws(body, pos);
-                    if (pos < body.size() && body[pos] == ':') ++pos;
-                    double bval = 0.0;
-                    if (parse_json_f64_opt(body, pos, &bval) && logit_bias_count < 128) {
-                        char tid_z[32];
-                        if (!bk.empty() && bk.size() < sizeof(tid_z)) {
-                            std::memcpy(tid_z, bk.data(), bk.size());
-                            tid_z[bk.size()] = '\0';
-                            char* endp = nullptr;
-                            long long tid = std::strtoll(tid_z, &endp, 10);
-                            if (endp == tid_z + bk.size() && tid >= 0 && tid < VOCAB_UNPADDED) {
-                                logit_biases[logit_bias_count++] = {static_cast<int32_t>(tid), static_cast<float>(bval)};
-                            }
-                        }
-                    }
-                    skip_ws(body, pos);
-                    if (pos < body.size() && body[pos] == ',') ++pos;
-                }
-            } else {
-                skip_json_value(body, pos);
-            }
-        } else if (k == "mtp") {
-            if (parse_json_i64_opt(body, pos, &iv)) req_mtp = clamp_i64_to_i32(iv, 0, MTP_MAX_DRAFTS);
-        } else if (k == "stop") {
-            parse_stop_field(body, pos, stops);
-        } else {
-            skip_json_value(body, pos);
-        }
-        skip_ws(body, pos);
-        if (pos < body.size() && body[pos] == ',') ++pos;
-    }
-
-    size_t prompt_len = 0;
-    if (has_token_prompt) {
-        prompt_len = token_prompt_len;
-    } else if (!prompt.empty()) {
-        prompt_len = tokenizer.encode_into(prompt, true, buffers.tok_scratch, buffers.prompt_tokens, kPromptTokensMax);
-    }
-    if (prompt_len == 0) {
-        send_error_json(fd, 400, "'prompt' must be a non-empty string or token ID array", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    if (prompt_len >= config.context_tokens_max) {
-        send_error_json(fd, 400, "Prompt exceeds max_context", "invalid_request_error", buffers.response_buf, kResponseBufferBytes);
-        return;
-    }
-    if (max_tokens < 1) max_tokens = 1;
-    if (!std::isfinite(req_temp) || req_temp < 0.0f) req_temp = 0.0f;
-    if (!std::isfinite(req_top_p) || req_top_p <= 0.0f || req_top_p > 1.0f) req_top_p = 1.0f;
-    if (req_top_k < 0) req_top_k = 0;
-    req_mtp = std::clamp(req_mtp, 0, MTP_MAX_DRAFTS);
-    const uint32_t gen_limit = std::min<uint32_t>(static_cast<uint32_t>(max_tokens),
-                                                  config.context_tokens_max - static_cast<uint32_t>(prompt_len));
-
-    uint64_t local_prng = next_prng_seed(prng_state);
-    char req_id_buf[29];
-    std::memcpy(req_id_buf, "cmpl-", 5);
-    fill_random_hex(local_prng, req_id_buf + 5, 24);
-    const std::string_view req_id(req_id_buf, 29);
-    const int64_t created = epoch_seconds();
-
-    InklingStreamParser parser{};
-    parser.init(&tokenizer, true, buffers, local_prng);
-    if (!has_seed) {
-        req_seed = local_prng ^ clock_monotonic_ns();
-        local_prng = local_prng * 6364136223846793005ULL + 1;
-    }
-    engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
-
-    if (!stream && gen_limit == 1 && (req_logprobs > 0 || logit_bias_count > 0)) {
-        const GenerateStats stats = engine.generate_with_hint(
-            buffers.prompt_tokens, prompt_len, 0, 1, 0, nullptr, 0, nullptr, nullptr, VisionInput{}, buffers.logits_buf);
-
-        float* logits = buffers.logits_buf;
-        for (size_t bi = 0; bi < logit_bias_count; ++bi) {
-            logits[logit_biases[bi].token_id] += logit_biases[bi].bias;
-        }
-        const double inv_t = (req_temp >= 1e-4f) ? (1.0 / static_cast<double>(req_temp)) : 1.0;
-        double max_l = -1e300;
-        for (int v = 0; v < VOCAB_UNPADDED; ++v) {
-            const double lv = static_cast<double>(logits[v]) * inv_t;
-            if (lv > max_l) max_l = lv;
-        }
-        double sum_exp = 0.0;
-        for (int v = 0; v < VOCAB_UNPADDED; ++v) {
-            sum_exp += std::exp(static_cast<double>(logits[v]) * inv_t - max_l);
-        }
-        const double lse = max_l + std::log(sum_exp);
-
-        const int k_top = std::clamp(req_logprobs > 0 ? req_logprobs : 1, 1, 64);
-        int32_t top_ids[64];
-        double top_vals[64];
-        for (int i = 0; i < k_top; ++i) { top_ids[i] = 0; top_vals[i] = -1e300; }
-        for (int v = 0; v < VOCAB_UNPADDED; ++v) {
-            const double lv = static_cast<double>(logits[v]) * inv_t;
-            if (lv > top_vals[k_top - 1]) {
-                int j = k_top - 1;
-                while (j > 0 && lv > top_vals[j - 1]) {
-                    top_vals[j] = top_vals[j - 1];
-                    top_ids[j] = top_ids[j - 1];
-                    --j;
-                }
-                top_vals[j] = lv;
-                top_ids[j] = v;
-            }
-        }
-        int32_t chosen_tid = top_ids[0];
-        if (req_temp >= 1e-4f) {
-            uint64_t rng = req_seed ? req_seed : 0x9e3779b97f4a7c15ULL;
-            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-            const double u = static_cast<double>(rng >> 11) * (1.0 / 9007199254740992.0);
-            const int32_t V = VOCAB_UNPADDED;
-            const int32_t k_lim = (req_top_k > 0 && req_top_k < V) ? req_top_k : V;
-            if (k_lim == V && req_top_p >= 1.0f) {
-                double r = u * sum_exp;
-                chosen_tid = V - 1;
-                for (int32_t v = 0; v < V; ++v) {
-                    r -= std::exp(static_cast<double>(logits[v]) * inv_t - max_l);
-                    if (r <= 0.0) { chosen_tid = v; break; }
-                }
-            } else {
-                int32_t* order = buffers.order_buf;
-                auto by_logit = [logits](int32_t a, int32_t b) { return logits[a] > logits[b]; };
-                std::iota(order, order + V, 0);
-                const int32_t k_scan = (req_top_p < 1.0f) ? std::min<int32_t>(k_lim, 2048) : k_lim;
-                if (k_scan < V) std::nth_element(order, order + k_scan, order + V, by_logit);
-                if (req_top_p < 1.0f) std::sort(order, order + k_scan, by_logit);
-                double z = 0.0;
-                for (int32_t i = 0; i < k_scan; ++i) {
-                    z += std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l);
-                }
-                int32_t keep = k_scan;
-                if (req_top_p < 1.0f && z > 0.0) {
-                    double cum = 0.0;
-                    for (int32_t i = 0; i < k_scan; ++i) {
-                        cum += std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l) / z;
-                        if (cum >= static_cast<double>(req_top_p)) { keep = i + 1; break; }
-                    }
-                }
-                double zk = 0.0;
-                for (int32_t i = 0; i < keep; ++i) {
-                    zk += std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l);
-                }
-                double r = u * zk;
-                chosen_tid = order[keep - 1];
-                for (int32_t i = 0; i < keep; ++i) {
-                    r -= std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l);
-                    if (r <= 0.0) { chosen_tid = order[i]; break; }
-                }
-            }
-        }
-        const double chosen_lp = static_cast<double>(logits[chosen_tid]) * inv_t - lse;
-        const std::string_view chosen_text = tokenizer.decode_token_bytes(chosen_tid, false);
-
-        auto format_tok_key = [&](int32_t tid, char* buf, size_t cap) -> std::string_view {
-            if (return_tokens_as_token_ids) {
-                int n = std::snprintf(buf, cap, "token_id:%d", tid);
-                return (n > 0 && static_cast<size_t>(n) < cap) ? std::string_view(buf, static_cast<size_t>(n)) : std::string_view{};
-            }
-            return tokenizer.decode_token_bytes(tid, false);
-        };
-
-        ByteWriter bw(buffers.response_buf, kResponseBufferBytes);
-        bool ok = true;
-        ok = ok && bw.try_append_slice("{\"id\":");
-        ok = ok && bw.try_append_json_escaped(req_id);
-        ok = ok && bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
-        ok = ok && bw.try_append_json_escaped(req_model);
-        ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":");
-        if (echo) {
-            ByteWriter tw(buffers.scratch_str_buf, kScratchStringBytes);
-            (void)tw.try_append_slice(prompt);
-            (void)tw.try_append_slice(chosen_text);
-            ok = ok && bw.try_append_json_escaped(tw.slice());
-        } else {
-            ok = ok && bw.try_append_json_escaped(chosen_text);
-        }
-        if (req_logprobs > 0) {
-            char tk_buf[32];
-            const size_t tok_off = echo ? prompt.size() : 0;
-            ok = ok && bw.try_append_fmt(",\"logprobs\":{\"text_offset\":[%zu],\"token_logprobs\":[%.10f],\"tokens\":[",
-                                         tok_off, chosen_lp);
-            ok = ok && bw.try_append_json_escaped(format_tok_key(chosen_tid, tk_buf, sizeof(tk_buf)));
-            ok = ok && bw.try_append_slice("],\"top_logprobs\":[{");
-            for (int i = 0; i < k_top && ok; ++i) {
-                if (i > 0) ok = ok && bw.try_append_byte(',');
-                ok = ok && bw.try_append_json_escaped(format_tok_key(top_ids[i], tk_buf, sizeof(tk_buf)));
-                ok = ok && bw.try_append_fmt(":%.10f", top_vals[i] - lse);
-            }
-            ok = ok && bw.try_append_slice("}]}");
-        } else {
-            ok = ok && bw.try_append_slice(",\"logprobs\":null");
-        }
-        ok = ok && bw.try_append_slice(",\"finish_reason\":");
-        ok = ok && bw.try_append_json_escaped((chosen_tid == EOS_TOKEN) ? "stop" : "length");
-        ok = ok && bw.try_append_fmt(
-            "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":1,\"total_tokens\":%u},"
-            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":0.00,\"tokens_per_second\":0.00}}",
-            stats.prompt_tokens, stats.prompt_tokens + 1u, stats.prefill_ms);
-        if (!ok) {
-            send_error_json(fd, 500, "Response exceeded 16 MiB static response buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        printf("[http] POST /v1/completions (logprobs=%d, bias=%zu) prompt=%u (cached=%u) prefill=%.1fms%s\n",
-               req_logprobs, logit_bias_count, stats.prompt_tokens, stats.cached_tokens, stats.prefill_ms, adapter_log_tag().c_str());
-        std::fflush(stdout);
-        send_json_response(fd, 200, bw.slice());
-        return;
-    }
-
-    if (!stream) {
-        struct CmplCtx {
-            InklingStreamParser* parser;
-            const StopList* stops;
-            size_t scanned_len = 0;
-            bool hit_stop = false;
-            static bool on_token(void* p, int32_t tid) {
-                if (g_stop_requested.load(std::memory_order_acquire)) return false;
-                auto* self = static_cast<CmplCtx*>(p);
-                if (tid == self->parser->tokenizer->id_eos) return false;
-                (void)self->parser->feed(tid);
-                if (self->stops->count > 0) {
-                    const std::string_view full = self->parser->content_writer.slice();
-                    const size_t overlap = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
-                    const size_t scan_from = (self->scanned_len > overlap) ? (self->scanned_len - overlap) : 0;
-                    size_t rel_idx = 0;
-                    if (self->stops->find_first(full.substr(scan_from), &rel_idx)) {
-                        self->parser->content_writer.length = scan_from + rel_idx;
-                        self->hit_stop = true;
-                        return false;
-                    }
-                    self->scanned_len = full.size();
-                }
-                return true;
-            }
-        } cctx{&parser, &stops};
-
-        const GenerateStats stats = engine.generate(
-            buffers.prompt_tokens, prompt_len, gen_limit, static_cast<uint32_t>(req_mtp), nullptr, 0, CmplCtx::on_token, &cctx);
-        if (g_stop_requested.load(std::memory_order_acquire)) return;
-        const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
-        const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
-        const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
-
-        ByteWriter bw(buffers.response_buf, kResponseBufferBytes);
-        bool ok = true;
-        ok = ok && bw.try_append_slice("{\"id\":");
-        ok = ok && bw.try_append_json_escaped(req_id);
-        ok = ok && bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
-        ok = ok && bw.try_append_json_escaped(req_model);
-        ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":");
-        if (echo) {
-            ByteWriter tw(buffers.scratch_str_buf, kScratchStringBytes);
-            (void)tw.try_append_slice(prompt);
-            (void)tw.try_append_slice(parser.content_writer.slice());
-            ok = ok && bw.try_append_json_escaped(tw.slice());
-        } else {
-            ok = ok && bw.try_append_json_escaped(parser.content_writer.slice());
-        }
-        ok = ok && bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":");
-        ok = ok && bw.try_append_json_escaped((cctx.hit_stop || hit_eos) ? "stop" : "length");
-        ok = ok && bw.try_append_fmt(
-            "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u},"
-            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f}}",
-            stats.prompt_tokens, stats.generated_tokens, stats.prompt_tokens + stats.generated_tokens,
-            stats.prefill_ms, stats.decode_ms, tps);
-        if (!ok) {
-            send_error_json(fd, 500, "Response exceeded 16 MiB static response buffer", "server_error", buffers.response_buf, kResponseBufferBytes);
-            return;
-        }
-        send_json_response(fd, 200, bw.slice());
-        return;
-    }
-
-    if (!send_sse_headers(fd)) return;
-    ByteWriter frame_prefix(buffers.sse_buf, kSseFrameBytes);
-    frame_prefix.append_slice("data: {\"id\":");
-    frame_prefix.append_json_escaped(req_id);
-    frame_prefix.append_fmt(",\"object\":\"text_completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
-    frame_prefix.append_json_escaped(req_model);
-    frame_prefix.append_slice(",\"choices\":[{\"index\":0,\"text\":");
-
-    if (echo && !prompt.empty()) {
-        constexpr size_t kEchoChunkBytes = 4096;
-        size_t off = 0;
-        while (off < prompt.size()) {
-            size_t end = std::min(prompt.size(), off + kEchoChunkBytes);
-            if (end < prompt.size()) {
-                for (size_t back = 0; back < 4 && end > off + 1 && (static_cast<uint8_t>(prompt[end]) & 0xC0u) == 0x80u; ++back) {
-                    --end;
-                }
-            }
-            ByteWriter eb = frame_prefix;
-            if (!eb.try_append_json_escaped(prompt.substr(off, end - off)) ||
-                !eb.try_append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n") ||
-                !send_all(fd, eb.slice())) {
-                return;
-            }
-            off = end;
-        }
-    }
-
-    struct StreamCmplCtx {
-        int fd;
-        ByteWriter frame_prefix;
-        InklingStreamParser* parser;
-        const StopList* stops;
-        size_t emitted_len = 0;
-        size_t scanned_len = 0;
-        bool hit_stop = false;
-        bool conn_ok = true;
-
-        bool send_text(std::string_view text) {
-            ByteWriter bw = frame_prefix;
-            if (!bw.try_append_json_escaped(text) ||
-                !bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n") ||
-                !send_all(fd, bw.slice())) {
-                conn_ok = false;
-                return false;
-            }
+    // Looks for a stop sequence in content that arrived since the last call.
+    bool find_stop(std::string_view full, size_t* out_idx) {
+        const size_t overlap = (stops->max_len > 1) ? (stops->max_len - 1) : 0;
+        const size_t scan_from = (scanned_len > overlap) ? (scanned_len - overlap) : 0;
+        size_t rel = 0;
+        if (stops->find_first(full.substr(scan_from), &rel)) {
+            *out_idx = scan_from + rel;
+            hit_stop = true;
             return true;
         }
-
-        static bool on_token(void* p, int32_t tid) {
-            auto* self = static_cast<StreamCmplCtx*>(p);
-            if (g_stop_requested.load(std::memory_order_acquire)) {
-                self->conn_ok = false;
-                return false;
-            }
-            if (tid == self->parser->tokenizer->id_eos) return false;
-            const auto d = self->parser->feed(tid);
-            if (!d.content.empty()) {
-                if (self->stops->count > 0) {
-                    const std::string_view full = self->parser->content_writer.slice();
-                    const size_t hold = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
-                    const size_t scan_from = (self->scanned_len > hold) ? (self->scanned_len - hold) : 0;
-                    size_t rel_idx = 0;
-                    if (self->stops->find_first(full.substr(scan_from), &rel_idx)) {
-                        const size_t idx = scan_from + rel_idx;
-                        if (idx > self->emitted_len) {
-                            (void)self->send_text(full.substr(self->emitted_len, idx - self->emitted_len));
-                        }
-                        self->emitted_len = idx;
-                        self->hit_stop = true;
-                        return false;
-                    }
-                    self->scanned_len = full.size();
-                    const size_t send_end = utf8_safe_holdback_end(full, self->emitted_len, hold);
-                    if (send_end > self->emitted_len) {
-                        if (!self->send_text(full.substr(self->emitted_len, send_end - self->emitted_len))) {
-                            return false;
-                        }
-                        self->emitted_len = send_end;
-                    }
-                } else {
-                    if (!self->send_text(d.content)) return false;
-                    self->emitted_len = self->parser->content_writer.length;
-                }
-            }
-            return true;
-        }
-    } scctx{fd, frame_prefix, &parser, &stops};
-
-    const GenerateStats stats = engine.generate(
-        buffers.prompt_tokens, prompt_len, gen_limit, static_cast<uint32_t>(req_mtp), nullptr, 0, StreamCmplCtx::on_token, &scctx);
-    if (!scctx.conn_ok) return;
-    if (stops.count > 0 && !scctx.hit_stop && scctx.emitted_len < parser.content_writer.length) {
-        const std::string_view rem = parser.content_writer.slice().substr(scctx.emitted_len);
-        if (!scctx.send_text(rem)) return;
+        scanned_len = full.size();
+        return false;
     }
-    ByteWriter bw = frame_prefix;
-    bw.append_slice("\"\",\"logprobs\":null,\"finish_reason\":");
-    bw.append_json_escaped((scctx.hit_stop || stats.last_token_id == EOS_TOKEN) ? "stop" : "length");
-    bw.append_slice("}]}\n\n");
-    (void)send_all(fd, bw.slice());
-    (void)send_all(fd, "data: [DONE]\n\n");
+
+    const char* finish_reason(const GenerateStats& stats) const {
+        if (parser->finished_with_tool_calls()) return "tool_calls";
+        if (guard->stopped || parser->tool_call_unfinished()) return "length";
+        return (hit_stop || stats.last_token_id == EOS_TOKEN) ? "stop" : "length";
+    }
+
+    static bool on_token(void* p, int32_t tid) {
+        auto* self = static_cast<ChatSink*>(p);
+        if (request_abandoned(self->fd)) { self->gone = true; return false; }
+        if (self->dead_end()) return false;
+        (void)self->parser->feed(tid);
+        if (self->guard->observe(self->parser->section) != LoopGuard::None) return false;
+        size_t idx = 0;
+        if (self->stops->count > 0 && self->find_stop(self->parser->content_writer.slice(), &idx)) {
+            self->parser->content_writer.length = idx;
+            return false;
+        }
+        return true;
+    }
+};
+
+struct ChatStreamSink : ChatSink {
+    ByteWriter frame_prefix;
+    SseKeepalive keepalive;
+    size_t emitted_len = 0;
+
+    ChatStreamSink(ChatSink base, ByteWriter prefix, uint32_t keepalive_ms)
+        : ChatSink(base), frame_prefix(prefix), keepalive{base.fd, static_cast<uint64_t>(keepalive_ms) * 1000000ULL} {}
+
+    bool send(DeltaKind kind, std::string_view text) {
+        keepalive.sent();
+        if (send_chat_sse_delta(fd, frame_prefix, kind, text, nullptr, nullptr)) return true;
+        gone = true;
+        return false;
+    }
+
+    bool send_content_to(std::string_view full, size_t end) {
+        if (end <= emitted_len) return true;
+        if (!send(DeltaKind::Content, full.substr(emitted_len, end - emitted_len))) return false;
+        emitted_len = end;
+        return true;
+    }
+
+    static bool on_token(void* p, int32_t tid) {
+        auto* self = static_cast<ChatStreamSink*>(p);
+        if (request_abandoned(self->fd)) { self->gone = true; return false; }
+        if (self->dead_end()) return false;
+        const auto delta = self->parser->feed(tid);
+        const bool loop_hit = self->guard->observe(self->parser->section) != LoopGuard::None;
+        if (!delta.reasoning.empty() && !self->send(DeltaKind::Reasoning, delta.reasoning)) return false;
+        if (!delta.content.empty()) {
+            const std::string_view full = self->parser->content_writer.slice();
+            size_t end = full.size();
+            if (self->stops->count > 0) {
+                size_t idx = 0;
+                if (self->find_stop(full, &idx)) {
+                    (void)self->send_content_to(full, idx);
+                    return false;
+                }
+                const size_t hold = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
+                end = utf8_safe_holdback_end(full, self->emitted_len, hold);
+            }
+            if (!self->send_content_to(full, end)) return false;
+        }
+        if (!self->keepalive.tick()) { self->gone = true; return false; }
+        return !loop_hit;
+    }
+};
+
+// Sends what is left after the last token: held-back text, tool calls, finish reason, usage.
+bool finish_chat_stream(ChatStreamSink& s, const GenerateStats& stats, bool include_usage) {
+    if (!s.hit_stop) {
+        s.parser->surface_lost_text();
+        const std::string_view full = s.parser->content_writer.slice();
+        if (!s.send_content_to(full, full.size())) return false;
+    }
+    if (s.parser->tool_call_count > 0 && !send_chat_sse_tool_calls(s.fd, s.frame_prefix, *s.parser)) return false;
+    return send_chat_sse_delta(s.fd, s.frame_prefix, DeltaKind::Empty, "", s.finish_reason(stats), include_usage ? &stats : nullptr) &&
+           send_all(s.fd, "data: [DONE]\n\n");
 }
 
 std::mutex g_tok_mutex;
@@ -2687,7 +2221,7 @@ void handle_tokenize(
     char effort_buf[32], key_buf[128];
     std::string_view effort = config.default_effort;
 
-    for (uint32_t fiter = 0; pos < body.size() && fiter < 64; ++fiter) {
+    while (pos < body.size()) {
         skip_ws(body, pos);
         if (pos < body.size() && body[pos] == '}') break;
         std::string_view k;
@@ -2705,7 +2239,12 @@ void handle_tokenize(
             tools_json = body.substr(start, pos - start);
         } else if (k == "prompt" || k == "content") {
             if (pos < body.size() && body[pos] == '"') {
-                if (parse_json_string(body, pos, tok_buffers.render_buf, kPromptRenderBytes, &prompt_str)) has_prompt = true;
+                if (!parse_json_text(body, pos, tok_buffers.render_buf, kPromptRenderBytes, &prompt_str)) {
+                    tlk.unlock();
+                    send_error_json(fd, 400, "'prompt' is not a valid JSON string", "invalid_request_error", resp_buf, resp_cap);
+                    return;
+                }
+                has_prompt = true;
             } else {
                 skip_json_value(body, pos);
             }
@@ -2737,9 +2276,9 @@ void handle_tokenize(
     if (!messages_json.empty() && messages_json[0] == '[') {
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
             tokenizer, messages_json, tools_json, effort, config.keep_history_thinking, true, tok_buffers, nullptr);
-        if (enc.image_error) {
+        if (enc.error) {
             tlk.unlock();
-            send_error_json(fd, 400, "Image inputs are not supported in /tokenize", "invalid_request_error", resp_buf, resp_cap);
+            send_error_json(fd, 400, enc.error, "invalid_request_error", resp_buf, resp_cap);
             return;
         }
         if (enc.overflow) {
@@ -2797,7 +2336,8 @@ void handle_detokenize(
     size_t tok_count = 0;
     bool has_tokens = false;
     char key_buf[128];
-    for (uint32_t fiter = 0; pos < body.size() && fiter < 32; ++fiter) {
+    bool too_many = false;
+    while (pos < body.size()) {
         skip_ws(body, pos);
         if (pos < body.size() && body[pos] == '}') break;
         std::string_view k;
@@ -2817,6 +2357,7 @@ void handle_detokenize(
                 int64_t tid = 0;
                 if (parse_json_i64_opt(body, pos, &tid) && tid >= 0 && tid < VOCAB_UNPADDED) {
                     if (tok_count < kPromptTokensMax) tok_buffers.prompt_tokens[tok_count++] = static_cast<int32_t>(tid);
+                    else too_many = true;
                 }
                 skip_ws(body, pos);
                 if (pos < body.size() && body[pos] == ',') ++pos;
@@ -2833,25 +2374,32 @@ void handle_detokenize(
         send_error_json(fd, 400, "Missing 'tokens' array", "invalid_request_error", resp_buf, resp_cap);
         return;
     }
-
-    ByteWriter tw(tok_buffers.render_buf, kPromptRenderBytes);
-    for (size_t i = 0; i < tok_count; ++i) {
-        const std::string_view piece = tokenizer.decode_token_bytes(tok_buffers.prompt_tokens[i], false);
-        if (!tw.try_append_slice(piece)) {
-            tlk.unlock();
-            send_error_json(fd, 500, "Detokenize output exceeded buffer", "server_error", resp_buf, resp_cap);
-            return;
-        }
+    if (too_many) {
+        tlk.unlock();
+        send_error_json(fd, 400, "'tokens' is limited to 1048576 entries", "invalid_request_error", resp_buf, resp_cap);
+        return;
     }
-    ByteWriter bw(resp_buf, resp_cap);
-    bool ok = bw.try_append_slice("{\"prompt\":");
-    ok = ok && bw.try_append_json_escaped(tw.slice());
-    ok = ok && bw.try_append_slice(",\"content\":");
-    ok = ok && bw.try_append_json_escaped(tw.slice());
-    ok = ok && bw.try_append_byte('}');
+
+    GrowBuffer raw, text;
+    for (size_t i = 0; i < tok_count; ++i) {
+        (void)raw.try_append_slice(tokenizer.decode_token_bytes(tok_buffers.prompt_tokens[i], false));
+    }
     tlk.unlock();
+    (void)append_utf8_clean(text, raw.slice());
+    size_t escaped = 0;  // bytes the text can take in JSON
+    for (const char c : text.slice()) {
+        const uint8_t b = static_cast<uint8_t>(c);
+        escaped += (b < 0x20 || b == 0x7F) ? 6 : (c == '"' || c == '\\') ? 2 : 1;
+    }
+    ReplyBuffer reply(resp_buf, resp_cap, 2 * escaped + 256);
+    ByteWriter bw(reply.ptr, reply.cap);
+    bool ok = bw.try_append_slice("{\"prompt\":");
+    ok = ok && bw.try_append_json_escaped(text.slice());
+    ok = ok && bw.try_append_slice(",\"content\":");
+    ok = ok && bw.try_append_json_escaped(text.slice());
+    ok = ok && bw.try_append_byte('}');
     if (!ok) {
-        send_error_json(fd, 500, "Detokenize response exceeded buffer", "server_error", resp_buf, resp_cap);
+        send_error_json(fd, 500, "Detokenize response exceeded available memory", "server_error", resp_buf, resp_cap);
         return;
     }
     send_json_response(fd, 200, bw.slice());
@@ -2949,7 +2497,7 @@ bool score_semif_row(
     auto alloc_str = [&](std::string_view src_raw, std::string_view* dst) -> bool {
         if (src_raw.empty() || src_raw[0] != '"') return false;
         size_t p = 0;
-        if (!parse_json_string(src_raw, p, arena.buffer + arena.length, arena.remaining(), dst)) return false;
+        if (!parse_json_text(src_raw, p, arena.buffer + arena.length, arena.remaining(), dst)) return false;
         arena.length += dst->size();
         return true;
     };
@@ -3186,7 +2734,6 @@ void handle_semif_score(
     const char* err = nullptr;
 
     if (body[pos] == '{') {
-        if (g_stop_requested.load(std::memory_order_acquire)) return;
         const size_t rstart = pos;
         skip_json_value(body, pos);
         if (!score_semif_row(body.substr(rstart, pos - rstart), engine, tokenizer, config, buffers, slot_tids, bw, &err)) {
@@ -3206,7 +2753,7 @@ void handle_semif_score(
     bool ok = bw.try_append_byte('[');
     size_t row_count = 0;
     while (pos < body.size() && ok) {
-        if (g_stop_requested.load(std::memory_order_acquire)) return;
+        if (request_abandoned(fd)) return;
         skip_ws(body, pos);
         if (pos >= body.size() || body[pos] == ']') break;
         if (row_count >= kMaxScoreBatchRows) {
@@ -3243,21 +2790,15 @@ void handle_semif_score(
 }
 
 // --- Continuous Batching Scheduler & Connection Handling --------------------------------------
-constexpr int kConnSlots = 16;
+constexpr int kConnSlots = kMaxWorkRequests + kReservedConns;
 constexpr size_t kSmallBufBytes = 64 * 1024;
 constexpr size_t kConnResponseBytes = 2 * 1024 * 1024;
-constexpr size_t kConnContentBytes = 1 * 1024 * 1024;
-constexpr size_t kConnReasoningBytes = 1 * 1024 * 1024;
 constexpr size_t kConnGenTokensMax = 65536;
 
 struct ConnSlot {
     char* request_buf = nullptr;
     char* small_buf = nullptr;
     char* response_buf = nullptr;
-    char* content_buf = nullptr;
-    char* reasoning_buf = nullptr;
-    char* tool_raw_buf = nullptr;
-    char* tool_store_buf = nullptr;
     char* sse_buf = nullptr;
     int32_t* gen_tokens = nullptr;
     bool in_use = false;
@@ -3267,10 +2808,6 @@ struct ConnSlot {
         request_buf = alloc_host_zeroed<char>(kRequestBufferBytes);
         small_buf = alloc_host_zeroed<char>(kSmallBufBytes);
         response_buf = alloc_host_zeroed<char>(kConnResponseBytes);
-        content_buf = alloc_host_zeroed<char>(kConnContentBytes);
-        reasoning_buf = alloc_host_zeroed<char>(kConnReasoningBytes);
-        tool_raw_buf = alloc_host_zeroed<char>(kToolRawBytes);
-        tool_store_buf = alloc_host_zeroed<char>(kToolStoreBytes);
         sse_buf = alloc_host_zeroed<char>(kSseFrameBytes);
         gen_tokens = alloc_host_zeroed<int32_t>(kConnGenTokensMax);
     }
@@ -3279,10 +2816,6 @@ struct ConnSlot {
         free_host(request_buf);
         free_host(small_buf);
         free_host(response_buf);
-        free_host(content_buf);
-        free_host(reasoning_buf);
-        free_host(tool_raw_buf);
-        free_host(tool_store_buf);
         free_host(sse_buf);
         free_host(gen_tokens);
     }
@@ -3303,6 +2836,7 @@ struct BatchJob {
     uint32_t max_new_tokens = 1;
     uint32_t req_mtp = 0;
     int adapter = -1;
+    uint32_t system_prefix_tokens = 0;
     SampleParams sample{};
     GenerateStats stats{};
     uint64_t t_prefill_start = 0;
@@ -3357,6 +2891,7 @@ struct ContinuousScheduler {
         bool in_use = false;
         bool prefilling = false;
         uint32_t prefill_done = 0;
+        uint32_t park_split = 0;  // system-prefix position to park on the way (0 = none)
         int32_t pos = 0;
         int32_t anchor = 0;
         uint32_t generated = 0;
@@ -3420,8 +2955,10 @@ struct ContinuousScheduler {
         const SampleParams& sp,
         int32_t* out_tokens, size_t out_cap,
         TokenCallbackFn on_token, void* cb_ctx,
-        bool* out_overflowed = nullptr) {
+        bool* out_overflowed = nullptr,
+        uint32_t system_prefix_tokens = 0) {
         BatchJob job{};
+        job.system_prefix_tokens = system_prefix_tokens;
         job.prompt_ptr = prompt_ptr;
         job.prompt_len = prompt_len;
         job.max_new_tokens = max_new_tokens;
@@ -3441,6 +2978,17 @@ struct ContinuousScheduler {
             cv.notify_one();
         }
 
+        // A cancelled job that is still queued leaves at once instead of waiting for a free slot.
+        auto cancel = [&] {
+            job.cancelled.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(mu);
+            const auto it = std::find(pending.begin(), pending.end(), &job);
+            if (it == pending.end()) return;
+            pending.erase(it);
+            g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
+            job.mark_done();
+        };
+
         uint32_t emitted = 0;
         bool stop_cb = false;
         for (;;) {
@@ -3459,12 +3007,12 @@ struct ContinuousScheduler {
             if (!stop_cb && !is_done) {
                 if (g_stop_requested.load(std::memory_order_acquire)) {
                     stop_cb = true;
-                    job.cancelled.store(true, std::memory_order_release);
+                    cancel();
                 } else if (client_fd >= 0) {
                     pollfd pfd{client_fd, POLLRDHUP | POLLERR, 0};
                     if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLERR | POLLHUP | POLLNVAL))) {
                         stop_cb = true;
-                        job.cancelled.store(true, std::memory_order_release);
+                        cancel();
                     }
                 }
             }
@@ -3475,7 +3023,7 @@ struct ContinuousScheduler {
                 if (!stop_cb && on_token) {
                     if (!on_token(cb_ctx, tok)) {
                         stop_cb = true;
-                        job.cancelled.store(true, std::memory_order_release);
+                        cancel();
                     }
                 }
             }
@@ -3590,6 +3138,11 @@ struct ContinuousScheduler {
                         }
                         if (free_s < 0) break;
                         BatchJob* next_job = pending.front();
+                        if (next_job->cancelled.load(std::memory_order_acquire)) {
+                            pending.erase(pending.begin());
+                            next_job->mark_done();
+                            continue;
+                        }
                         const uint32_t p_len = static_cast<uint32_t>(next_job->prompt_len);
                         const uint32_t desired_kv = std::min<uint32_t>(p_len + 256u, engine->context_tokens_max);
                         const uint32_t min_kv = std::min<uint32_t>(p_len + 16u, engine->context_tokens_max);
@@ -3608,26 +3161,34 @@ struct ContinuousScheduler {
                         lk.unlock();
 
                         if (free_s == 0 || active_cnt > 0) drop_slot0_adaptive();
-                        engine->reset_slot(free_s);
+                        const bool ds_valid = (next_job->req_mtp > 0 &&
+                                               static_cast<uint32_t>(free_s) < engine->max_dspark_slots &&
+                                               engine->model->mw.dspark.loaded);
+                        next_job->t_prefill_start = clock_monotonic_ns();
+                        engine->set_slot_adapter(free_s, next_job->adapter);
+                        const int32_t keep = engine->protect_parked_match(free_s, next_job->prompt_ptr, p_len, ds_valid);
+                        engine->reset_slot(free_s, keep);
                         // Reserve KV pages immediately at admission so subsequent admissions see updated free_count.
                         if (!engine->ensure_slot_kv(free_s, min_kv)) {
+                            engine->set_slot_adapter(free_s, -1);
                             next_job->mark_done();
                             lk.lock();
                             continue;
                         }
-                        engine->set_slot_adapter(free_s, next_job->adapter);
+                        const uint32_t reused = engine->restore_slot_prefix(free_s, next_job->prompt_ptr, p_len, ds_valid);
+                        next_job->stats.cached_tokens = reused;
                         ActiveSlot& sl = slots[free_s];
                         sl.in_use = true;
                         sl.prefilling = true;
-                        sl.prefill_done = 0;
+                        sl.prefill_done = reused;
+                        // Conversations sharing a long system prompt reuse it from their own checkpoint.
+                        const uint32_t sys = next_job->system_prefix_tokens & ~7u;
+                        sl.park_split = (sys < p_len && sys >= reused + PARK_MIN_TOKENS) ? sys : 0u;
                         sl.pos = 0;
                         sl.anchor = 0;
                         sl.generated = 0;
-                        sl.ds_valid = (next_job->req_mtp > 0 &&
-                                       static_cast<uint32_t>(free_s) < engine->max_dspark_slots &&
-                                       engine->model->mw.dspark.loaded);
+                        sl.ds_valid = ds_valid;
                         sl.job = next_job;
-                        next_job->t_prefill_start = clock_monotonic_ns();
                         ++active_cnt;
 
                         lk.lock();
@@ -3675,6 +3236,7 @@ struct ContinuousScheduler {
                     const uint32_t rem = p_len - sl.prefill_done;
                     const uint32_t avail = chunk_budget - used_toks;
                     uint32_t chunk = std::min(rem, avail);
+                    if (sl.park_split > sl.prefill_done) chunk = std::min(chunk, sl.park_split - sl.prefill_done);
                     if (chunk < rem && chunk >= 8) chunk &= ~7u;
                     if (chunk == 0) break;
                     const bool is_final = (sl.prefill_done + chunk == p_len);
@@ -3692,6 +3254,7 @@ struct ContinuousScheduler {
 
                 if (n_pf > 0) {
                     engine->prefill_multi_slot_chunk(pf_chunks, n_pf, pf_first_toks);
+                    bool finished[MAX_BATCH_SLOTS]{};
                     for (int ci = 0; ci < n_pf; ++ci) {
                         const int s = pf_chunks[ci].slot_id;
                         ActiveSlot& sl = slots[s];
@@ -3705,7 +3268,6 @@ struct ContinuousScheduler {
                             sl.anchor = first_tok;
                             sl.generated = 1;
                             job->stats.prefill_ms = static_cast<double>(clock_monotonic_ns() - job->t_prefill_start) / 1e6;
-                            job->t_decode_start = clock_monotonic_ns();
                             job->stats.generated_tokens = 1;
                             job->stats.last_token_id = first_tok;
                             const bool pushed = job->push_token(first_tok);
@@ -3715,11 +3277,22 @@ struct ContinuousScheduler {
                                 for (size_t pi = seed_st; pi < p_len; ++pi) sl.lookup.push(job->prompt_ptr[pi]);
                                 sl.lookup.push(first_tok);
                             }
-                            if (!pushed || first_tok == EOS_TOKEN || sl.generated >= job->max_new_tokens ||
-                                static_cast<uint32_t>(sl.pos) >= engine->context_tokens_max) {
-                                finish_slot(s);
-                            }
+                            finished[ci] = (!pushed || first_tok == EOS_TOKEN || sl.generated >= job->max_new_tokens ||
+                                            static_cast<uint32_t>(sl.pos) >= engine->context_tokens_max);
                         }
+                    }
+                    // Park finished prompts for the next turn, after every first token is delivered.
+                    for (int ci = 0; ci < n_pf; ++ci) {
+                        const int s = pf_chunks[ci].slot_id;
+                        ActiveSlot& sl = slots[s];
+                        BatchJob* job = sl.job;
+                        const bool at_split = (sl.park_split > 0 && sl.prefill_done == sl.park_split);
+                        if ((pf_chunks[ci].is_final || at_split) && !job->cancelled.load(std::memory_order_acquire)) {
+                            engine->park_slot_prefix(s, job->prompt_ptr, sl.prefill_done, sl.ds_valid, at_split);
+                        }
+                        if (at_split) sl.park_split = 0;
+                        if (pf_chunks[ci].is_final) job->t_decode_start = clock_monotonic_ns();
+                        if (finished[ci]) finish_slot(s);
                     }
                 }
                 if (num_decode == 0) continue;
@@ -3837,8 +3410,8 @@ struct ContinuousScheduler {
                 const auto& r = step_out[si];
                 sl.pos += static_cast<int32_t>(r.count);
                 sl.anchor = r.tokens[r.count - 1];
+                job->stats.spec_steps += 1;  // draft-free steps count too, or spec_dl is inflated
                 if (r.drafts > 0) {
-                    job->stats.spec_steps += 1;
                     job->stats.total_drafts += r.drafts;
                     job->stats.total_accepted += r.accepted;
                 }
@@ -3863,72 +3436,109 @@ struct ContinuousScheduler {
 
 ContinuousScheduler g_scheduler{};
 
+// Exclusive use of the engine for one request. The wait can be long, so callers check
+// `abandoned` afterwards: if set, the client has left (or the server is stopping), batched work
+// was not interrupted and the engine must not be used.
 struct EngineLock {
     std::unique_lock<std::mutex> lk;
-    EngineLock() {
+    bool exclusive = false;
+    bool abandoned = false;
+    explicit EngineLock(int fd) {
         g_engine_waiting.fetch_add(1, std::memory_order_relaxed);
         lk = std::unique_lock<std::mutex>(g_engine_mutex);
-        g_scheduler.acquire_exclusive();
+        abandoned = request_abandoned(fd);
+        if (!abandoned) {
+            g_scheduler.acquire_exclusive();
+            exclusive = true;
+            abandoned = request_abandoned(fd);
+        }
         g_engine_waiting.fetch_sub(1, std::memory_order_relaxed);
+        if (!exclusive) return;
         g_engine_busy.store(true, std::memory_order_relaxed);
         if (g_engine_ptr) g_engine_ptr->set_slot_adapter(0, t_req_adapter);
     }
-    ~EngineLock() {
-        if (g_engine_ptr) g_engine_ptr->set_slot_adapter(0, -1);
-        g_engine_busy.store(false, std::memory_order_relaxed);
-        g_scheduler.release_exclusive();
+    ~EngineLock() { release(); }
+    void release() {
+        if (exclusive) {
+            if (g_engine_ptr) g_engine_ptr->set_slot_adapter(0, -1);
+            g_engine_busy.store(false, std::memory_order_relaxed);
+            g_scheduler.release_exclusive();
+            exclusive = false;
+        }
+        if (lk.owns_lock()) lk.unlock();
     }
 };
 
-void handle_chat_completions_batched(
-    int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
-    const ServerConfig& config, ServerBuffers& shared_buffers, ServerBuffers& batched_tok_buffers,
-    ConnSlot& slot, std::atomic<uint64_t>& prng_state) {
+// A parsed and validated /v1/chat/completions request with its schemas compiled. All of this can be
+// slow for large requests, so it happens before the engine is taken.
+struct ChatRequest {
+    std::string_view messages_json, effective_tools_json;  // the latter without tools ruled out by tool_choice
+    std::string_view req_model, effort;
+    int32_t max_tokens = 1;
+    float req_temp = 0.0f, req_top_p = 1.0f;
+    int32_t req_top_k = 0, req_mtp = 0;
+    bool has_seed = false;
+    uint64_t req_seed = 0;
+    bool stream = false, include_usage = false, enable_thinking = true;
+    uint32_t max_reasoning_tokens = 0;
+    ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
+    bool forced_tool = false;
+    bool has_tools = false, require_tool_call = false, allow_tool_calls = true;
+    StopList stops;
+    std::vector<std::string_view> image_parts;
+    JsonSchema json_schema;  // response_format, if json_constrained
+    bool json_constrained = false;
+    ToolSchemas tool_schemas;
+    bool tool_schemas_built = false;
+
+    // Storage behind the views above.
+    char req_model_buf[128], effort_buf[32];
+    std::string filtered_tools;
+
+    ChatRequest() = default;
+    ChatRequest(const ChatRequest&) = delete;
+    ChatRequest& operator=(const ChatRequest&) = delete;
+};
+
+// Returns false once an error was sent.
+bool parse_chat_request(int fd, std::string_view body, const ServerConfig& config, ChatRequest& r,
+                        char* err_buf, size_t err_cap) {
     size_t pos = 0;
     skip_ws(body, pos);
     if (pos >= body.size() || body[pos] != '{') {
-        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-        return;
+        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", err_buf, err_cap);
+        return false;
     }
     ++pos;
 
-    std::string_view messages_json, tools_json;
-    char req_model_buf[128], effort_buf[32], key_buf[128];
-    std::string_view req_model = config.model_name;
-    std::string_view effort = config.default_effort;
+    std::string_view tools_json, response_format_raw, forced_tool_name;
+    char key_buf[128], forced_tool_buf[256];
     const int32_t output_cap = static_cast<int32_t>(std::min(config.max_output_tokens, config.context_tokens_max));
-    int32_t max_tokens = output_cap;
     bool has_max_completion_tokens = false;
-    float req_temp = config.default_temperature;
-    float req_top_p = config.default_top_p;
-    int32_t req_top_k = config.default_top_k;
-    bool has_seed = false;
-    uint64_t req_seed = 0;
-    bool stream = false;
-    bool include_usage = false;
-    bool enable_thinking = true;
-    std::string_view response_format_raw;
-    uint32_t max_reasoning_tokens = config.max_reasoning_tokens;
     bool has_max_reasoning = false;
-    int32_t req_mtp = static_cast<int32_t>(config.default_mtp);
-    ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
-    char forced_tool_buf[256];
-    std::string_view forced_tool_name;
     bool invalid_tool_choice = false;
-    StopList stops{};
+    const char* field_error = nullptr;
+    r.req_model = config.model_name;
+    r.effort = config.default_effort;
+    r.max_tokens = output_cap;
+    r.req_temp = config.default_temperature;
+    r.req_top_p = config.default_top_p;
+    r.req_top_k = config.default_top_k;
+    r.max_reasoning_tokens = config.max_reasoning_tokens;
+    r.req_mtp = static_cast<int32_t>(config.default_mtp);
 
-    for (uint32_t fiter = 0; pos < body.size() && fiter < 64; ++fiter) {
+    while (pos < body.size()) {
         skip_ws(body, pos);
         if (pos < body.size() && body[pos] == '}') break;
         std::string_view k;
         if (!parse_json_string(body, pos, key_buf, sizeof(key_buf), &k)) {
-            send_error_json(fd, 400, "Malformed JSON key", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
+            send_error_json(fd, 400, "Malformed JSON key", "invalid_request_error", err_buf, err_cap);
+            return false;
         }
         skip_ws(body, pos);
         if (pos >= body.size() || body[pos] != ':') {
-            send_error_json(fd, 400, "Expected ':' in JSON", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
+            send_error_json(fd, 400, "Expected ':' in JSON", "invalid_request_error", err_buf, err_cap);
+            return false;
         }
         ++pos;
         skip_ws(body, pos);
@@ -3937,54 +3547,54 @@ void handle_chat_completions_batched(
         double dv = 0.0;
         bool bv = false;
         if (k == "messages") {
-            const size_t start = pos; skip_json_value(body, pos); messages_json = body.substr(start, pos - start);
+            const size_t start = pos; skip_json_value(body, pos); r.messages_json = body.substr(start, pos - start);
         } else if (k == "tools") {
             const size_t start = pos; skip_json_value(body, pos); tools_json = body.substr(start, pos - start);
         } else if (k == "tool_choice") {
-            if (!parse_tool_choice(body, pos, &tool_choice, forced_tool_buf, sizeof(forced_tool_buf), &forced_tool_name)) invalid_tool_choice = true;
+            if (!parse_tool_choice(body, pos, &r.tool_choice, forced_tool_buf, sizeof(forced_tool_buf), &forced_tool_name)) invalid_tool_choice = true;
         } else if (k == "model") {
             std::string_view ms;
-            if (parse_json_string(body, pos, req_model_buf, sizeof(req_model_buf), &ms)) req_model = ms;
+            if (parse_json_string(body, pos, r.req_model_buf, sizeof(r.req_model_buf), &ms)) r.req_model = ms;
             else skip_json_value(body, pos);
         } else if (k == "reasoning_effort") {
             if (pos < body.size() && body[pos] == '"') {
                 std::string_view es;
-                if (parse_json_string(body, pos, effort_buf, sizeof(effort_buf), &es)) effort = es;
+                if (parse_json_string(body, pos, r.effort_buf, sizeof(r.effort_buf), &es)) r.effort = es;
             } else {
                 const size_t start = pos; skip_json_value(body, pos);
                 const std::string_view rn = trim_ascii_ws(body.substr(start, pos - start));
-                if (!rn.empty() && rn.size() <= sizeof(effort_buf) && rn != "null") {
-                    std::memcpy(effort_buf, rn.data(), rn.size());
-                    effort = std::string_view(effort_buf, rn.size());
+                if (!rn.empty() && rn.size() <= sizeof(r.effort_buf) && rn != "null") {
+                    std::memcpy(r.effort_buf, rn.data(), rn.size());
+                    r.effort = std::string_view(r.effort_buf, rn.size());
                 }
             }
         } else if (k == "max_completion_tokens") {
-            if (parse_json_i64_opt(body, pos, &iv)) { max_tokens = clamp_i64_to_i32(iv, 1, output_cap); has_max_completion_tokens = true; }
+            if (parse_json_i64_opt(body, pos, &iv)) { r.max_tokens = clamp_i64_to_i32(iv, 1, output_cap); has_max_completion_tokens = true; }
         } else if (k == "max_tokens") {
-            if (parse_json_i64_opt(body, pos, &iv) && !has_max_completion_tokens) max_tokens = clamp_i64_to_i32(iv, 1, output_cap);
+            if (parse_json_i64_opt(body, pos, &iv) && !has_max_completion_tokens) r.max_tokens = clamp_i64_to_i32(iv, 1, output_cap);
         } else if (k == "temperature") {
-            if (parse_json_f64_opt(body, pos, &dv)) req_temp = static_cast<float>(dv);
+            if (parse_json_f64_opt(body, pos, &dv)) r.req_temp = static_cast<float>(dv);
         } else if (k == "top_p") {
-            if (parse_json_f64_opt(body, pos, &dv)) req_top_p = static_cast<float>(dv);
+            if (parse_json_f64_opt(body, pos, &dv)) r.req_top_p = static_cast<float>(dv);
         } else if (k == "top_k") {
-            if (parse_json_i64_opt(body, pos, &iv)) req_top_k = clamp_i64_to_i32(iv, 0, VOCAB_UNPADDED);
+            if (parse_json_i64_opt(body, pos, &iv)) r.req_top_k = clamp_i64_to_i32(iv, 0, VOCAB_UNPADDED);
         } else if (k == "seed") {
-            if (parse_json_i64_opt(body, pos, &iv)) { req_seed = static_cast<uint64_t>(iv); has_seed = true; }
+            if (parse_json_i64_opt(body, pos, &iv)) { r.req_seed = static_cast<uint64_t>(iv); r.has_seed = true; }
         } else if (k == "stream") {
-            stream = parse_json_bool(body, pos);
+            r.stream = parse_json_bool(body, pos);
         } else if (k == "enable_thinking") {
-            if (parse_json_bool_opt(body, pos, &bv)) enable_thinking = bv;
+            if (parse_json_bool_opt(body, pos, &bv)) r.enable_thinking = bv;
         } else if (k == "chat_template_kwargs") {
             const size_t start = pos; skip_json_value(body, pos);
             std::string_view et;
             if (extract_raw_field(body.substr(start, pos - start), "enable_thinking", &et)) {
                 et = trim_ascii_ws(et);
-                if (et == "false") enable_thinking = false;
-                else if (et == "true") enable_thinking = true;
+                if (et == "false") r.enable_thinking = false;
+                else if (et == "true") r.enable_thinking = true;
             }
         } else if (k == "max_reasoning_tokens") {
             if (parse_json_i64_opt(body, pos, &iv)) {
-                max_reasoning_tokens = static_cast<uint32_t>(std::clamp<int64_t>(iv, 0, INT32_MAX));
+                r.max_reasoning_tokens = static_cast<uint32_t>(std::clamp<int64_t>(iv, 0, INT32_MAX));
                 has_max_reasoning = true;
             }
         } else if (k == "response_format") {
@@ -3992,91 +3602,329 @@ void handle_chat_completions_batched(
             response_format_raw = body.substr(start, pos - start);
         } else if (k == "stream_options") {
             const size_t start = pos; skip_json_value(body, pos);
-            include_usage = extract_bool_field(body.substr(start, pos - start), "include_usage");
+            r.include_usage = extract_bool_field(body.substr(start, pos - start), "include_usage");
         } else if (k == "mtp") {
-            if (parse_json_i64_opt(body, pos, &iv)) req_mtp = clamp_i64_to_i32(iv, 0, MTP_MAX_DRAFTS);
+            if (parse_json_i64_opt(body, pos, &iv)) r.req_mtp = clamp_i64_to_i32(iv, 0, MTP_MAX_DRAFTS);
         } else if (k == "stop") {
-            parse_stop_field(body, pos, stops);
+            if (!parse_stop_field(body, pos, r.stops)) field_error = kStopFieldError;
         } else {
-            skip_json_value(body, pos);
+            const size_t start = pos; skip_json_value(body, pos);
+            const char* unsupported = unsupported_choice_field(k, body.substr(start, pos - start), /*chat=*/true);
+            if (unsupported) field_error = unsupported;
         }
         skip_ws(body, pos);
         if (pos < body.size() && body[pos] == ',') ++pos;
     }
 
     if (invalid_tool_choice) {
-        send_error_json(fd, 400, "Invalid 'tool_choice' (expected 'none', 'auto', 'required', or function object)", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-        return;
+        send_error_json(fd, 400, "Invalid 'tool_choice' (expected 'none', 'auto', 'required', or function object)", "invalid_request_error", err_buf, err_cap);
+        return false;
+    }
+    if (field_error) {
+        send_error_json(fd, 400, field_error, "invalid_request_error", err_buf, err_cap);
+        return false;
     }
 
-    // Fallback to exclusive legacy handler if response_format is constrained, tools need schema repair or are required, or images are present
-    JsonSchema json_schema;
-    bool json_constrained = false;
-    if (!response_format_raw.empty()) {
-        const char* rf_err = nullptr;
-        if (!parse_response_format(response_format_raw, &json_schema, &json_constrained, &rf_err)) {
-            send_error_json(fd, 400, rf_err, "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
-        }
+    if (r.messages_json.size() < 2 || r.messages_json[0] != '[') {
+        send_error_json(fd, 400, "'messages' must be a non-empty array", "invalid_request_error", err_buf, err_cap);
+        return false;
     }
+    if (r.max_tokens < 1) r.max_tokens = 1;
+    if (!std::isfinite(r.req_temp) || r.req_temp < 0.0f) r.req_temp = 0.0f;
+    if (!std::isfinite(r.req_top_p) || r.req_top_p <= 0.0f || r.req_top_p > 1.0f) r.req_top_p = 1.0f;
+    if (r.req_top_k < 0) r.req_top_k = 0;
+    r.req_mtp = std::clamp(r.req_mtp, 0, MTP_MAX_DRAFTS);
+    // Default reasoning budget: the server's for low effort, four times that for medium and up.
+    if (!has_max_reasoning && !(r.effort == "none" || r.effort == "minimal" || r.effort == "low")) {
+        r.max_reasoning_tokens = static_cast<uint32_t>(std::min<uint64_t>(4ULL * r.max_reasoning_tokens, INT32_MAX));
+    }
+
+    r.effective_tools_json = (r.tool_choice == ToolChoiceMode::None) ? std::string_view{} : tools_json;
     if (!forced_tool_name.empty()) {
-        if (!filter_tools_by_name(tools_json, forced_tool_name, nullptr)) {
-            send_error_json(fd, 400, "Requested 'tool_choice' function not found in 'tools'", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
+        if (!filter_tools_by_name(tools_json, forced_tool_name, &r.filtered_tools)) {
+            send_error_json(fd, 400, "Requested 'tool_choice' function not found in 'tools'", "invalid_request_error", err_buf, err_cap);
+            return false;
         }
-    }
-    const std::string_view effective_tools_json = (tool_choice == ToolChoiceMode::None) ? std::string_view{} : tools_json;
-    const bool has_tools = json_array_has_items(effective_tools_json);
-    const bool allow_tool_calls = (tool_choice != ToolChoiceMode::None);
-    const bool has_images_hint = contains_ignore_case(messages_json, "image_url") ||
-                                 contains_ignore_case(messages_json, "\"image\"") ||
-                                 contains_ignore_case(messages_json, "\"input_image\"");
-    if (json_constrained || has_images_hint || !forced_tool_name.empty() || (has_tools && (config.constrain_tool_calls || tool_choice == ToolChoiceMode::Required))) {
-        EngineLock engine_lock;
-        handle_chat_completions(fd, body, engine, tokenizer, config, shared_buffers, prng_state);
-        return;
+        r.effective_tools_json = r.filtered_tools;
+        r.forced_tool = true;
     }
 
-    if (messages_json.size() < 2 || messages_json[0] != '[') {
-        send_error_json(fd, 400, "'messages' must be a non-empty array", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-        return;
+    std::string schema_err;
+    bool ok = parse_response_format(response_format_raw, &r.json_schema, &r.json_constrained, &schema_err);
+    r.has_tools = json_array_has_items(r.effective_tools_json);
+    r.require_tool_call = (r.tool_choice == ToolChoiceMode::Required && r.has_tools && !r.json_constrained);
+    r.allow_tool_calls = (r.tool_choice != ToolChoiceMode::None);
+    if (ok && !r.json_constrained && r.has_tools && (config.constrain_tool_calls || r.require_tool_call)) {
+        r.tool_schemas_built = r.tool_schemas.build(r.effective_tools_json, &schema_err);
+        ok = schema_err.empty();
     }
-    if (max_tokens < 1) max_tokens = 1;
-    if (!std::isfinite(req_temp) || req_temp < 0.0f) req_temp = 0.0f;
-    if (!std::isfinite(req_top_p) || req_top_p <= 0.0f || req_top_p > 1.0f) req_top_p = 1.0f;
-    if (req_top_k < 0) req_top_k = 0;
-    req_mtp = std::clamp(req_mtp, 0, MTP_MAX_DRAFTS);
+    if (!ok) {
+        send_error_json(fd, 400, schema_err, "invalid_request_error", err_buf, err_cap);
+        return false;
+    }
+    collect_image_parts(r.messages_json, r.image_parts);
+    return true;
+}
 
-    std::vector<int32_t> local_prompt;
-    uint64_t local_prng = next_prng_seed(prng_state);
-    if (!has_seed) req_seed = local_prng;
+// Renders and tokenizes the request's prompt. `images` are its decoded images, if it has any.
+// Returns false once an error was sent.
+bool encode_chat_prompt(int fd, const ChatRequest& r, const Tokenizer& tokenizer, const ServerConfig& config,
+                        ServerBuffers& tok_buffers, RequestImages* images, std::vector<int32_t>& prompt,
+                        uint32_t* system_prefix_tokens, char* err_buf, size_t err_cap) {
+    const char* error = nullptr;
+    uint16_t status = 400;
     {
-        std::unique_lock<std::mutex> tlk(g_tok_mutex);
+        std::lock_guard<std::mutex> tlk(g_tok_mutex);
         const ChatEncodeResult enc = encode_chat_template_zero_alloc(
-            tokenizer, messages_json, effective_tools_json, effort, config.keep_history_thinking, enable_thinking, batched_tok_buffers, nullptr);
-        if (enc.image_error) {
-            // Image part detected (e.g. via JSON Unicode escapes bypassing has_images_hint):
-            // never fetch/decode images under g_tok_mutex; delegate to exclusive handler.
-            tlk.unlock();
-            EngineLock engine_lock;
-            handle_chat_completions(fd, body, engine, tokenizer, config, shared_buffers, prng_state);
-            return;
+            tokenizer, r.messages_json, r.effective_tools_json, r.effort, config.keep_history_thinking,
+            r.enable_thinking || r.require_tool_call, tok_buffers, images);
+        if (enc.error) {
+            error = enc.error;
+        } else if (enc.overflow) {
+            status = 413;
+            error = "Rendered prompt exceeds static buffer or max_context";
+        } else if (enc.prompt_len == 0 || enc.prompt_len >= config.context_tokens_max) {
+            error = "Prompt empty or exceeds max_context";
+        } else {
+            prompt.assign(tok_buffers.prompt_tokens, tok_buffers.prompt_tokens + enc.prompt_len);
+            *system_prefix_tokens = enc.system_prefix_tokens;
         }
-        if (enc.overflow) {
-            tlk.unlock();
-            send_error_json(fd, 413, "Rendered prompt exceeds static buffer or max_context", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
-        }
-        if (enc.prompt_len == 0 || enc.prompt_len >= config.context_tokens_max) {
-            tlk.unlock();
-            send_error_json(fd, 400, "Prompt empty or exceeds max_context", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-            return;
-        }
-        local_prompt.assign(batched_tok_buffers.prompt_tokens, batched_tok_buffers.prompt_tokens + enc.prompt_len);
     }
+    if (error) send_error_json(fd, status, error, "invalid_request_error", err_buf, err_cap);
+    return error == nullptr;
+}
+
+// Exclusive use of the engine for one generation, with what must be undone before giving it back.
+struct ExclusiveRun {
+    Engine& engine;
+    EngineLock lock;
+    float* vision = nullptr;  // image embeddings on the GPU
+
+    ExclusiveRun(Engine& e, int fd) : engine(e), lock(fd) {}
+    ExclusiveRun(const ExclusiveRun&) = delete;
+    ExclusiveRun& operator=(const ExclusiveRun&) = delete;
+    ~ExclusiveRun() { end(); }
+
+    // Call as soon as generation is over: the reply may take long to build and send.
+    void end() {
+        if (lock.exclusive) {
+            engine.constraint = {};
+            if (vision) CUDA_CHECK(cudaFree(vision));
+            vision = nullptr;
+        }
+        lock.release();
+    }
+};
+
+// Requests with images, constrained output or checked tool calls: one at a time.
+void run_chat_exclusive(
+    int fd, ChatRequest& r, Engine& engine, const Tokenizer& tokenizer, const ServerConfig& config,
+    ServerBuffers& buffers, ServerBuffers& tok_buffers, ConnSlot& slot, std::atomic<uint64_t>& prng_state) {
+    if (!r.image_parts.empty() && (!engine.model || !engine.model->mw.vision.loaded)) {
+        send_error_json(fd, 400, "Loaded checkpoint does not include vision encoder weights", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+        return;
+    }
+    RequestImages images;
+    if (!prepare_request_images(fd, r.image_parts, config, images, slot.small_buf, kSmallBufBytes)) return;
+    std::vector<int32_t> prompt;
+    uint32_t system_prefix_tokens = 0;
+    if (!encode_chat_prompt(fd, r, tokenizer, config, tok_buffers, &images, prompt, &system_prefix_tokens, slot.small_buf, kSmallBufBytes)) return;
+    const uint32_t prompt_len = static_cast<uint32_t>(prompt.size());
+    const uint32_t gen_limit = std::min<uint32_t>(static_cast<uint32_t>(r.max_tokens),
+                                                  config.context_tokens_max - prompt_len);
+
+    uint64_t local_prng = next_prng_seed(prng_state);
+    char req_id_buf[33];
+    std::memcpy(req_id_buf, "chatcmpl-", 9);
+    fill_random_hex(local_prng, req_id_buf + 9, 24);
+    const std::string_view req_id(req_id_buf, 33);
+    const int64_t created = epoch_seconds();
+
+    InklingStreamParser parser{};
+    parser.init(&tokenizer, config.raw_thinking, local_prng);
+    if (!r.enable_thinking && !r.require_tool_call) parser.section = InklingSection::Text;
+    parser.parse_tool_calls = r.allow_tool_calls;
+    local_prng = local_prng * 6364136223846793005ULL + 1;
+    if (!r.has_seed) {
+        r.req_seed = local_prng ^ clock_monotonic_ns();
+        local_prng = local_prng * 6364136223846793005ULL + 1;
+    }
+
+    ExclusiveRun run(engine, fd);
+    if (run.lock.abandoned) return;
+    engine.sample_params = {r.req_temp, r.req_top_p, r.req_top_k, r.req_seed};
+    Engine::VisionInput vision_in{};
+    if (images.count > 0) {
+        size_t total_vis_toks = 0;
+        run.vision = engine.encode_images(images.items, images.count, &total_vis_toks);
+        if (!run.vision || total_vis_toks == 0) {
+            run.end();
+            send_error_json(fd, 503, "Not enough GPU memory to encode the images; retry later or send fewer or smaller images", "server_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
+        images.release();  // the pixels are on the GPU now; let the next image request decode
+        vision_in = {run.vision, total_vis_toks};
+    }
+
+    JsonConstraintCtx json_ctx{};
+    ToolCallConstraintCtx tool_ctx{};
+    if (r.json_constrained) {
+        json_ctx.init(&tokenizer, &r.json_schema, r.enable_thinking, engine.sample_params, buffers.order_buf);
+        engine.constraint = {&JsonConstraintCtx::choose_cb, &json_ctx, buffers.logits_buf};
+        r.req_mtp = 0;
+    }
+    // Tool calls are generated freely (with speculative drafts); a call whose arguments miss
+    // its schema is regenerated from its <|content_invoke_tool_json|> token with the schema
+    // enforced (see repair_tool_call below).
+    LoopGuard loop_guard{};
+    loop_guard.enabled = config.loop_guard;
+    loop_guard.max_reasoning = r.max_reasoning_tokens;
+    loop_guard.start(buffers.gen_tokens, 0);
+    const bool check_tool_calls = r.tool_schemas_built && config.constrain_tool_calls;
+    if (r.require_tool_call && r.tool_schemas_built) {
+        tool_ctx.init(&tokenizer, &r.tool_schemas, engine.sample_params, buffers.order_buf, /*require_call=*/true);
+        engine.constraint = {&ToolCallConstraintCtx::choose_cb, &tool_ctx, buffers.logits_buf};
+        r.req_mtp = 0;
+    }
+    // Returns false if no repair was needed or possible. `reset_ctx` re-syncs the caller's
+    // token callback after the parser is rebuilt from the kept tokens.
+    auto repair_tool_call = [&](GenerateStats& stats, TokenCallbackFn cb, void* cb_ctx, auto&& reset_ctx) -> bool {
+        if (!check_tool_calls) return false;
+        const int64_t bad = find_invalid_tool_call(tokenizer, r.tool_schemas, buffers.gen_tokens,
+                                                   stats.generated_tokens, buffers.order_buf);
+        if (bad < 0) return false;
+        const uint32_t keep = static_cast<uint32_t>(bad) + 1;
+        const uint32_t len2 = prompt_len + keep;
+        if (keep >= gen_limit || len2 >= config.context_tokens_max) return false;
+        prompt.resize(prompt_len);
+        prompt.insert(prompt.end(), buffers.gen_tokens, buffers.gen_tokens + keep);
+        tool_ctx.init(&tokenizer, &r.tool_schemas, engine.sample_params, buffers.order_buf);
+        for (uint32_t i = 0; i < keep; ++i) tool_ctx.accept(buffers.gen_tokens[i]);
+        parser.init(&tokenizer, config.raw_thinking, local_prng);
+        if (!r.enable_thinking && !r.require_tool_call) parser.section = InklingSection::Text;
+        parser.parse_tool_calls = r.allow_tool_calls;
+        for (uint32_t i = 0; i < keep; ++i) (void)parser.feed(buffers.gen_tokens[i]);
+        reset_ctx();
+        engine.constraint = {&ToolCallConstraintCtx::choose_cb, &tool_ctx, buffers.logits_buf};
+        loop_guard.start(buffers.gen_tokens, keep);
+        loop_guard.max_reasoning = 0;
+        const GenerateStats s2 = engine.generate_with_hint(
+            prompt.data(), len2, system_prefix_tokens, gen_limit - keep, 0,
+            buffers.gen_tokens + keep, gen_limit - keep, cb, cb_ctx, vision_in);
+        engine.constraint = {};
+        if (loop_guard.pending != LoopGuard::None) { loop_guard.stopped = true; loop_guard.pending = LoopGuard::None; }
+        printf("[http] tool call arguments for '%.*s' missed their schema; regenerated %u tokens from token %u (%u replaced)\n",
+               static_cast<int>(tool_ctx.header_len), tool_ctx.header, s2.generated_tokens, keep, tool_ctx.replaced);
+        add_continuation_stats(stats, keep, s2);
+        return true;
+    };
+
+    // After the guard stopped generation: in reasoning, drop the repeats, close the reasoning
+    // block and let the model go on (at most twice); otherwise the generation ends as "length".
+    auto resolve_loops = [&](GenerateStats& stats, TokenCallbackFn cb, void* cb_ctx, auto&& reset_ctx) {
+        for (int round = 0; loop_guard.pending != LoopGuard::None; ++round) {
+            const LoopGuard::Act act = loop_guard.pending;
+            const uint32_t keep = loop_guard.cut;
+            printf("[http] %s: %s at token %u (period %u, reasoning %u tokens)\n",
+                   act == LoopGuard::EndThinking && round < 2 ? "closing reasoning" : "stopping",
+                   loop_guard.period > 0 ? "repetition loop" : "reasoning budget reached",
+                   keep, loop_guard.period, loop_guard.reasoning_tokens);
+            if (act != LoopGuard::EndThinking || round >= 2) { loop_guard.stopped = true; loop_guard.pending = LoopGuard::None; break; }
+            const uint32_t len2 = prompt_len + keep + 1;
+            if (keep + 1 >= gen_limit || len2 >= config.context_tokens_max) {
+                loop_guard.stopped = true; loop_guard.pending = LoopGuard::None; break;
+            }
+            buffers.gen_tokens[keep] = tokenizer.id_end_message;
+            prompt.resize(prompt_len);
+            prompt.insert(prompt.end(), buffers.gen_tokens, buffers.gen_tokens + keep + 1);
+            parser.init(&tokenizer, config.raw_thinking, local_prng);
+            if (!r.enable_thinking && !r.require_tool_call) parser.section = InklingSection::Text;
+            parser.parse_tool_calls = r.allow_tool_calls;
+            for (uint32_t i = 0; i <= keep; ++i) (void)parser.feed(buffers.gen_tokens[i]);
+            if (r.require_tool_call && r.tool_schemas_built) {
+                tool_ctx.init(&tokenizer, &r.tool_schemas, engine.sample_params, buffers.order_buf, /*require_call=*/true);
+                for (uint32_t i = 0; i <= keep; ++i) tool_ctx.accept(buffers.gen_tokens[i]);
+                engine.constraint = {&ToolCallConstraintCtx::choose_cb, &tool_ctx, buffers.logits_buf};
+            }
+            reset_ctx();
+            loop_guard.start(buffers.gen_tokens, keep + 1);
+            loop_guard.reasoning_tokens = 0;
+            loop_guard.max_reasoning = (round == 0 && r.max_reasoning_tokens > 0) ? std::max(1u, r.max_reasoning_tokens / 2) : r.max_reasoning_tokens;
+            const GenerateStats s2 = engine.generate_with_hint(
+                prompt.data(), len2, system_prefix_tokens, gen_limit - keep - 1, static_cast<uint32_t>(r.req_mtp),
+                buffers.gen_tokens + keep + 1, gen_limit - keep - 1, cb, cb_ctx, vision_in);
+            add_continuation_stats(stats, keep + 1, s2);
+        }
+    };
+
+    ChatSink base{&parser, &r.stops, &loop_guard};
+    base.fd = fd;
+    base.json_ctx = &json_ctx;
+    base.tool_ctx = &tool_ctx;
+    auto log_request = [&](const GenerateStats& st, const char* kind) {
+        const Timings t = derive_timings(st);
+        printf("[http] POST /v1/chat/completions%s prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
+               kind, st.prompt_tokens, st.cached_tokens, st.generated_tokens, r.req_temp, st.prefill_ms, st.decode_ms, t.tps, t.dl, adapter_log_tag().c_str());
+        std::fflush(stdout);
+    };
+
+    if (!r.stream) {
+        ChatSink& ctx = base;
+        GenerateStats stats = engine.generate_with_hint(
+            prompt.data(), prompt_len, system_prefix_tokens,
+            gen_limit, static_cast<uint32_t>(r.req_mtp), buffers.gen_tokens, gen_limit, ChatSink::on_token, &ctx, vision_in);
+        auto proceed = [&] { return !ctx.gone && !ctx.hit_stop && !ctx.dead_end(); };
+        auto resync = [&] { ctx.scanned_len = 0; };
+        if (proceed()) resolve_loops(stats, ChatSink::on_token, &ctx, resync);
+        if (proceed() && !loop_guard.stopped) (void)repair_tool_call(stats, ChatSink::on_token, &ctx, resync);
+        run.end();
+        if (ctx.gone) return;
+        if (ctx.dead_end()) {
+            send_error_json(fd, 500, kConstraintDeadEnd, "server_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
+        if (!ctx.hit_stop) parser.surface_lost_text();
+        log_request(stats, "");
+        send_chat_response(fd, parser, req_id, created, r.req_model, ctx.finish_reason(stats), stats,
+                           slot.response_buf, kConnResponseBytes);
+        return;
+    }
+
+    // --- STREAMING SSE ---
+    if (!send_sse_headers(fd)) return;
+    const ByteWriter frame_prefix = chat_sse_frame_prefix(slot.sse_buf, req_id, created, r.req_model);
+    if (!send_chat_sse_delta(fd, frame_prefix, DeltaKind::Role, "assistant", nullptr, nullptr)) return;
+    ChatStreamSink sctx(base, frame_prefix, config.sse_keepalive_ms);
+
+    GenerateStats stats = engine.generate_with_hint(
+        prompt.data(), prompt_len, system_prefix_tokens,
+        gen_limit, static_cast<uint32_t>(r.req_mtp), buffers.gen_tokens, gen_limit, ChatStreamSink::on_token, &sctx, vision_in);
+    // Text already streamed stays sent; the rebuilt parser resumes after it.
+    auto proceed = [&] { return !sctx.gone && !sctx.hit_stop && !sctx.dead_end(); };
+    auto resync = [&] {
+        sctx.emitted_len = std::min(sctx.emitted_len, parser.content_writer.length);
+        sctx.scanned_len = std::min(sctx.scanned_len, parser.content_writer.length);
+    };
+    if (proceed()) resolve_loops(stats, ChatStreamSink::on_token, &sctx, resync);
+    if (proceed() && !loop_guard.stopped) (void)repair_tool_call(stats, ChatStreamSink::on_token, &sctx, resync);
+    run.end();
+    if (sctx.gone) return;
+    if (sctx.dead_end()) { send_sse_error(fd, kConstraintDeadEnd); return; }
+    if (!finish_chat_stream(sctx, stats, r.include_usage)) return;
+    log_request(stats, " (stream)");
+}
+
+void run_chat_batched(
+    int fd, ChatRequest& r, const Tokenizer& tokenizer, const ServerConfig& config,
+    ServerBuffers& tok_buffers, ConnSlot& slot, std::atomic<uint64_t>& prng_state) {
+    std::vector<int32_t> local_prompt;
+    uint32_t system_prefix_tokens = 0;
+    if (!encode_chat_prompt(fd, r, tokenizer, config, tok_buffers, nullptr, local_prompt, &system_prefix_tokens, slot.small_buf, kSmallBufBytes)) return;
+    uint64_t local_prng = next_prng_seed(prng_state);
+    if (!r.has_seed) r.req_seed = local_prng;
 
     const uint32_t gen_limit = std::min<uint32_t>(
-        static_cast<uint32_t>(max_tokens),
+        static_cast<uint32_t>(r.max_tokens),
         std::min<uint32_t>(static_cast<uint32_t>(kConnGenTokensMax),
                            config.context_tokens_max - static_cast<uint32_t>(local_prompt.size())));
 
@@ -4087,32 +3935,25 @@ void handle_chat_completions_batched(
     const int64_t created = epoch_seconds();
 
     InklingStreamParser parser{};
-    parser.init_with_bufs(&tokenizer, config.raw_thinking,
-                          slot.content_buf, kConnContentBytes,
-                          slot.reasoning_buf, kConnReasoningBytes,
-                          slot.tool_raw_buf, kToolRawBytes,
-                          slot.tool_store_buf, kToolStoreBytes, local_prng);
-    if (!enable_thinking) parser.section = InklingSection::Text;
-    parser.parse_tool_calls = allow_tool_calls;
+    parser.init(&tokenizer, config.raw_thinking, local_prng);
+    if (!r.enable_thinking) parser.section = InklingSection::Text;
+    parser.parse_tool_calls = r.allow_tool_calls;
 
-    if (!has_max_reasoning && !(effort == "none" || effort == "minimal" || effort == "low")) {
-        max_reasoning_tokens = static_cast<uint32_t>(std::min<uint64_t>(4ULL * max_reasoning_tokens, INT32_MAX));
-    }
     LoopGuard loop_guard{};
     loop_guard.enabled = config.loop_guard;
-    loop_guard.max_reasoning = max_reasoning_tokens;
+    loop_guard.max_reasoning = r.max_reasoning_tokens;
     loop_guard.start(slot.gen_tokens, 0);
 
-    const SampleParams sp{req_temp, req_top_p, req_top_k, req_seed};
+    const SampleParams sp{r.req_temp, r.req_top_p, r.req_top_k, r.req_seed};
     const size_t orig_prompt_len = local_prompt.size();
 
     // Matches handle_chat_completions::resolve_loops(): on LoopGuard::EndThinking, trim repeated
     // reasoning tokens, append <|end_message|>, and run a continuation batched pass so the model
     // emits its final answer (at most twice).
-    auto resolve_loops_batched = [&](GenerateStats& stats, bool& ring_overflowed, const bool* conn_ok_ptr,
+    auto resolve_loops_batched = [&](GenerateStats& stats, bool& ring_overflowed, const bool* gone,
                                      TokenCallbackFn cb, void* cb_ctx, auto&& reset_ctx) {
         for (int round = 0; loop_guard.pending != LoopGuard::None; ++round) {
-            if (g_stop_requested.load(std::memory_order_acquire) || (conn_ok_ptr && !*conn_ok_ptr)) break;
+            if (g_stop_requested.load(std::memory_order_acquire) || *gone) break;
             const LoopGuard::Act act = loop_guard.pending;
             const uint32_t keep = loop_guard.cut;
             printf("[http] %s: %s at token %u (period %u, reasoning %u tokens)\n",
@@ -4133,44 +3974,459 @@ void handle_chat_completions_batched(
             slot.gen_tokens[keep] = tokenizer.id_end_message;
             local_prompt.resize(orig_prompt_len);
             local_prompt.insert(local_prompt.end(), slot.gen_tokens, slot.gen_tokens + keep + 1);
-            parser.init_with_bufs(&tokenizer, config.raw_thinking,
-                                  slot.content_buf, kConnContentBytes,
-                                  slot.reasoning_buf, kConnReasoningBytes,
-                                  slot.tool_raw_buf, kToolRawBytes,
-                                  slot.tool_store_buf, kToolStoreBytes, local_prng);
-            if (!enable_thinking) parser.section = InklingSection::Text;
-            parser.parse_tool_calls = allow_tool_calls;
+            parser.init(&tokenizer, config.raw_thinking, local_prng);
+            if (!r.enable_thinking) parser.section = InklingSection::Text;
+            parser.parse_tool_calls = r.allow_tool_calls;
             for (uint32_t i = 0; i <= keep; ++i) (void)parser.feed(slot.gen_tokens[i]);
             reset_ctx();
             loop_guard.start(slot.gen_tokens, keep + 1);
             loop_guard.reasoning_tokens = 0;
-            loop_guard.max_reasoning = (round == 0 && max_reasoning_tokens > 0) ? max_reasoning_tokens / 2 : max_reasoning_tokens;
+            loop_guard.max_reasoning = (round == 0 && r.max_reasoning_tokens > 0) ? std::max(1u, r.max_reasoning_tokens / 2) : r.max_reasoning_tokens;
             bool ovf2 = false;
             const GenerateStats s2 = g_scheduler.run_batched(
-                fd, local_prompt.data(), local_prompt.size(), gen_limit - keep - 1, static_cast<uint32_t>(req_mtp),
-                sp, slot.gen_tokens + keep + 1, gen_limit - keep - 1, cb, cb_ctx, &ovf2);
+                fd, local_prompt.data(), local_prompt.size(), gen_limit - keep - 1, static_cast<uint32_t>(r.req_mtp),
+                sp, slot.gen_tokens + keep + 1, gen_limit - keep - 1, cb, cb_ctx, &ovf2, system_prefix_tokens);
             if (ovf2) {
                 ring_overflowed = true;
                 break;
             }
-            stats.generated_tokens = keep + 1 + s2.generated_tokens;
-            stats.last_token_id = s2.last_token_id;
-            stats.decode_ms += s2.prefill_ms + s2.decode_ms;
+            add_continuation_stats(stats, keep + 1, s2);
         }
     };
 
+    ChatSink base{&parser, &r.stops, &loop_guard};
+    auto log_request = [&](const GenerateStats& st, const char* kind) {
+        const Timings t = derive_timings(st);
+        printf("[http] POST /v1/chat/completions (%s) prompt=%u (cached=%u) gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
+               kind, st.prompt_tokens, st.cached_tokens, st.generated_tokens, r.req_temp, st.prefill_ms, st.decode_ms, t.tps, t.dl, adapter_log_tag().c_str());
+        std::fflush(stdout);
+    };
+    bool ring_overflowed = false;
+
+    if (!r.stream) {
+        ChatSink& ctx = base;  // run_batched watches the connection
+        GenerateStats stats = g_scheduler.run_batched(
+            fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(r.req_mtp),
+            sp, slot.gen_tokens, gen_limit, ChatSink::on_token, &ctx, &ring_overflowed, system_prefix_tokens);
+        if (!ring_overflowed && !ctx.gone && !ctx.hit_stop) {
+            resolve_loops_batched(stats, ring_overflowed, &ctx.gone, ChatSink::on_token, &ctx, [&] { ctx.scanned_len = 0; });
+        }
+        if (request_abandoned(fd)) return;
+        if (ring_overflowed || stats.generated_tokens == 0) {
+            const char* msg = ring_overflowed ? "Output token ring overflow" : "The request could not be scheduled";
+            send_error_json(fd, 500, msg, "server_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
+        if (!ctx.hit_stop) parser.surface_lost_text();
+        log_request(stats, "batched");
+        send_chat_response(fd, parser, req_id, created, r.req_model, ctx.finish_reason(stats), stats,
+                           slot.response_buf, kConnResponseBytes);
+        return;
+    }
+
+    // --- STREAMING SSE ---
+    if (!send_sse_headers(fd)) return;
+    const ByteWriter frame_prefix = chat_sse_frame_prefix(slot.sse_buf, req_id, created, r.req_model);
+    if (!send_chat_sse_delta(fd, frame_prefix, DeltaKind::Role, "assistant", nullptr, nullptr)) return;
+    base.fd = fd;
+    ChatStreamSink sctx(base, frame_prefix, config.sse_keepalive_ms);
+
+    GenerateStats stats = g_scheduler.run_batched(
+        fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(r.req_mtp),
+        sp, slot.gen_tokens, gen_limit, ChatStreamSink::on_token, &sctx, &ring_overflowed, system_prefix_tokens);
+    if (!ring_overflowed && !sctx.gone && !sctx.hit_stop) {
+        auto resync = [&] {
+            sctx.emitted_len = std::min(sctx.emitted_len, parser.content_writer.length);
+            sctx.scanned_len = std::min(sctx.scanned_len, parser.content_writer.length);
+        };
+        resolve_loops_batched(stats, ring_overflowed, &sctx.gone, ChatStreamSink::on_token, &sctx, resync);
+    }
+    if (sctx.gone) return;
+    if (ring_overflowed || stats.generated_tokens == 0) {
+        send_sse_error(fd, ring_overflowed ? "Client reads too slowly; output was cut off" : "The request could not be scheduled");
+        return;
+    }
+    if (!finish_chat_stream(sctx, stats, r.include_usage)) return;
+    log_request(stats, "batched, stream");
+}
+
+void handle_chat_completions(
+    int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
+    const ServerConfig& config, ServerBuffers& buffers, ServerBuffers& tok_buffers,
+    ConnSlot& slot, std::atomic<uint64_t>& prng_state) {
+    ChatRequest r;
+    if (!parse_chat_request(fd, body, config, r, slot.small_buf, kSmallBufBytes)) return;
+    const bool exclusive = !g_scheduler.enabled || r.json_constrained || !r.image_parts.empty() || r.forced_tool ||
+                           (r.has_tools && (config.constrain_tool_calls || r.tool_choice == ToolChoiceMode::Required));
+    if (exclusive) {
+        run_chat_exclusive(fd, r, engine, tokenizer, config, buffers, tok_buffers, slot, prng_state);
+    } else {
+        run_chat_batched(fd, r, tokenizer, config, tok_buffers, slot, prng_state);
+    }
+}
+
+void handle_text_completions(
+    int fd, std::string_view body, Engine& engine, const Tokenizer& tokenizer,
+    const ServerConfig& config, ServerBuffers& tok_buffers, ConnSlot& slot, std::atomic<uint64_t>& prng_state) {
+    size_t pos = 0;
+    skip_ws(body, pos);
+    if (pos >= body.size() || body[pos] != '{') {
+        send_error_json(fd, 400, "Invalid JSON body", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+        return;
+    }
+    ++pos;
+
+    std::string_view prompt;
+    std::unique_ptr<char[]> prompt_text;
+    std::vector<int32_t> prompt_tokens;
+    bool has_token_prompt = false;
+    const int32_t output_cap = static_cast<int32_t>(std::min(config.max_output_tokens, config.context_tokens_max));
+    int32_t max_tokens = output_cap;
+    float req_temp = config.default_temperature;
+    float req_top_p = config.default_top_p;
+    int32_t req_top_k = config.default_top_k;
+    bool has_seed = false;
+    uint64_t req_seed = 0;
+    bool stream = false;
+    bool echo = false;
+    int32_t req_logprobs = 0;
+    bool return_tokens_as_token_ids = false;
+    struct LogitBiasEntry { int32_t token_id; float bias; };
+    std::vector<LogitBiasEntry> logit_biases;
+    int32_t req_mtp = static_cast<int32_t>(config.default_mtp);
+    char req_model_buf[128], key_buf[128];
+    std::string_view req_model = config.model_name;
+    const char* field_error = nullptr;
+    StopList stops{};
+
+    while (pos < body.size()) {
+        skip_ws(body, pos);
+        if (pos < body.size() && body[pos] == '}') break;
+        std::string_view k;
+        if (!parse_json_string(body, pos, key_buf, sizeof(key_buf), &k)) break;
+        skip_ws(body, pos);
+        if (pos >= body.size() || body[pos] != ':') break;
+        ++pos;
+        skip_ws(body, pos);
+
+        int64_t iv = 0;
+        double dv = 0.0;
+        bool bv = false;
+        if (k == "prompt") {
+            if (pos < body.size() && body[pos] == '"') {
+                const size_t start = pos; skip_json_value(body, pos);
+                const std::string_view raw = body.substr(start, pos - start);
+                prompt_text.reset(new char[raw.size() + 1]);
+                size_t p = 0;
+                if (!parse_json_text(raw, p, prompt_text.get(), raw.size() + 1, &prompt)) {
+                    send_error_json(fd, 400, "'prompt' is not a valid JSON string", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+                    return;
+                }
+            } else if (pos < body.size() && body[pos] == '[') {
+                ++pos;
+                has_token_prompt = true;
+                prompt_tokens.clear();
+                while (pos < body.size()) {
+                    skip_ws(body, pos);
+                    if (pos >= body.size()) break;
+                    if (body[pos] == ']') { ++pos; break; }
+                    int64_t tid = 0;
+                    if (parse_json_i64_opt(body, pos, &tid) && tid >= 0 && tid < VOCAB_UNPADDED) {
+                        if (prompt_tokens.size() < kPromptTokensMax) {
+                            prompt_tokens.push_back(static_cast<int32_t>(tid));
+                        } else {
+                            field_error = "Prompt exceeds max_context";
+                        }
+                    }
+                    skip_ws(body, pos);
+                    if (pos < body.size() && body[pos] == ',') ++pos;
+                }
+            } else {
+                skip_json_value(body, pos);
+            }
+        } else if (k == "model") {
+            std::string_view ms;
+            if (parse_json_string(body, pos, req_model_buf, sizeof(req_model_buf), &ms)) req_model = ms;
+            else skip_json_value(body, pos);
+        } else if (k == "max_tokens") {
+            if (parse_json_i64_opt(body, pos, &iv)) max_tokens = clamp_i64_to_i32(iv, 1, output_cap);
+        } else if (k == "temperature") {
+            if (parse_json_f64_opt(body, pos, &dv)) req_temp = static_cast<float>(dv);
+        } else if (k == "top_p") {
+            if (parse_json_f64_opt(body, pos, &dv)) req_top_p = static_cast<float>(dv);
+        } else if (k == "top_k") {
+            if (parse_json_i64_opt(body, pos, &iv)) req_top_k = clamp_i64_to_i32(iv, 0, VOCAB_UNPADDED);
+        } else if (k == "seed") {
+            if (parse_json_i64_opt(body, pos, &iv)) { req_seed = static_cast<uint64_t>(iv); has_seed = true; }
+        } else if (k == "stream") {
+            stream = parse_json_bool(body, pos);
+        } else if (k == "echo") {
+            echo = parse_json_bool(body, pos);
+        } else if (k == "logprobs") {
+            if (pos < body.size() && (body[pos] == 't' || body[pos] == 'f')) {
+                if (parse_json_bool_opt(body, pos, &bv)) req_logprobs = bv ? 1 : 0;
+            } else if (parse_json_i64_opt(body, pos, &iv)) {
+                req_logprobs = clamp_i64_to_i32(iv, 0, 64);
+            }
+        } else if (k == "return_tokens_as_token_ids") {
+            return_tokens_as_token_ids = parse_json_bool(body, pos);
+        } else if (k == "logit_bias") {
+            if (pos < body.size() && body[pos] == '{') {
+                ++pos;
+                char bk_buf[32];
+                while (pos < body.size()) {
+                    skip_ws(body, pos);
+                    if (pos >= body.size()) break;
+                    if (body[pos] == '}') { ++pos; break; }
+                    std::string_view bk;
+                    if (!parse_json_string(body, pos, bk_buf, sizeof(bk_buf), &bk)) {
+                        send_error_json(fd, 400, "'logit_bias' keys must be token IDs", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+                        return;
+                    }
+                    skip_ws(body, pos);
+                    if (pos < body.size() && body[pos] == ':') ++pos;
+                    double bval = 0.0;
+                    if (parse_json_f64_opt(body, pos, &bval)) {
+                        char tid_z[32];
+                        if (!bk.empty() && bk.size() < sizeof(tid_z)) {
+                            std::memcpy(tid_z, bk.data(), bk.size());
+                            tid_z[bk.size()] = '\0';
+                            char* endp = nullptr;
+                            long long tid = std::strtoll(tid_z, &endp, 10);
+                            if (endp == tid_z + bk.size() && tid >= 0 && tid < VOCAB_UNPADDED) {
+                                logit_biases.push_back({static_cast<int32_t>(tid), static_cast<float>(bval)});
+                            }
+                        }
+                    }
+                    skip_ws(body, pos);
+                    if (pos < body.size() && body[pos] == ',') ++pos;
+                }
+            } else {
+                skip_json_value(body, pos);
+            }
+        } else if (k == "mtp") {
+            if (parse_json_i64_opt(body, pos, &iv)) req_mtp = clamp_i64_to_i32(iv, 0, MTP_MAX_DRAFTS);
+        } else if (k == "stop") {
+            if (!parse_stop_field(body, pos, stops)) field_error = kStopFieldError;
+        } else {
+            const size_t start = pos; skip_json_value(body, pos);
+            const char* unsupported = unsupported_choice_field(k, body.substr(start, pos - start), /*chat=*/false);
+            if (unsupported) field_error = unsupported;
+        }
+        skip_ws(body, pos);
+        if (pos < body.size() && body[pos] == ',') ++pos;
+    }
+
+    if (field_error) {
+        send_error_json(fd, 400, field_error, "invalid_request_error", slot.small_buf, kSmallBufBytes);
+        return;
+    }
+
+    if (!has_token_prompt && !prompt.empty()) {
+        std::lock_guard<std::mutex> tlk(g_tok_mutex);
+        const size_t n = tokenizer.encode_into(prompt, true, tok_buffers.tok_scratch, tok_buffers.prompt_tokens, kPromptTokensMax);
+        prompt_tokens.assign(tok_buffers.prompt_tokens, tok_buffers.prompt_tokens + n);
+    }
+    const size_t prompt_len = prompt_tokens.size();
+    if (prompt_len == 0) {
+        send_error_json(fd, 400, "'prompt' must be a non-empty string or token ID array", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+        return;
+    }
+    if (prompt_len >= config.context_tokens_max) {
+        send_error_json(fd, 400, "Prompt exceeds max_context", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+        return;
+    }
+    if (max_tokens < 1) max_tokens = 1;
+    if (!std::isfinite(req_temp) || req_temp < 0.0f) req_temp = 0.0f;
+    if (!std::isfinite(req_top_p) || req_top_p <= 0.0f || req_top_p > 1.0f) req_top_p = 1.0f;
+    if (req_top_k < 0) req_top_k = 0;
+    req_mtp = std::clamp(req_mtp, 0, MTP_MAX_DRAFTS);
+    const uint32_t gen_limit = std::min<uint32_t>(static_cast<uint32_t>(max_tokens),
+                                                  config.context_tokens_max - static_cast<uint32_t>(prompt_len));
+
+    uint64_t local_prng = next_prng_seed(prng_state);
+    char req_id_buf[29];
+    std::memcpy(req_id_buf, "cmpl-", 5);
+    fill_random_hex(local_prng, req_id_buf + 5, 24);
+    const std::string_view req_id(req_id_buf, 29);
+    const int64_t created = epoch_seconds();
+
+    InklingStreamParser parser{};
+    parser.init(&tokenizer, true, local_prng);
+    if (!has_seed) {
+        req_seed = local_prng ^ clock_monotonic_ns();
+        local_prng = local_prng * 6364136223846793005ULL + 1;
+    }
+
+    if (req_logprobs > 0 || !logit_biases.empty()) {
+        if (stream || gen_limit != 1) {
+            send_error_json(fd, 400, "'logprobs' and 'logit_bias' are only supported with max_tokens=1 and stream=false",
+                            "invalid_request_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
+        std::vector<float> logits_row(VOCAB_UNPADDED);
+        float* logits = logits_row.data();
+        EngineLock engine_lock(fd);
+        if (engine_lock.abandoned) return;
+        engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
+        const GenerateStats stats = engine.generate_with_hint(
+            prompt_tokens.data(), prompt_len, 0, 1, 0, nullptr, 0, nullptr, nullptr, VisionInput{}, logits);
+        engine_lock.release();
+        for (const LogitBiasEntry& lb : logit_biases) logits[lb.token_id] += lb.bias;
+        const double inv_t = (req_temp >= 1e-4f) ? (1.0 / static_cast<double>(req_temp)) : 1.0;
+        double max_l = -1e300;
+        for (int v = 0; v < VOCAB_UNPADDED; ++v) {
+            const double lv = static_cast<double>(logits[v]) * inv_t;
+            if (lv > max_l) max_l = lv;
+        }
+        double sum_exp = 0.0;
+        for (int v = 0; v < VOCAB_UNPADDED; ++v) {
+            sum_exp += std::exp(static_cast<double>(logits[v]) * inv_t - max_l);
+        }
+        const double lse = max_l + std::log(sum_exp);
+
+        const int k_top = std::clamp(req_logprobs > 0 ? req_logprobs : 1, 1, 64);
+        int32_t top_ids[64];
+        double top_vals[64];
+        for (int i = 0; i < k_top; ++i) { top_ids[i] = 0; top_vals[i] = -1e300; }
+        for (int v = 0; v < VOCAB_UNPADDED; ++v) {
+            const double lv = static_cast<double>(logits[v]) * inv_t;
+            if (lv > top_vals[k_top - 1]) {
+                int j = k_top - 1;
+                while (j > 0 && lv > top_vals[j - 1]) {
+                    top_vals[j] = top_vals[j - 1];
+                    top_ids[j] = top_ids[j - 1];
+                    --j;
+                }
+                top_vals[j] = lv;
+                top_ids[j] = v;
+            }
+        }
+        int32_t chosen_tid = top_ids[0];
+        if (req_temp >= 1e-4f) {
+            uint64_t rng = req_seed ? req_seed : 0x9e3779b97f4a7c15ULL;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            const double u = static_cast<double>(rng >> 11) * (1.0 / 9007199254740992.0);
+            const int32_t V = VOCAB_UNPADDED;
+            const int32_t k_lim = (req_top_k > 0 && req_top_k < V) ? req_top_k : V;
+            if (k_lim == V && req_top_p >= 1.0f) {
+                double r = u * sum_exp;
+                chosen_tid = V - 1;
+                for (int32_t v = 0; v < V; ++v) {
+                    r -= std::exp(static_cast<double>(logits[v]) * inv_t - max_l);
+                    if (r <= 0.0) { chosen_tid = v; break; }
+                }
+            } else {
+                std::vector<int32_t> order_ids(VOCAB_UNPADDED);
+                int32_t* order = order_ids.data();
+                auto by_logit = [logits](int32_t a, int32_t b) { return logits[a] > logits[b]; };
+                std::iota(order, order + V, 0);
+                const int32_t k_scan = (req_top_p < 1.0f) ? std::min<int32_t>(k_lim, 2048) : k_lim;
+                if (k_scan < V) std::nth_element(order, order + k_scan, order + V, by_logit);
+                if (req_top_p < 1.0f) std::sort(order, order + k_scan, by_logit);
+                double z = 0.0;
+                for (int32_t i = 0; i < k_scan; ++i) {
+                    z += std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l);
+                }
+                int32_t keep = k_scan;
+                if (req_top_p < 1.0f && z > 0.0) {
+                    double cum = 0.0;
+                    for (int32_t i = 0; i < k_scan; ++i) {
+                        cum += std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l) / z;
+                        if (cum >= static_cast<double>(req_top_p)) { keep = i + 1; break; }
+                    }
+                }
+                double zk = 0.0;
+                for (int32_t i = 0; i < keep; ++i) {
+                    zk += std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l);
+                }
+                double r = u * zk;
+                chosen_tid = order[keep - 1];
+                for (int32_t i = 0; i < keep; ++i) {
+                    r -= std::exp(static_cast<double>(logits[order[i]]) * inv_t - max_l);
+                    if (r <= 0.0) { chosen_tid = order[i]; break; }
+                }
+            }
+        }
+        const double chosen_lp = static_cast<double>(logits[chosen_tid]) * inv_t - lse;
+        GrowBuffer text;
+        if (echo) (void)append_utf8_clean(text, prompt);
+        (void)append_utf8_clean(text, tokenizer.decode_token_bytes(chosen_tid, false));
+
+        auto format_tok_key = [&](int32_t tid, char* buf, size_t cap) -> std::string_view {
+            if (return_tokens_as_token_ids) {
+                int n = std::snprintf(buf, cap, "token_id:%d", tid);
+                return (n > 0 && static_cast<size_t>(n) < cap) ? std::string_view(buf, static_cast<size_t>(n)) : std::string_view{};
+            }
+            const std::string_view piece = tokenizer.decode_token_bytes(tid, false);
+            if (is_valid_utf8(piece)) return piece;
+            // Part of a character: spelled "bytes:\\xe2" like OpenAI does, so keys stay distinct.
+            static constexpr char kHex[] = "0123456789abcdef";
+            ByteWriter kw(buf, cap);
+            bool fits = kw.try_append_slice("bytes:");
+            for (const char ch : piece) {
+                const uint8_t b = static_cast<uint8_t>(ch);
+                const char esc[4] = {'\\', 'x', kHex[b >> 4], kHex[b & 15]};
+                fits = fits && kw.try_append_slice(std::string_view(esc, 4));
+            }
+            return kw.slice();
+        };
+
+        ReplyBuffer reply(slot.response_buf, kConnResponseBytes, 6 * text.length + 1024 * 1024);
+        ByteWriter bw(reply.ptr, reply.cap);
+        bool ok = true;
+        ok = ok && bw.try_append_slice("{\"id\":");
+        ok = ok && bw.try_append_json_escaped(req_id);
+        ok = ok && bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
+        ok = ok && bw.try_append_json_escaped(req_model);
+        ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":");
+        ok = ok && bw.try_append_json_escaped(text.slice());
+        if (req_logprobs > 0) {
+            char tk_buf[1024];
+            const size_t tok_off = echo ? prompt.size() : 0;
+            ok = ok && bw.try_append_fmt(",\"logprobs\":{\"text_offset\":[%zu],\"token_logprobs\":[%.10f],\"tokens\":[",
+                                         tok_off, chosen_lp);
+            ok = ok && bw.try_append_json_escaped(format_tok_key(chosen_tid, tk_buf, sizeof(tk_buf)));
+            ok = ok && bw.try_append_slice("],\"top_logprobs\":[{");
+            for (int i = 0; i < k_top && ok; ++i) {
+                if (i > 0) ok = ok && bw.try_append_byte(',');
+                ok = ok && bw.try_append_json_escaped(format_tok_key(top_ids[i], tk_buf, sizeof(tk_buf)));
+                ok = ok && bw.try_append_fmt(":%.10f", top_vals[i] - lse);
+            }
+            ok = ok && bw.try_append_slice("}]}");
+        } else {
+            ok = ok && bw.try_append_slice(",\"logprobs\":null");
+        }
+        ok = ok && bw.try_append_slice(",\"finish_reason\":");
+        ok = ok && bw.try_append_json_escaped((chosen_tid == EOS_TOKEN) ? "stop" : "length");
+        ok = ok && bw.try_append_fmt(
+            "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":1,\"total_tokens\":%u},"
+            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":0.00,\"tokens_per_second\":0.00}}",
+            stats.prompt_tokens, stats.prompt_tokens + 1u, stats.prefill_ms);
+        if (!ok) {
+            send_error_json(fd, 500, "Response exceeded available memory", "server_error", slot.small_buf, kSmallBufBytes);
+            return;
+        }
+        printf("[http] POST /v1/completions (logprobs=%d, bias=%zu) prompt=%u (cached=%u) prefill=%.1fms%s\n",
+               req_logprobs, logit_biases.size(), stats.prompt_tokens, stats.cached_tokens, stats.prefill_ms, adapter_log_tag().c_str());
+        std::fflush(stdout);
+        send_json_response(fd, 200, bw.slice());
+        return;
+    }
+
     if (!stream) {
-        struct NonStreamCtx {
+        struct CmplCtx {
             InklingStreamParser* parser;
             const StopList* stops;
-            LoopGuard* guard;
+            int fd;
             size_t scanned_len = 0;
             bool hit_stop = false;
+            bool gone = false;
             static bool on_token(void* p, int32_t tid) {
-                if (g_stop_requested.load(std::memory_order_acquire)) return false;
-                auto* self = static_cast<NonStreamCtx*>(p);
+                auto* self = static_cast<CmplCtx*>(p);
+                if (request_abandoned(self->fd)) { self->gone = true; return false; }
+                if (tid == self->parser->tokenizer->id_eos) return false;
                 (void)self->parser->feed(tid);
-                if (self->guard->observe(self->parser->section) != LoopGuard::None) return false;
                 if (self->stops->count > 0) {
                     const std::string_view full = self->parser->content_writer.slice();
                     const size_t overlap = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
@@ -4185,117 +4441,107 @@ void handle_chat_completions_batched(
                 }
                 return true;
             }
-        } ctx{&parser, &stops, &loop_guard};
+        } cctx{&parser, &stops, fd};
 
-        bool ring_overflowed = false;
-        GenerateStats stats = g_scheduler.run_batched(
-            fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
-            sp, slot.gen_tokens, gen_limit, NonStreamCtx::on_token, &ctx, &ring_overflowed);
-        if (ring_overflowed) {
-            send_error_json(fd, 500, "Output token ring overflow (client too slow)", "server_error", slot.small_buf, kSmallBufBytes);
-            return;
-        }
-        if (g_stop_requested.load(std::memory_order_acquire)) return;
-        if (!ctx.hit_stop) {
-            resolve_loops_batched(stats, ring_overflowed, nullptr, NonStreamCtx::on_token, &ctx, [&] { ctx.scanned_len = 0; });
-            if (ring_overflowed) {
-                send_error_json(fd, 500, "Output token ring overflow (client too slow)", "server_error", slot.small_buf, kSmallBufBytes);
-                return;
-            }
-            if (g_stop_requested.load(std::memory_order_acquire)) return;
-        }
-
+        EngineLock engine_lock(fd);
+        if (engine_lock.abandoned) return;
+        engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
+        const GenerateStats stats = engine.generate(
+            prompt_tokens.data(), prompt_len, gen_limit, static_cast<uint32_t>(req_mtp), nullptr, 0, CmplCtx::on_token, &cctx);
+        engine_lock.release();
+        if (cctx.gone) return;
         const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
-        const char* finish_reason = (parser.tool_call_count > 0) ? "tool_calls"
-                                  : loop_guard.stopped           ? "length"
-                                  : (ctx.hit_stop || hit_eos)    ? "stop" : "length";
         const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
         const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
-        const double acc_pct = (stats.total_drafts > 0) ? (100.0 * static_cast<double>(stats.total_accepted) / stats.total_drafts) : 0.0;
-        const double dl = (stats.spec_steps > 0) ? (dec_toks / stats.spec_steps) : 1.0;
 
-        ByteWriter bw(slot.response_buf, kConnResponseBytes);
+        GrowBuffer text;
+        if (echo) (void)append_utf8_clean(text, prompt);
+        (void)text.try_append_slice(parser.content_writer.slice());
+        ReplyBuffer reply(slot.response_buf, kConnResponseBytes, 6 * text.length + 8192);
+        ByteWriter bw(reply.ptr, reply.cap);
         bool ok = true;
         ok = ok && bw.try_append_slice("{\"id\":");
         ok = ok && bw.try_append_json_escaped(req_id);
-        ok = ok && bw.try_append_fmt(",\"object\":\"chat.completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
+        ok = ok && bw.try_append_fmt(",\"object\":\"text_completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
         ok = ok && bw.try_append_json_escaped(req_model);
-        ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        if (parser.content_writer.length > 0 || parser.tool_call_count == 0) {
-            ok = ok && bw.try_append_json_escaped(parser.content_writer.slice());
-        } else {
-            ok = ok && bw.try_append_slice("null");
-        }
-        if (parser.reasoning_writer.length > 0) {
-            ok = ok && bw.try_append_slice(",\"reasoning_content\":");
-            ok = ok && bw.try_append_json_escaped(parser.reasoning_writer.slice());
-        }
-        if (parser.tool_call_count > 0) {
-            ok = ok && bw.try_append_slice(",\"tool_calls\":[");
-            for (size_t ti = 0; ti < parser.tool_call_count && ok; ++ti) {
-                if (ti > 0) ok = ok && bw.try_append_byte(',');
-                const ToolCallRecord& tc = parser.tool_calls[ti];
-                std::string_view tname(parser.tool_store_writer.buffer + tc.name_offset, tc.name_len);
-                std::string_view targs(parser.tool_store_writer.buffer + tc.args_offset, tc.args_len);
-                ok = ok && bw.try_append_slice("{\"id\":\"call_");
-                ok = ok && bw.try_append_slice(std::string_view(tc.id_hex, sizeof(tc.id_hex)));
-                ok = ok && bw.try_append_slice("\",\"type\":\"function\",\"function\":{\"name\":");
-                ok = ok && bw.try_append_json_escaped(tname);
-                ok = ok && bw.try_append_slice(",\"arguments\":");
-                ok = ok && bw.try_append_json_escaped(targs);
-                ok = ok && bw.try_append_slice("}}");
-            }
-            ok = ok && bw.try_append_byte(']');
-        }
-        ok = ok && bw.try_append_slice("},\"finish_reason\":");
-        ok = ok && bw.try_append_json_escaped(finish_reason);
+        ok = ok && bw.try_append_slice(",\"choices\":[{\"index\":0,\"text\":");
+        ok = ok && bw.try_append_json_escaped(text.slice());
+        ok = ok && bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":");
+        ok = ok && bw.try_append_json_escaped((cctx.hit_stop || hit_eos) ? "stop" : "length");
         ok = ok && bw.try_append_fmt(
-            "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u,\"prompt_tokens_details\":{\"cached_tokens\":%u}},"
-            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f,\"cached_tokens\":%u,\"spec_acc_pct\":%.1f,\"spec_dl\":%.2f}}",
-            stats.prompt_tokens, stats.generated_tokens, stats.prompt_tokens + stats.generated_tokens, stats.cached_tokens,
-            stats.prefill_ms, stats.decode_ms, tps, stats.cached_tokens, acc_pct, dl);
+            "}],\"usage\":{\"prompt_tokens\":%u,\"completion_tokens\":%u,\"total_tokens\":%u},"
+            "\"timings\":{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"tokens_per_second\":%.2f}}",
+            stats.prompt_tokens, stats.generated_tokens, stats.prompt_tokens + stats.generated_tokens,
+            stats.prefill_ms, stats.decode_ms, tps);
         if (!ok) {
-            send_error_json(fd, 500, "Response exceeded buffer", "server_error", slot.small_buf, kSmallBufBytes);
+            send_error_json(fd, 500, "Response exceeded available memory", "server_error", slot.small_buf, kSmallBufBytes);
             return;
         }
-        printf("[http] POST /v1/chat/completions (batched) prompt=%u gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
-               stats.prompt_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
-        std::fflush(stdout);
         send_json_response(fd, 200, bw.slice());
         return;
     }
 
-    // --- STREAMING SSE ---
+    EngineLock engine_lock(fd);
+    if (engine_lock.abandoned) return;
+    engine.sample_params = {req_temp, req_top_p, req_top_k, req_seed};
     if (!send_sse_headers(fd)) return;
-    const ByteWriter frame_prefix = chat_sse_frame_prefix(slot.sse_buf, req_id, created, req_model);
-    if (!send_chat_sse_delta(fd, frame_prefix, DeltaKind::Role, "assistant", nullptr, nullptr)) return;
+    ByteWriter frame_prefix(slot.sse_buf, kSseFrameBytes);
+    frame_prefix.append_slice("data: {\"id\":");
+    frame_prefix.append_json_escaped(req_id);
+    frame_prefix.append_fmt(",\"object\":\"text_completion\",\"created\":%lld,\"model\":", static_cast<long long>(created));
+    frame_prefix.append_json_escaped(req_model);
+    frame_prefix.append_slice(",\"choices\":[{\"index\":0,\"text\":");
 
-    struct StreamCtx {
+    if (echo && !prompt.empty()) {
+        constexpr size_t kEchoChunkBytes = 4096;
+        size_t off = 0;
+        while (off < prompt.size()) {
+            size_t end = std::min(prompt.size(), off + kEchoChunkBytes);
+            if (end < prompt.size()) {
+                for (size_t back = 0; back < 4 && end > off + 1 && (static_cast<uint8_t>(prompt[end]) & 0xC0u) == 0x80u; ++back) {
+                    --end;
+                }
+            }
+            ByteWriter eb = frame_prefix;
+            if (!eb.try_append_json_escaped(prompt.substr(off, end - off)) ||
+                !eb.try_append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n") ||
+                !send_all(fd, eb.slice())) {
+                return;
+            }
+            off = end;
+        }
+    }
+
+    struct StreamCmplCtx {
         int fd;
         ByteWriter frame_prefix;
         InklingStreamParser* parser;
         const StopList* stops;
-        LoopGuard* guard;
         size_t emitted_len = 0;
         size_t scanned_len = 0;
         bool hit_stop = false;
         bool conn_ok = true;
 
+        bool send_text(std::string_view text) {
+            ByteWriter bw = frame_prefix;
+            if (!bw.try_append_json_escaped(text) ||
+                !bw.try_append_slice(",\"logprobs\":null,\"finish_reason\":null}]}\n\n") ||
+                !send_all(fd, bw.slice())) {
+                conn_ok = false;
+                return false;
+            }
+            return true;
+        }
+
         static bool on_token(void* p, int32_t tid) {
-            auto* self = static_cast<StreamCtx*>(p);
-            if (g_stop_requested.load(std::memory_order_acquire)) {
+            auto* self = static_cast<StreamCmplCtx*>(p);
+            if (request_abandoned(self->fd)) {
                 self->conn_ok = false;
                 return false;
             }
-            const auto delta = self->parser->feed(tid);
-            const bool loop_hit = self->guard->observe(self->parser->section) != LoopGuard::None;
-            if (!delta.reasoning.empty()) {
-                if (!send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Reasoning, delta.reasoning, nullptr, nullptr)) {
-                    self->conn_ok = false;
-                    return false;
-                }
-            }
-            if (!delta.content.empty()) {
+            if (tid == self->parser->tokenizer->id_eos) return false;
+            const auto d = self->parser->feed(tid);
+            if (!d.content.empty()) {
                 if (self->stops->count > 0) {
                     const std::string_view full = self->parser->content_writer.slice();
                     const size_t hold = (self->stops->max_len > 1) ? (self->stops->max_len - 1) : 0;
@@ -4304,8 +4550,7 @@ void handle_chat_completions_batched(
                     if (self->stops->find_first(full.substr(scan_from), &rel_idx)) {
                         const size_t idx = scan_from + rel_idx;
                         if (idx > self->emitted_len) {
-                            (void)send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Content,
-                                                      full.substr(self->emitted_len, idx - self->emitted_len), nullptr, nullptr);
+                            (void)self->send_text(full.substr(self->emitted_len, idx - self->emitted_len));
                         }
                         self->emitted_len = idx;
                         self->hit_stop = true;
@@ -4314,60 +4559,34 @@ void handle_chat_completions_batched(
                     self->scanned_len = full.size();
                     const size_t send_end = utf8_safe_holdback_end(full, self->emitted_len, hold);
                     if (send_end > self->emitted_len) {
-                        if (!send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Content,
-                                                 full.substr(self->emitted_len, send_end - self->emitted_len), nullptr, nullptr)) {
-                            self->conn_ok = false;
+                        if (!self->send_text(full.substr(self->emitted_len, send_end - self->emitted_len))) {
                             return false;
                         }
                         self->emitted_len = send_end;
                     }
                 } else {
-                    if (!send_chat_sse_delta(self->fd, self->frame_prefix, DeltaKind::Content, delta.content, nullptr, nullptr)) {
-                        self->conn_ok = false;
-                        return false;
-                    }
+                    if (!self->send_text(d.content)) return false;
                     self->emitted_len = self->parser->content_writer.length;
                 }
             }
-            return !loop_hit;
+            return true;
         }
-    } sctx{fd, frame_prefix, &parser, &stops, &loop_guard};
+    } scctx{fd, frame_prefix, &parser, &stops};
 
-    bool ring_overflowed = false;
-    GenerateStats stats = g_scheduler.run_batched(
-        fd, local_prompt.data(), local_prompt.size(), gen_limit, static_cast<uint32_t>(req_mtp),
-        sp, slot.gen_tokens, gen_limit, StreamCtx::on_token, &sctx, &ring_overflowed);
-    if (!sctx.conn_ok || ring_overflowed) return;
-    if (!sctx.hit_stop) {
-        auto resync = [&] {
-            sctx.emitted_len = std::min(sctx.emitted_len, parser.content_writer.length);
-            sctx.scanned_len = std::min(sctx.scanned_len, parser.content_writer.length);
-        };
-        resolve_loops_batched(stats, ring_overflowed, &sctx.conn_ok, StreamCtx::on_token, &sctx, resync);
-        if (!sctx.conn_ok || ring_overflowed) return;
+    const GenerateStats stats = engine.generate(
+        prompt_tokens.data(), prompt_len, gen_limit, static_cast<uint32_t>(req_mtp), nullptr, 0, StreamCmplCtx::on_token, &scctx);
+    engine_lock.release();
+    if (!scctx.conn_ok) return;
+    if (stops.count > 0 && !scctx.hit_stop && scctx.emitted_len < parser.content_writer.length) {
+        const std::string_view rem = parser.content_writer.slice().substr(scctx.emitted_len);
+        if (!scctx.send_text(rem)) return;
     }
-
-    if (stops.count > 0 && !sctx.hit_stop && sctx.emitted_len < parser.content_writer.length) {
-        const std::string_view rem = parser.content_writer.slice().substr(sctx.emitted_len);
-        if (!send_chat_sse_delta(fd, frame_prefix, DeltaKind::Content, rem, nullptr, nullptr)) return;
-    }
-    if (parser.tool_call_count > 0) {
-        if (!send_chat_sse_tool_calls(fd, frame_prefix, parser)) return;
-    }
-
-    const bool hit_eos = (stats.last_token_id == EOS_TOKEN);
-    const char* finish_reason = (parser.tool_call_count > 0) ? "tool_calls"
-                              : loop_guard.stopped           ? "length"
-                              : (sctx.hit_stop || hit_eos)   ? "stop" : "length";
-    (void)send_chat_sse_delta(fd, frame_prefix, DeltaKind::Empty, "", finish_reason, include_usage ? &stats : nullptr);
+    ByteWriter bw = frame_prefix;
+    bw.append_slice("\"\",\"logprobs\":null,\"finish_reason\":");
+    bw.append_json_escaped((scctx.hit_stop || stats.last_token_id == EOS_TOKEN) ? "stop" : "length");
+    bw.append_slice("}]}\n\n");
+    (void)send_all(fd, bw.slice());
     (void)send_all(fd, "data: [DONE]\n\n");
-
-    const double dec_toks = static_cast<double>(stats.generated_tokens > 0 ? stats.generated_tokens - 1 : 0);
-    const double tps = (stats.decode_ms > 0.0) ? (dec_toks * 1000.0 / stats.decode_ms) : 0.0;
-    const double dl = (stats.spec_steps > 0) ? (dec_toks / stats.spec_steps) : 1.0;
-    printf("[http] POST /v1/chat/completions (batched, stream) prompt=%u gen=%u temp=%.2f prefill=%.1fms decode=%.1fms (%.1f tok/s, dl=%.2f)%s\n",
-           stats.prompt_tokens, stats.generated_tokens, req_temp, stats.prefill_ms, stats.decode_ms, tps, dl, adapter_log_tag().c_str());
-    std::fflush(stdout);
 }
 
 // --- LoRA adapter selection and management ---------------------------------------------------
@@ -4517,28 +4736,39 @@ void handle_lora_unload(int fd, std::string_view body, Engine& engine, const Ser
     send_json_response(fd, 200, bw.slice());
 }
 
+constexpr std::string_view kBusyResponse =
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\n"
+    "Content-Length: 72\r\nConnection: close\r\n\r\n"
+    "{\"error\":{\"message\":\"server busy\",\"type\":\"server_error\",\"code\":\"busy\"}}\n";
+
 void handle_connection(
     int fd, Engine& engine, const Tokenizer& tokenizer,
     const ServerConfig& config, ServerBuffers& buffers, ServerBuffers& batched_tok_buffers,
     ConnSlot& slot, std::atomic<uint64_t>& prng_state, bool is_semif_port) {
-    const HttpReadResult rr = read_http_request(fd, slot.request_buf, kRequestBufferBytes);
-    if (rr.status == HttpReadStatus::BadRequest) {
-        send_error_json(fd, 400, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
+    WorkPermit permit;
+    const HttpReadResult rr = read_http_request(fd, slot.request_buf, kRequestBufferBytes, config.header_timeout_ms, permit);
+    if (rr.status == HttpReadStatus::Closed) return;
+    if (rr.status != HttpReadStatus::Ok) {
+        switch (rr.status) {
+            case HttpReadStatus::PayloadTooLarge:
+                send_error_json(fd, 413, "Request body exceeds 32 MiB static HTTP buffer", "invalid_request_error", slot.small_buf, kSmallBufBytes);
+                break;
+            case HttpReadStatus::HeaderFieldsTooLarge:
+                send_error_json(fd, 431, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
+                break;
+            case HttpReadStatus::NotImplemented:
+                send_error_json(fd, 501, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
+                break;
+            case HttpReadStatus::Busy:
+                (void)send_all(fd, kBusyResponse);
+                break;
+            default:
+                send_error_json(fd, 400, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
+                break;
+        }
+        drain_before_close(fd);
         return;
     }
-    if (rr.status == HttpReadStatus::PayloadTooLarge) {
-        send_error_json(fd, 413, "Request body exceeds 32 MiB static HTTP buffer", "invalid_request_error", slot.small_buf, kSmallBufBytes);
-        return;
-    }
-    if (rr.status == HttpReadStatus::HeaderFieldsTooLarge) {
-        send_error_json(fd, 431, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
-        return;
-    }
-    if (rr.status == HttpReadStatus::NotImplemented) {
-        send_error_json(fd, 501, rr.err_msg, "invalid_request_error", slot.small_buf, kSmallBufBytes);
-        return;
-    }
-    if (rr.status != HttpReadStatus::Ok) return;
     const ParsedHttp& req = rr.req;
 
     if (req.method == "OPTIONS") {
@@ -4566,7 +4796,8 @@ void handle_connection(
             return;
         }
         if (req.method == "POST" && req.path == "/score") {
-            EngineLock engine_lock;
+            EngineLock engine_lock(fd);
+            if (engine_lock.abandoned) return;
             handle_semif_score(fd, req.body, engine, tokenizer, config, buffers);
             return;
         }
@@ -4642,18 +4873,12 @@ void handle_connection(
     }
 
     if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
-        if (g_scheduler.enabled) {
-            handle_chat_completions_batched(fd, req.body, engine, tokenizer, config, buffers, batched_tok_buffers, slot, prng_state);
-        } else {
-            EngineLock engine_lock;
-            handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
-        }
+        handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, batched_tok_buffers, slot, prng_state);
         return;
     }
 
     if (req.method == "POST" && (req.path == "/v1/completions" || req.path == "/completions")) {
-        EngineLock engine_lock;
-        handle_text_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
+        handle_text_completions(fd, req.body, engine, tokenizer, config, batched_tok_buffers, slot, prng_state);
         return;
     }
 
@@ -4668,7 +4893,8 @@ void handle_connection(
     }
 
     if (req.method == "POST" && req.path == "/score") {
-        EngineLock engine_lock;
+        EngineLock engine_lock(fd);
+        if (engine_lock.abandoned) return;
         handle_semif_score(fd, req.body, engine, tokenizer, config, buffers);
         return;
     }
@@ -4734,6 +4960,8 @@ bool compute_weights_id(std::string_view model_directory, std::string_view ablat
     }
     return true;
 }
+
+void (*g_schema_compile_hook)() = nullptr;
 
 size_t valid_utf8_prefix_len(std::string_view s) {
     const size_t n = s.size();
@@ -4902,10 +5130,7 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
                 }
             }
             if (!slot) {
-                (void)send_all(client_fd,
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\n"
-                    "Content-Length: 72\r\nConnection: close\r\n\r\n"
-                    "{\"error\":{\"message\":\"server busy\",\"type\":\"server_error\",\"code\":\"busy\"}}\n");
+                (void)send_all(client_fd, kBusyResponse);
                 ::close(client_fd);
                 continue;
             }

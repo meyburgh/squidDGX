@@ -15,9 +15,12 @@ constexpr uint64_t SAFETENSORS_HEADER_MAX = 16ULL * 1024 * 1024;
 static_assert((SAFETENSORS_HASH_SLOTS & (SAFETENSORS_HASH_SLOTS - 1)) == 0);
 static_assert(SAFETENSORS_HASH_SLOTS >= SAFETENSORS_MAX_TENSORS * 2);
 
+enum class TensorDtype : uint8_t { Other, BF16, F32, U8, F8_E4M3, F16 };
+
 struct TensorInfo {
     uint32_t name_offset = 0;
     uint16_t name_length = 0;
+    TensorDtype dtype = TensorDtype::Other;
     uint64_t data_offset = 0;
     uint64_t byte_length = 0;
 };

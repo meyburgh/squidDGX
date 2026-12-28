@@ -245,7 +245,11 @@ __global__ void adaptive_select_width_kernel(
     int32_t* __restrict__ d_chosen_width,
     cudaGraphConditionalHandle cond_handle) {
     if (threadIdx.x != 0) return;
-    // Strict per-token 5-branch {1, 2, 3, 4, 8} selector tuned to GB10 MoE bandwidth cliff.
+    // Selector over ADAPTIVE_WIDTHS = {1, 2, 3, 4, 5, 8}, tuned to GB10 MoE bandwidth cliff.
+    // conf[i] depends on drafts 0..i-1. A width may only be chosen from conf[i] if every width that
+    // choice leads to also verifies those drafts; otherwise a draft's own value decides whether it is
+    // verified, and sampled output no longer follows the target distribution. Hence width 5: conf[4]
+    // has seen draft 3, which width 4 would drop.
     const float th1 = 0.85f * threshold;
     unsigned int case_idx = 0u;
     int width = 1;
@@ -255,8 +259,11 @@ __global__ void adaptive_select_width_kernel(
             case_idx = 2u; width = 3;
             if (d_draft_conf[2] >= threshold) {
                 case_idx = 3u; width = 4;
-                if (d_draft_conf[3] >= threshold && d_draft_conf[4] >= threshold) {
-                    case_idx = 4u; width = 8;
+                if (d_draft_conf[3] >= threshold) {
+                    case_idx = 4u; width = 5;
+                    if (d_draft_conf[4] >= threshold) {
+                        case_idx = 5u; width = 8;
+                    }
                 }
             }
         }
@@ -273,7 +280,7 @@ struct AdaptiveGraph {
     cudaGraph_t root_graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     cudaGraphConditionalHandle handle{};
-    cudaGraph_t bodies[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    cudaGraph_t bodies[ADAPTIVE_BRANCHES] = {};
 };
 
 void launch_bf16_amax_accum(
@@ -411,14 +418,14 @@ cudaError_t adaptive_graph_create(
     p.type = cudaGraphNodeTypeConditional;
     p.conditional.handle = ag->handle;
     p.conditional.type = cudaGraphCondTypeSwitch;
-    p.conditional.size = 5;
+    p.conditional.size = ADAPTIVE_BRANCHES;
     cudaGraphNode_t sw_node = nullptr;
     err = cudaGraphAddNode(&sw_node, g, deps, edges, ndeps, &p);
     if (err != cudaSuccess) {
         cudaGraph_t disc = nullptr; cudaStreamEndCapture(stream, &disc);
         cudaGraphDestroy(ag->root_graph); delete ag; return err;
     }
-    for (int bi = 0; bi < 5; ++bi) ag->bodies[bi] = p.conditional.phGraph_out[bi];
+    for (int bi = 0; bi < ADAPTIVE_BRANCHES; ++bi) ag->bodies[bi] = p.conditional.phGraph_out[bi];
 
     err = cudaStreamUpdateCaptureDependencies(stream, &sw_node, nullptr, 1, cudaStreamSetCaptureDependencies);
     if (err != cudaSuccess) {

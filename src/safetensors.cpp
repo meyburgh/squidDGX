@@ -249,6 +249,7 @@ bool SafetensorsFile::parse_header(std::string_view header) {
             uint64_t start_off = 0;
             uint64_t end_off = 0;
             bool saw_offsets = false;
+            TensorDtype dtype = TensorDtype::Other;
             bool obj_closed = false;
 
             for (uint32_t field_iter = 0; pos < header.size() && field_iter < 32; ++field_iter) {
@@ -278,6 +279,15 @@ bool SafetensorsFile::parse_header(std::string_view header) {
                     if (pos >= header.size() || header[pos] != ']') return false;
                     ++pos;
                     saw_offsets = true;
+                } else if (fk_name == "dtype") {
+                    Span dt_span{};
+                    if (!st_parse_raw_string(header, pos, &dt_span)) return false;
+                    const std::string_view dt = header.substr(dt_span.start, dt_span.length);
+                    if (dt == "BF16") dtype = TensorDtype::BF16;
+                    else if (dt == "F32") dtype = TensorDtype::F32;
+                    else if (dt == "U8") dtype = TensorDtype::U8;
+                    else if (dt == "F8_E4M3") dtype = TensorDtype::F8_E4M3;
+                    else if (dt == "F16") dtype = TensorDtype::F16;
                 } else {
                     if (!st_skip_value(header, pos)) return false;
                 }
@@ -293,6 +303,7 @@ bool SafetensorsFile::parse_header(std::string_view header) {
             info.name_length = static_cast<uint16_t>(key_span.length);
             info.data_offset = start_off;
             info.byte_length = end_off - start_off;
+            info.dtype = dtype;
             if (!insert_tensor(header, info)) return false;
         }
 

@@ -303,6 +303,7 @@ struct ParkedSession {
     bool valid = false;
     bool use_mtp = false;
     bool on_disk = false;
+    bool probation = false;     // parked by a batched request and not reused yet
     uint64_t adapter_uid = 0;   // LoRA adapter the KV was computed under (0 = base model)
     std::string adapter_name;
     uint8_t adapter_fingerprint[32]{};
@@ -314,6 +315,7 @@ struct ParkedSession {
     uint8_t* global_kv = nullptr;
     size_t global_kv_bytes = 0;
     size_t global_kv_cap = 0;
+    uint32_t kv_cap_tokens = 0; // global_kv is laid out for this many tokens, so a longer prefix can be appended
     int disk_fd = -1;
     DirectIoFile disk_file{};
     bool has_checksum = false;
@@ -322,6 +324,15 @@ struct ParkedSession {
 };
 constexpr uint32_t PARKED_SESSIONS_MAX = 8;
 constexpr uint32_t PARK_MIN_TOKENS = 1024;   // shorter conversations are cheap to re-prefill
+// End of a recent batched prompt. A later prompt that extends it belongs to a returning conversation.
+struct PromptEnd {
+    uint64_t hash = 0;
+    uint64_t clock = 0;
+    uint32_t len = 0; // 0 = unused
+};
+constexpr size_t PROMPT_END_HISTORY = 64;
+
+constexpr uint64_t PARK_STALE_NS = 5ULL * 60ULL * 1000000000ULL; // idle this long: free to replace
 constexpr uint64_t PARK_DISK_SPILL_NS = 10ULL * 60ULL * 1000000000ULL; // 10 minutes
 constexpr size_t PARK_STAGE_BYTES = 2ULL * kDirectIoFixedChunkBytes;   // 2 MiB reusable pinned ping-pong buffer (2 x 1 MiB)
 
@@ -329,6 +340,8 @@ struct PrefixCache {
     bool enabled = false;
     uint32_t parked_count = 0;
     uint64_t use_clock = 0;
+    PromptEnd prompt_ends[PROMPT_END_HISTORY]{};
+    uint32_t prompt_end_next = 0;
     ParkedSession parked[PARKED_SESSIONS_MAX]{};
     size_t local_state_bytes = 0;
     int32_t* session_tokens = nullptr;
@@ -613,14 +626,25 @@ struct Engine {
     void reset();
     void enable_prefix_cache(uint32_t parked_sessions = 3, std::string_view session_dir = "", std::string_view model_id = "");
     uint32_t reload_persistent_sessions();
-    uint32_t spill_stale_parked_sessions(uint64_t timeout_ns = PARK_DISK_SPILL_NS);
+    uint32_t spill_stale_parked_sessions(uint64_t timeout_ns = PARK_DISK_SPILL_NS, int32_t exclude_slot = -1);
 
     // Continuous batching & Paged KV API
     void ensure_identity_page_table_slot0();
-    void release_live_prefix_cache(bool park_first = true);
-    void reset_slot(int slot_id);
+    void release_live_prefix_cache(bool park_first = true, int32_t keep_parked_slot = -1);
+    void reset_slot(int slot_id, int32_t keep_parked_slot = -1);
     bool ensure_slot_kv(int slot_id, uint32_t needed_tokens);
     void release_slot_kv(int slot_id);
+    // Prefix reuse for batch slots, backed by the parked conversations.
+    // Records this prompt's end and returns the clock of the latest earlier prompt it extends (0 = none).
+    uint64_t note_prompt_end(uint64_t adapter_uid, const int32_t* prompt, uint32_t len);
+    // protect_parked_match: the parked slot reset_slot() must keep when it parks the live session
+    // (-1 = none). Call before reset_slot().
+    // restore_slot_prefix: after reset_slot(), set_slot_adapter() and ensure_slot_kv(prompt_len),
+    // loads the longest usable parked prefix and returns its length (0 = none).
+    // park_slot_prefix: parks prompt[0, len) of a slot whose state is exactly at position len.
+    int32_t protect_parked_match(int slot_id, const int32_t* prompt, uint32_t prompt_len, bool use_mtp);
+    uint32_t restore_slot_prefix(int slot_id, const int32_t* prompt, uint32_t prompt_len, bool use_mtp);
+    void park_slot_prefix(int slot_id, const int32_t* prompt, uint32_t len, bool use_mtp, bool system_prefix);
     int32_t prefill_slot_chunk(
         int slot_id,
         const int32_t* prompt_tokens,
@@ -685,10 +709,17 @@ private:
     void restore_local_state_checkpoint(size_t slot_idx);
     void copy_global_kv_shield(uint32_t token_count, bool save_d2h);
     void rebuild_qbox_pages(uint32_t token_count);
-    void copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h);
+    void rebuild_qbox_pages(uint32_t token_count, const int32_t* page_table);
+    void copy_local_state(int slot_id, uint8_t* buf, bool save_d2h, bool with_dspark);
+    void copy_slot_global_kv(int slot_id, uint8_t* buf, uint32_t layout_tokens, uint32_t token_count, bool save_d2h, bool with_dspark, uint32_t from_token = 0);
+    bool load_parked_session_to_ram(uint32_t slot);
+    bool prepare_parked_buffers(uint32_t slot, uint32_t len);
+    int32_t find_parked_match(uint64_t uid, const int32_t* prompt, uint32_t prompt_len, bool use_mtp, uint32_t* out_start) const;
+    void copy_global_kv(uint8_t* buf, size_t buf_cap, uint32_t token_count, bool save_d2h, uint32_t layout_tokens = 0);
+    void compact_parked_kv(ParkedSession& ps);
     bool copy_global_kv_from_disk(DirectIoFile& file, uint32_t token_count, uint64_t* out_end_off, Sha256State* out_sha = nullptr);
     bool spill_parked_session_to_disk(uint32_t slot);
-    void park_live_session(int32_t exclude_slot);
+    void park_live_session(int32_t exclude_slot, uint32_t reusable_len = 0);
     void restore_parked_session(uint32_t slot, bool keep_parked = false);
     void select_session_for_prompt(const int32_t* prompt, uint32_t prompt_len, uint32_t max_new_tokens, bool use_mtp, bool prefix_cache_usable);
     void scatter_chunk_vision(const int32_t* host_tokens, int batch_size, float* target_hidden);

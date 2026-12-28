@@ -17,7 +17,6 @@
 
 #include <arpa/inet.h>
 #include <curl/curl.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <webp/decode.h>
@@ -33,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace squid {
 
@@ -215,20 +215,9 @@ bool is_url_host_allowed(std::string_view url) {
         return false;
     }
 
-    struct addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    if (::getaddrinfo(host_lower, nullptr, &hints, &res) != 0 || !res) return false;
-    bool allowed = true;
-    for (const struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-        if (is_blocked_sockaddr(ai->ai_addr)) {
-            allowed = false;
-            break;
-        }
-    }
-    ::freeaddrinfo(res);
-    return allowed;
+    // Names are resolved by curl, within its timeout, and every address it is about to connect to
+    // (redirects included) goes through curl_opensocket_cb.
+    return true;
 }
 
 curl_socket_t curl_opensocket_cb(void* /*clientp*/, curlsocktype /*purpose*/, struct curl_sockaddr* address) {
@@ -275,9 +264,27 @@ size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return bytes;
 }
 
-bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len) {
-    static const bool curl_inited = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+// Milliseconds left until deadline_ns, at most `cap_ms`; 0 = none left. No deadline: cap_ms.
+long remaining_ms(uint64_t deadline_ns, long cap_ms) {
+    if (deadline_ns == 0) return cap_ms;
+    const uint64_t now = clock_monotonic_ns();
+    if (now >= deadline_ns) return 0;
+    return static_cast<long>(std::min<uint64_t>((deadline_ns - now + 999999ULL) / 1000000ULL, static_cast<uint64_t>(cap_ms)));
+}
+
+bool init_curl() {
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return false;
+    if (!(curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_ASYNCHDNS)) {
+        fprintf(stderr, "[vision] libcurl has no asynchronous resolver: slow DNS can exceed image download timeouts\n");
+    }
+    return true;
+}
+
+bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len, uint64_t deadline_ns) {
+    static const bool curl_inited = init_curl();
     if (!curl_inited || url.size() >= 4096) return false;
+    const long timeout_ms = remaining_ms(deadline_ns, 15000L);
+    if (timeout_ms <= 0) return false;
     if (!is_url_host_allowed(url)) return false;
 
     char url_z[4096];
@@ -292,8 +299,10 @@ bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len) {
     curl_easy_setopt(curl, CURLOPT_URL, url_z);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, std::min(timeout_ms, 5000L));  // includes DNS
+    curl_easy_setopt(curl, CURLOPT_QUICK_EXIT, 1L);  // on timeout, do not wait for the resolver thread
+    curl_easy_setopt(curl, CURLOPT_PROXY, "");       // a proxy would connect where the address check cannot see
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dbuf);
@@ -353,35 +362,120 @@ bool read_local_file(std::string_view path, uint8_t** out_buf, size_t* out_len) 
     return true;
 }
 
-// Bilinear downscale of RGB uint8 image if native grid exceeds VIS_MAX_TOKENS_PER_IMG.
-uint8_t* resize_rgb_bilinear(const uint8_t* src, int sw, int sh, int dw, int dh) {
-    auto* dst = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(dw) * dh * 3));
-    if (!dst) return nullptr;
-    const float scale_x = static_cast<float>(sw) / static_cast<float>(dw);
-    const float scale_y = static_cast<float>(sh) / static_cast<float>(dh);
-    for (int y = 0; y < dh; ++y) {
-        const float sy = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
-        const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, sh - 1);
-        const int y1 = std::clamp(y0 + 1, 0, sh - 1);
-        const float fy = std::clamp(sy - std::floor(sy), 0.0f, 1.0f);
-        for (int x = 0; x < dw; ++x) {
-            const float sx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
-            const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, sw - 1);
-            const int x1 = std::clamp(x0 + 1, 0, sw - 1);
-            const float fx = std::clamp(sx - std::floor(sx), 0.0f, 1.0f);
-            const uint8_t* p00 = src + (static_cast<size_t>(y0) * sw + x0) * 3;
-            const uint8_t* p01 = src + (static_cast<size_t>(y0) * sw + x1) * 3;
-            const uint8_t* p10 = src + (static_cast<size_t>(y1) * sw + x0) * 3;
-            const uint8_t* p11 = src + (static_cast<size_t>(y1) * sw + x1) * 3;
-            uint8_t* dp = dst + (static_cast<size_t>(y) * dw + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                const float top = static_cast<float>(p00[c]) * (1.0f - fx) + static_cast<float>(p01[c]) * fx;
-                const float bot = static_cast<float>(p10[c]) * (1.0f - fx) + static_cast<float>(p11[c]) * fx;
-                const int val = static_cast<int>(std::lround(top * (1.0f - fy) + bot * fy));
-                dp[c] = static_cast<uint8_t>(std::clamp(val, 0, 255));
+// Antialiased downscale of an RGB uint8 image: a triangle filter as wide as the scale factor, so
+// every source pixel contributes (what PIL and torchvision do for "bilinear").
+uint8_t* downscale_rgb(const uint8_t* src, int sw, int sh, int dw, int dh) {
+    struct Axis {
+        std::vector<int> first, count;
+        std::vector<float> weight;  // `taps` per output position
+        int taps = 0;
+        Axis(int in, int out) {
+            const double scale = std::max(1.0, static_cast<double>(in) / out);
+            taps = static_cast<int>(std::ceil(scale)) * 2 + 1;
+            first.resize(static_cast<size_t>(out));
+            count.resize(static_cast<size_t>(out));
+            weight.assign(static_cast<size_t>(out) * static_cast<size_t>(taps), 0.0f);
+            for (int o = 0; o < out; ++o) {
+                const double center = (o + 0.5) * in / out;
+                const int lo = std::max(0, static_cast<int>(center - scale + 0.5));
+                const int hi = std::min({in, static_cast<int>(center + scale + 0.5), lo + taps});
+                float* w = &weight[static_cast<size_t>(o) * static_cast<size_t>(taps)];
+                double sum = 0.0;
+                for (int i = lo; i < hi; ++i) sum += std::max(0.0, 1.0 - std::abs((i + 0.5 - center) / scale));
+                for (int i = lo; i < hi; ++i) w[i - lo] = static_cast<float>(std::max(0.0, 1.0 - std::abs((i + 0.5 - center) / scale)) / sum);
+                first[static_cast<size_t>(o)] = lo;
+                count[static_cast<size_t>(o)] = hi - lo;
             }
         }
+    };
+    const Axis ax(sw, dw), ay(sh, dh);
+    const size_t row = static_cast<size_t>(dw) * 3;
+    auto* dst = static_cast<uint8_t*>(std::malloc(row * static_cast<size_t>(dh)));
+    // Horizontally filtered source rows, kept while a later output row may need them.
+    auto* ring = static_cast<float*>(std::malloc(row * static_cast<size_t>(ay.taps) * sizeof(float)));
+    auto* acc = static_cast<float*>(std::malloc(row * sizeof(float)));
+    if (!dst || !ring || !acc) { free_host(dst); std::free(ring); std::free(acc); return nullptr; }
+    int next_row = 0;  // source rows below this one have been filtered
+    for (int y = 0; y < dh; ++y) {
+        const int y0 = ay.first[static_cast<size_t>(y)], ny = ay.count[static_cast<size_t>(y)];
+        for (next_row = std::max(next_row, y0); next_row < y0 + ny; ++next_row) {
+            const uint8_t* in = src + static_cast<size_t>(next_row) * static_cast<size_t>(sw) * 3;
+            float* out = ring + static_cast<size_t>(next_row % ay.taps) * row;
+            for (int x = 0; x < dw; ++x, out += 3) {
+                const float* w = &ax.weight[static_cast<size_t>(x) * static_cast<size_t>(ax.taps)];
+                const uint8_t* p = in + static_cast<size_t>(ax.first[static_cast<size_t>(x)]) * 3;
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                for (int i = 0; i < ax.count[static_cast<size_t>(x)]; ++i, p += 3) { r += w[i] * p[0]; g += w[i] * p[1]; b += w[i] * p[2]; }
+                out[0] = r; out[1] = g; out[2] = b;
+            }
+        }
+        std::fill(acc, acc + row, 0.5f);  // rounds to nearest
+        const float* w = &ay.weight[static_cast<size_t>(y) * static_cast<size_t>(ay.taps)];
+        for (int i = 0; i < ny; ++i) {
+            const float* in = ring + static_cast<size_t>((y0 + i) % ay.taps) * row;
+            for (size_t k = 0; k < row; ++k) acc[k] += w[i] * in[k];
+        }
+        uint8_t* out = dst + static_cast<size_t>(y) * row;
+        for (size_t k = 0; k < row; ++k) out[k] = static_cast<uint8_t>(std::min(acc[k], 255.0f));
     }
+    std::free(ring);
+    std::free(acc);
+    return dst;
+}
+
+// EXIF orientation (1..8) of a JPEG file; 1 if it has none.
+int jpeg_orientation(const uint8_t* d, size_t len) {
+    if (len < 4 || d[0] != 0xFF || d[1] != 0xD8) return 1;
+    size_t p = 2;
+    while (p + 4 <= len && d[p] == 0xFF) {
+        const uint8_t marker = d[p + 1];
+        if (marker == 0xFF) { ++p; continue; }              // fill byte
+        if (marker == 0xDA || marker == 0xD9) break;        // image data: no more headers
+        const size_t seg = (static_cast<size_t>(d[p + 2]) << 8) | d[p + 3];
+        if (seg < 2 || p + 2 + seg > len) break;
+        const uint8_t* t = d + p + 4;                        // "Exif\0\0", then a TIFF header
+        const size_t n = seg - 2;
+        p += 2 + seg;
+        if (marker != 0xE1 || n < 14 || std::memcmp(t, "Exif\0\0", 6) != 0) continue;
+        t += 6;
+        const size_t tn = n - 6;
+        const bool le = (t[0] == 'I');
+        auto u16 = [&](size_t o) -> uint32_t { return le ? (t[o] | t[o + 1] << 8) : (t[o] << 8 | t[o + 1]); };
+        auto u32 = [&](size_t o) -> uint32_t { return le ? (u16(o) | u16(o + 2) << 16) : (u16(o) << 16 | u16(o + 2)); };
+        const size_t ifd = u32(4);
+        if (ifd > tn || tn - ifd < 2) return 1;
+        const size_t entries = u16(ifd);
+        for (size_t e = 0; e < entries && ifd + 2 + (e + 1) * 12 <= tn; ++e) {
+            const size_t o = ifd + 2 + e * 12;
+            if (u16(o) != 0x0112) continue;
+            const uint32_t v = u16(o + 8);
+            return (v >= 1 && v <= 8) ? static_cast<int>(v) : 1;
+        }
+        return 1;
+    }
+    return 1;
+}
+
+// Turns an RGB image upright. Orientations 5..8 swap width and height.
+uint8_t* orient_rgb(const uint8_t* src, int* width, int* height, int orientation) {
+    const int w = *width, h = *height;
+    const bool swap = orientation >= 5;
+    const int ow = swap ? h : w, oh = swap ? w : h;
+    auto* dst = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(w) * static_cast<size_t>(h) * 3));
+    if (!dst) return nullptr;
+    const bool flip_x = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;  // in the source
+    const bool flip_y = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    for (int y = 0; y < oh; ++y) {
+        for (int x = 0; x < ow; ++x) {
+            int sx = swap ? y : x, sy = swap ? x : y;
+            if (flip_x) sx = w - 1 - sx;
+            if (flip_y) sy = h - 1 - sy;
+            std::memcpy(dst + (static_cast<size_t>(y) * static_cast<size_t>(ow) + static_cast<size_t>(x)) * 3,
+                        src + (static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx)) * 3, 3);
+        }
+    }
+    *width = ow;
+    *height = oh;
     return dst;
 }
 
@@ -455,6 +549,13 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     if (from_webp) WebPFree(rgba);
     else stbi_image_free(rgba);
 
+    if (const int orientation = from_webp ? 1 : jpeg_orientation(data, len); orientation != 1) {
+        uint8_t* upright = orient_rgb(rgb, &width, &height, orientation);
+        free_host(rgb);
+        if (!upright) return false;
+        rgb = upright;
+    }
+
     // Cap grid tokens to VIS_MAX_TOKENS_PER_IMG if an ultra-high-res image is submitted.
     int rows = (height + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
     int cols = (width + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
@@ -473,7 +574,7 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
                 break;
             }
         }
-        uint8_t* scaled = resize_rgb_bilinear(rgb, width, height, nw, nh);
+        uint8_t* scaled = downscale_rgb(rgb, width, height, nw, nh);
         free_host(rgb);
         if (!scaled) return false;
         rgb = scaled;
@@ -545,7 +646,9 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     return true;
 }
 
-bool preprocess_image_source(std::string_view src, PreprocessedImage& out, bool allow_local_files) {
+namespace {
+
+bool preprocess_source(std::string_view src, PreprocessedImage& out, bool allow_local_files, uint64_t deadline_ns) {
     out.deinit();
     if (src.empty()) return false;
 
@@ -563,7 +666,7 @@ bool preprocess_image_source(std::string_view src, PreprocessedImage& out, bool 
         }
     } else if ((src.size() > 7 && src.substr(0, 7) == "http://") ||
                (src.size() > 8 && src.substr(0, 8) == "https://")) {
-        ok = fetch_http_url(src, &raw, &raw_len);
+        ok = fetch_http_url(src, &raw, &raw_len, deadline_ns);
     } else if (src.size() > 7 && src.substr(0, 7) == "file://") {
         if (!allow_local_files) return false;
         ok = read_local_file(src.substr(7), &raw, &raw_len);
@@ -573,9 +676,19 @@ bool preprocess_image_source(std::string_view src, PreprocessedImage& out, bool 
     }
 
     if (!ok || !raw) return false;
-    const bool decoded = preprocess_image_bytes(raw, raw_len, out);
+    const bool decoded = remaining_ms(deadline_ns, 1) > 0 && preprocess_image_bytes(raw, raw_len, out);
     free_host(raw);
     return decoded;
+}
+
+} // namespace
+
+bool preprocess_image_source(std::string_view src, PreprocessedImage& out, bool allow_local_files) {
+    return preprocess_source(src, out, allow_local_files, 0);
+}
+
+bool preprocess_image_source(std::string_view src, PreprocessedImage& out, uint64_t deadline_ns) {
+    return preprocess_source(src, out, /*allow_local_files=*/false, deadline_ns);
 }
 
 } // namespace squid

@@ -4,6 +4,7 @@
 #include "kv_d4_lattice.cuh"
 #include "kv_qbox.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -704,6 +705,986 @@ static bool test_dspark_commit_oob_guard() {
     return true;
 }
 
+// ============================================================================
+// Parity helpers: device buffers freed on scope exit, random inputs, row-wise comparison
+// ============================================================================
+
+template <typename T>
+struct DevBuf {
+    T* p = nullptr;
+    size_t n = 0;
+    explicit DevBuf(size_t count) : n(count) {
+        CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
+        CUDA_CHECK(cudaMemset(p, 0, n * sizeof(T)));
+    }
+    explicit DevBuf(const std::vector<T>& host) : n(host.size()) {
+        CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
+        set(host);
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() { CUDA_CHECK(cudaFree(p)); }
+    void set(const std::vector<T>& host) {
+        CUDA_CHECK(cudaMemcpy(p, host.data(), n * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    std::vector<T> host() const {
+        std::vector<T> h(n);
+        CUDA_CHECK(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return h;
+    }
+    operator T*() const { return p; }
+};
+
+static uint64_t g_rng = 0x5EED0123456789ABULL;
+
+static float rng_normal() {
+    const float u = rng_uniform(g_rng, 1e-7f, 1.0f);
+    return sqrtf(-2.0f * logf(u)) * cosf(6.2831853f * rng_uniform(g_rng, 0.0f, 1.0f));
+}
+
+static std::vector<__nv_bfloat16> rand_bf16(size_t n, float sigma, float mean = 0.0f) {
+    std::vector<__nv_bfloat16> v(n);
+    for (auto& x : v) x = __float2bfloat16(mean + sigma * rng_normal());
+    return v;
+}
+
+static std::vector<__half> rand_half(size_t n, float sigma) {
+    std::vector<__half> v(n);
+    for (auto& x : v) x = __float2half(sigma * rng_normal());
+    return v;
+}
+
+static std::vector<float> rand_f32(size_t n, float sigma, float mean = 0.0f) {
+    std::vector<float> v(n);
+    for (auto& x : v) x = mean + sigma * rng_normal();
+    return v;
+}
+
+static std::vector<float> to_f32(const std::vector<__half>& h) {
+    std::vector<float> v(h.size());
+    for (size_t i = 0; i < v.size(); ++i) v[i] = __half2float(h[i]);
+    return v;
+}
+
+static std::vector<uint8_t> rand_u8(size_t n) {
+    std::vector<uint8_t> v(n);
+    for (auto& x : v) x = static_cast<uint8_t>(rng_next(g_rng) >> 24);
+    return v;
+}
+
+static std::vector<uint8_t> rand_u8_range(size_t n, int lo, int count) {
+    std::vector<uint8_t> v = rand_u8(n);
+    for (auto& x : v) x = static_cast<uint8_t>(lo + x % count);
+    return v;
+}
+
+static float as_f32(float x) { return x; }
+static float as_f32(__half x) { return __half2float(x); }
+static float as_f32(__nv_bfloat16 x) { return __bfloat162float(x); }
+
+struct RelErr {
+    double total = 0.0;   // ||a - b|| / ||b|| over everything
+    double worst = 0.0;   // the same for the worst row
+    double max_abs = 0.0;
+    bool finite = true;
+};
+
+template <typename T>
+static RelErr rel_err(const std::vector<T>& a, const std::vector<T>& b, size_t row, const std::vector<char>* skip = nullptr) {
+    RelErr r;
+    double e_all = 0.0, s_all = 0.0;
+    for (size_t i = 0; i < a.size() / row; ++i) {
+        if (skip && (*skip)[i]) continue;
+        double e = 0.0, s = 0.0;
+        for (size_t j = i * row; j < (i + 1) * row; ++j) {
+            const double x = as_f32(a[j]), y = as_f32(b[j]);
+            // nvcc's --use_fast_math covers device code only, so isfinite works here.
+            if (!std::isfinite(x) || !std::isfinite(y)) r.finite = false;
+            e += (x - y) * (x - y);
+            s += y * y;
+            r.max_abs = std::max(r.max_abs, std::fabs(x - y));
+        }
+        r.worst = std::max(r.worst, std::sqrt(e / (s + 1e-30)));
+        e_all += e;
+        s_all += s;
+    }
+    if (s_all == 0.0) r.finite = false; // an all-zero reference would make every check vacuous
+    r.total = std::sqrt(e_all / (s_all + 1e-30));
+    return r;
+}
+
+// Prints the measured error, so that tolerances can be reviewed, and fails above the limits.
+// Limits are 1.5-3x the largest error seen over 8 random seeds on an RTX 5090.
+static bool check_err(const char* what, const RelErr& r, double tol_total, double tol_worst) {
+    printf("    %-44s rel %.1e (max %.0e)  worst row %.1e (max %.0e)\n", what, r.total, tol_total, r.worst, tol_worst);
+    TEST_CHECK(r.finite, "%s: non-finite values or all-zero reference", what);
+    TEST_CHECK(r.total <= tol_total && r.worst <= tol_worst, "%s: error above tolerance", what);
+    return true;
+}
+
+static int decode_width(int step) { return 1 + (step * 5) % MTP_BLOCK_SIZE; }
+
+static LinearWeight nvfp4_weight(const DevBuf<uint8_t>& data, const DevBuf<uint8_t>& scales, int rows, int cols) {
+    LinearWeight w;
+    w.kind = WeightKind::NVFP4;
+    w.rows = rows;
+    w.cols = cols;
+    w.data = data.p;
+    w.scales = scales.p;
+    w.global_scale = 0.004f;
+    return w;
+}
+
+// E4M3 block scales 0.25..0.94.
+static std::vector<uint8_t> rand_nvfp4_scales(size_t n) { return rand_u8_range(n, 0x28, 16); }
+
+// ============================================================================
+// Test (d): prefill kernels vs decode kernels on the same random inputs
+// ============================================================================
+
+static bool test_prefill_decode_dense(cudaStream_t stream) {
+    constexpr int B = 45; // 32-row tile + partial tile
+    struct Shape { int rows, cols; };
+    for (const Shape sh : {Shape{HIDDEN, Q_DIM}, Shape{Q_DIM + R_DIM + Q_DIM + NUM_HEADS, HIDDEN}}) {
+        const size_t elems = static_cast<size_t>(sh.rows) * sh.cols;
+        const std::vector<__half> xh = rand_half(static_cast<size_t>(B) * sh.cols, 1.0f);
+        DevBuf<__half> x_h(xh);
+        DevBuf<float> x_f(to_f32(xh));
+        DevBuf<__half> w_scratch(elems);
+        for (const WeightKind kind : {WeightKind::NVFP4, WeightKind::FP8, WeightKind::BF16}) {
+            DevBuf<uint8_t> nv_data(kind == WeightKind::NVFP4 ? rand_u8(elems / 2) : std::vector<uint8_t>(1));
+            DevBuf<uint8_t> nv_scales(kind == WeightKind::NVFP4 ? rand_nvfp4_scales(elems / 16) : std::vector<uint8_t>(1));
+            // E4M3 codes 0x00..0x77: finite and positive or, with the sign bit, negative.
+            std::vector<uint8_t> codes(1);
+            if (kind == WeightKind::FP8) {
+                codes = rand_u8(elems);
+                for (auto& c : codes) c = static_cast<uint8_t>((c & 0x80) | ((c & 0x7f) % 0x78));
+            }
+            DevBuf<uint8_t> fp8_data(codes);
+            DevBuf<float> fp8_scales(std::vector<float>(sh.rows, 1e-4f));
+            DevBuf<__nv_bfloat16> bf_data(kind == WeightKind::BF16 ? rand_bf16(elems, 0.02f) : std::vector<__nv_bfloat16>(1));
+
+            LinearWeight w = nvfp4_weight(nv_data, nv_scales, sh.rows, sh.cols);
+            w.kind = kind;
+            if (kind == WeightKind::FP8) { w.data = fp8_data.p; w.row_scales = fp8_scales.p; }
+            if (kind == WeightKind::BF16) w.data = bf_data.p;
+
+            DevBuf<float> y_pre(static_cast<size_t>(B) * sh.rows), y_dec(static_cast<size_t>(B) * sh.rows);
+            launch_prefill_gemm_h(w, x_h, y_pre, w_scratch, B, stream);
+            for (int p = 0, step = 0; p < B; ++step) {
+                const int b = std::min(decode_width(step), B - p);
+                const size_t xo = static_cast<size_t>(p) * sh.cols, yo = static_cast<size_t>(p) * sh.rows;
+                if (kind == WeightKind::BF16) launch_linear(w, x_f + xo, y_dec + yo, b, false, stream);
+                else launch_linear_h(w, x_h + xo, y_dec + yo, b, false, stream);
+                p += b;
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            char name[96];
+            snprintf(name, sizeof(name), "dense %s %dx%d",
+                     kind == WeightKind::NVFP4 ? "nvfp4" : kind == WeightKind::FP8 ? "fp8" : "bf16", sh.rows, sh.cols);
+            if (!check_err(name, rel_err(y_pre.host(), y_dec.host(), sh.rows), 5e-4, 1e-3)) return false;
+        }
+    }
+    printf("[PASS] test_prefill_decode_dense\n");
+    return true;
+}
+
+static bool test_prefill_decode_controller(cudaStream_t stream) {
+    constexpr int B = 40;
+    constexpr size_t N = static_cast<size_t>(B) * HIDDEN;
+    constexpr int DOWN_K = 2 * HIDDEN;
+    DevBuf<uint8_t> dd(rand_u8(GATE_RANK * DOWN_K / 2)), ds(rand_nvfp4_scales(GATE_RANK * DOWN_K / 16));
+    DevBuf<uint8_t> fd(rand_u8(HIDDEN * GATE_RANK / 2)), fs(rand_nvfp4_scales(HIDDEN * GATE_RANK / 16));
+    DevBuf<uint8_t> gd(rand_u8(HIDDEN * GATE_RANK / 2)), gs(rand_nvfp4_scales(HIDDEN * GATE_RANK / 16));
+    ControllerWeights cw;
+    cw.down_nvfp4 = nvfp4_weight(dd, ds, GATE_RANK, DOWN_K);
+    cw.forget_nvfp4 = nvfp4_weight(fd, fs, HIDDEN, GATE_RANK);
+    cw.gain_nvfp4 = nvfp4_weight(gd, gs, HIDDEN, GATE_RANK);
+
+    DevBuf<float> x(rand_f32(N, 1.0f)), saved(rand_f32(N, 1.0f)), prior(rand_f32(N, 1.0f)), query(rand_f32(HIDDEN, 1.0f));
+    DevBuf<__nv_bfloat16> post_norm(rand_bf16(HIDDEN, 0.1f, 1.0f));
+    DevBuf<float> msg(N), d(B * GATE_RANK), f(N), g(N), out(N);
+    DevBuf<__half> cat(2 * N), d_h(B * GATE_RANK), w_scratch(GATE_RANK * DOWN_K), h_pre(N), h_dec(N);
+
+    launch_prefill_controller_one(x, saved, prior, query, cw, post_norm, nullptr, h_pre, msg, cat, d, d_h, f, g,
+                                  w_scratch, B, stream);
+    for (int p = 0, step = 0; p < B; ++step) {
+        const int b = std::min(decode_width(step), B - p);
+        const size_t o = static_cast<size_t>(p) * HIDDEN;
+        float* xs[3] = {x + o, nullptr, nullptr};
+        float* outs[3] = {out + o, nullptr, nullptr};
+        __half* outs_h[3] = {h_dec + o, nullptr, nullptr};
+        const float* queries[3] = {query, nullptr, nullptr};
+        const ControllerWeights* cws[3] = {&cw, nullptr, nullptr};
+        const __nv_bfloat16* norms[3] = {post_norm, nullptr, nullptr};
+        launch_controller_nvfp4_batched(xs, saved + o, prior + o, queries, cws, norms, outs, outs_h, 1, msg, cat, d_h, b, stream);
+        p += b;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!check_err("controller nvfp4", rel_err(h_pre.host(), h_dec.host(), HIDDEN), 3e-4, 5e-4)) return false;
+    printf("[PASS] test_prefill_decode_controller\n");
+    return true;
+}
+
+static bool test_prefill_decode_sconv(cudaStream_t stream) {
+    // Chunks below, between and above the 16-slot ring and 32-row sizes, with and without ablation.
+    std::vector<float> dir = rand_f32(HIDDEN, 1.0f);
+    double norm = 0.0;
+    for (float v : dir) norm += static_cast<double>(v) * v;
+    for (float& v : dir) v = static_cast<float>(v / std::sqrt(norm));
+    DevBuf<float> abl_r(dir), abl_d(rand_f32(HIDDEN, 0.02f)), abl_p(std::vector<float>{0.8f, 0.1f, -1e9f, 0.0f});
+    DevBuf<__nv_bfloat16> w(rand_bf16(HIDDEN * 4, 0.3f));
+    DevBuf<int32_t> d_pos(1);
+    for (const int chunk : {8, 24, 40}) {
+        for (const bool ablate : {false, true}) {
+            const int total = 3 * chunk;
+            const size_t n = static_cast<size_t>(total) * HIDDEN;
+            DevBuf<float> src(rand_f32(n, 1.0f)), res(rand_f32(n, 1.0f)), o_pre(n), o_dec(n);
+            DevBuf<float> r_pre(SCONV_RING_SLOTS * HIDDEN), r_dec(SCONV_RING_SLOTS * HIDDEN);
+            const float* ar = ablate ? abl_r.p : nullptr;
+            const float* ad = ablate ? abl_d.p : nullptr;
+            const float* ap = ablate ? abl_p.p : nullptr;
+            for (int p = 0; p < total; p += chunk) {
+                const size_t o = static_cast<size_t>(p) * HIDDEN;
+                d_pos.set({p});
+                launch_prefill_sconv_post_res(src + o, 0, w, r_pre, res + o, o_pre + o, nullptr, nullptr, nullptr, 0, 0,
+                                              chunk, d_pos, ar, ad, ap, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            for (int p = 0, step = 0; p < total; ++step) {
+                const int b = std::min(decode_width(step), total - p);
+                const size_t o = static_cast<size_t>(p) * HIDDEN;
+                d_pos.set({p});
+                launch_mega_mlp_post_res(src + o, false, w, r_dec, res + o, o_dec + o, b, d_pos, ar, ad, ap, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                p += b;
+            }
+            char name[96];
+            snprintf(name, sizeof(name), "sconv residual chunk=%d ablate=%d", chunk, ablate ? 1 : 0);
+            if (!check_err(name, rel_err(o_pre.host(), o_dec.host(), HIDDEN), 1e-7, 1e-7)) return false;
+            TEST_CHECK(r_pre.host() == r_dec.host(), "%s: sconv rings differ", name);
+        }
+    }
+    printf("[PASS] test_prefill_decode_sconv\n");
+    return true;
+}
+
+// Weights shared by the attention tests.
+struct AttnWeights {
+    DevBuf<__nv_bfloat16> ks{rand_bf16(4 * KV_DIM, 0.3f)}, vs{rand_bf16(4 * KV_DIM, 0.3f)};
+    DevBuf<__nv_bfloat16> kp{rand_bf16(32 * HIDDEN, 0.005f)}, vp{rand_bf16(32 * HIDDEN, 0.005f)};
+    DevBuf<__nv_bfloat16> q_clip{rand_bf16(Q_DIM, 0.1f, 1.0f)}, r_clip{rand_bf16(R_DIM, 0.1f, 1.0f)};
+    DevBuf<__nv_bfloat16> rel{rand_bf16(D_REL * REL_EXTENT, 0.2f)};
+};
+
+constexpr size_t QRGS_ROW = Q_DIM + R_DIM + Q_DIM + NUM_HEADS;
+constexpr int LOCAL_CHUNK_MAX = 256; // same as PREFILL_LOCAL_ATTN_SUB in src/engine.hpp
+constexpr int LOCAL_CAP = SWA_WINDOW + LOCAL_CHUNK_MAX;
+
+// Caches, rings and outputs of one attention path. BF16 is the largest format, so it sizes the caches.
+struct AttnState {
+    DevBuf<float> k_ring, v_ring, qrgs;
+    DevBuf<uint8_t> kc, vc;
+    DevBuf<__half> k_sc, v_sc, out;
+    AttnState(int slots, size_t cache_tokens, size_t rows)
+        : k_ring(static_cast<size_t>(slots) * SCONV_RING_SLOTS * KV_DIM),
+          v_ring(static_cast<size_t>(slots) * SCONV_RING_SLOTS * KV_DIM), qrgs(rows * QRGS_ROW),
+          kc(cache_tokens * KV_DIM * 2), vc(cache_tokens * KV_DIM * 2),
+          k_sc(cache_tokens * KV_Q4_SCALES_PER_TOK), v_sc(cache_tokens * KV_Q4_SCALES_PER_TOK), out(rows * Q_DIM) {}
+};
+
+// Shuffled physical pages: a wrong page lookup must not go unnoticed.
+static std::vector<int32_t> shuffled_pages(int n) {
+    std::vector<int32_t> p(n);
+    for (int i = 0; i < n; ++i) p[i] = i;
+    for (int i = n - 1; i > 0; --i) std::swap(p[i], p[rng_next(g_rng) % static_cast<uint64_t>(i + 1)]);
+    return p;
+}
+
+static double differing_fraction(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    size_t d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d += a[i] != b[i];
+    return static_cast<double>(d) / static_cast<double>(a.size());
+}
+
+static bool run_prefill_decode_attention(const AttnWeights& w, bool global, KVFormat fmt, int T, int chunk, cudaStream_t stream) {
+    const int cap = global ? 2048 : LOCAL_CAP; // local: T > cap also covers the cache wrap
+    std::vector<int32_t> pt_host = shuffled_pages(cap / KV_PAGE_SIZE);
+    pt_host.resize(MAX_KV_PAGES, 0);
+    DevBuf<int32_t> page_table(pt_host);
+    const int32_t* pt = global ? page_table.p : nullptr;
+    const int window = global ? 0 : SWA_WINDOW;
+
+    // The dynamic sconv taps come from FP16 inputs in prefill and FP32 inputs in decode. FP16-exact
+    // inputs remove that rounding difference, so quantized caches can be compared tightly.
+    const std::vector<__half> kin = rand_half(static_cast<size_t>(T) * HIDDEN, 1.0f), vin = rand_half(static_cast<size_t>(T) * HIDDEN, 1.0f);
+    DevBuf<__half> kin_h(kin), vin_h(vin);
+    DevBuf<float> kin_f(to_f32(kin)), vin_f(to_f32(vin));
+    DevBuf<float> k_proj(rand_f32(static_cast<size_t>(T) * KV_DIM, 1.0f)), v_proj(rand_f32(static_cast<size_t>(T) * KV_DIM, 1.0f));
+    const std::vector<float> qrgs = rand_f32(static_cast<size_t>(T) * QRGS_ROW, 1.0f);
+    AttnState pre(1, cap, T), dec(1, cap, T);
+    pre.qrgs.set(qrgs);
+    dec.qrgs.set(qrgs);
+    DevBuf<float> taps(static_cast<size_t>(chunk) * 64), split(SPLIT_BUFFER_FLOATS);
+    DevBuf<__half> w_scratch(32 * HIDDEN);
+    DevBuf<int32_t> d_pos(1);
+
+    for (int p = 0; p < T;) {
+        const int b = std::min(chunk, T - p);
+        d_pos.set({p});
+        float* q = pre.qrgs + static_cast<size_t>(p) * QRGS_ROW;
+        float* kp = k_proj + static_cast<size_t>(p) * KV_DIM;
+        float* vp = v_proj + static_cast<size_t>(p) * KV_DIM;
+        if (global) {
+            launch_prefill_global_sconv_prep_store(
+                q, kp, vp, kin_h + static_cast<size_t>(p) * HIDDEN, vin_h + static_cast<size_t>(p) * HIDDEN,
+                w.ks, w.vs, w.kp, w.vp, pre.k_ring, pre.v_ring, w.q_clip, w.r_clip, pre.kc, pre.vc, pre.k_sc, pre.v_sc,
+                fmt, cap, taps, w_scratch, b, d_pos, stream, pt);
+        } else {
+            launch_prefill_local_sconv_prep_store(
+                q, kp, vp, w.ks, w.vs, pre.k_ring, pre.v_ring, w.q_clip, w.r_clip,
+                reinterpret_cast<__nv_bfloat16*>(pre.kc.p), reinterpret_cast<__nv_bfloat16*>(pre.vc.p), cap, b, d_pos, stream);
+        }
+        launch_prefill_flash_attn_tc(q, w.rel, pre.kc, pre.vc, pre.k_sc, pre.v_sc, fmt, pre.out + static_cast<size_t>(p) * Q_DIM,
+                                     cap, window, b, d_pos, stream, pt);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        p += b;
+    }
+    for (int p = 0, step = 0; p < T; ++step) {
+        const int b = std::min(decode_width(step), T - p);
+        d_pos.set({p});
+        float* q = dec.qrgs + static_cast<size_t>(p) * QRGS_ROW;
+        const float* kp = k_proj + static_cast<size_t>(p) * KV_DIM;
+        const float* vp = v_proj + static_cast<size_t>(p) * KV_DIM;
+        if (global) {
+            launch_mega_global_sconv_prep_store(
+                q, kp, vp, kin_f + static_cast<size_t>(p) * HIDDEN, vin_f + static_cast<size_t>(p) * HIDDEN,
+                w.ks, w.vs, w.kp, w.vp, dec.k_ring, dec.v_ring, w.q_clip, w.r_clip, dec.kc, dec.vc, dec.k_sc, dec.v_sc,
+                fmt, cap, b, d_pos, stream, nullptr, pt);
+        } else {
+            launch_mega_local_sconv_prep_store(
+                q, kp, vp, w.ks, w.vs, dec.k_ring, dec.v_ring, w.q_clip, w.r_clip,
+                reinterpret_cast<__nv_bfloat16*>(dec.kc.p), reinterpret_cast<__nv_bfloat16*>(dec.vc.p), cap, b, d_pos, stream);
+        }
+        launch_relative_attention_gated(q, w.rel, dec.kc, dec.vc, dec.k_sc, dec.v_sc, fmt, split, nullptr,
+                                        dec.out + static_cast<size_t>(p) * Q_DIM, cap, window, b, d_pos, stream, pt);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        p += b;
+    }
+
+    char name[96];
+    snprintf(name, sizeof(name), "%s attention %s T=%d chunk=%d", global ? "global" : "local", kv_format_name(fmt), T, chunk);
+    // Rounding can still move a few cached codes by one step, which shows up in single heads.
+    const bool q4 = fmt == KVFormat::Q4 || fmt == KVFormat::Q4D4;
+    const double tol_total = q4 ? 1.5e-3 : 5e-4;
+    const double tol_head = q4 ? 6e-2 : fmt == KVFormat::FP8 ? 1.5e-2 : 2e-3;
+    if (!check_err(name, rel_err(pre.out.host(), dec.out.host(), HEAD_DIM), tol_total, tol_head)) return false;
+    TEST_CHECK(pre.qrgs.host() == dec.qrgs.host(), "%s: clipped Q/R differ", name);
+    TEST_CHECK(pre.k_ring.host() == dec.k_ring.host() && pre.v_ring.host() == dec.v_ring.host(), "%s: K/V rings differ", name);
+    const double dk = differing_fraction(pre.kc.host(), dec.kc.host()), dv = differing_fraction(pre.vc.host(), dec.vc.host());
+    TEST_CHECK(dk <= 5e-4 && dv <= 5e-4, "%s: cache bytes differ (K %.1e, V %.1e)", name, dk, dv);
+    return true;
+}
+
+static bool test_prefill_decode_attention(cudaStream_t stream) {
+    const AttnWeights w;
+    // T crosses the 1024-token relative extent / window, and the local cache wrap at 1280.
+    if (!run_prefill_decode_attention(w, false, KVFormat::BF16, 1400, 24, stream)) return false;
+    if (!run_prefill_decode_attention(w, false, KVFormat::BF16, 1400, LOCAL_CHUNK_MAX, stream)) return false;
+    for (const KVFormat fmt : {KVFormat::BF16, KVFormat::FP8, KVFormat::Q4, KVFormat::Q4D4}) {
+        if (!run_prefill_decode_attention(w, true, fmt, 1400, fmt == KVFormat::Q4 ? 37 : 1024, stream)) return false;
+    }
+    printf("[PASS] test_prefill_decode_attention\n");
+    return true;
+}
+
+static bool test_prefill_decode_moe(cudaStream_t stream) {
+    // The router bias confines routing to the first E experts, so only those need weights.
+    constexpr int E = 12;
+    constexpr int B = 520; // several tiles per expert plus partial tiles
+    constexpr size_t UP = static_cast<size_t>(E) * 2 * INTERMEDIATE * HIDDEN;
+    constexpr size_t DOWN = static_cast<size_t>(E) * HIDDEN * INTERMEDIATE;
+    std::vector<float> bias = rand_f32(NUM_EXPERTS, 0.05f);
+    for (int e = 0; e < E; ++e) bias[e] += 2.0f;
+    DevBuf<float> d_bias(bias);
+    DevBuf<uint8_t> rd(rand_u8(NUM_EXPERTS * HIDDEN / 2)), rs(rand_nvfp4_scales(NUM_EXPERTS * HIDDEN / 16));
+    const LinearWeight router = nvfp4_weight(rd, rs, NUM_EXPERTS, HIDDEN);
+    DevBuf<__half> x(rand_half(static_cast<size_t>(B) * HIDDEN, 0.3f)), w_scratch(NUM_EXPERTS * HIDDEN);
+
+    for (const bool nvfp4 : {true, false}) {
+        auto codes = [&](size_t n) {
+            std::vector<uint8_t> c = rand_u8(nvfp4 ? n / 2 : n);
+            if (!nvfp4) for (auto& v : c) v = static_cast<uint8_t>((v & 0x80) | ((v & 0x7f) % 0x78));
+            return c;
+        };
+        auto scales = [&](size_t n) { return nvfp4 ? rand_nvfp4_scales(n / 16) : rand_u8_range(n / 32, 127 - 12, 4); };
+        DevBuf<uint8_t> up_d(codes(UP)), up_s(scales(UP)), down_d(codes(DOWN)), down_s(scales(DOWN));
+        std::vector<float> es(NUM_EXPERTS);
+        for (int e = 0; e < NUM_EXPERTS; ++e) es[e] = 0.004f * static_cast<float>(1 + e % 4);
+        DevBuf<float> expert_scale(es);
+        ExpertBank up, down;
+        up.is_nvfp4 = down.is_nvfp4 = nvfp4;
+        up.rows = 2 * INTERMEDIATE; up.cols = HIDDEN; up.data = up_d; up.scales = up_s;
+        down.rows = HIDDEN; down.cols = INTERMEDIATE; down.data = down_d; down.scales = down_s;
+        up.expert_scale = down.expert_scale = nvfp4 ? expert_scale.p : nullptr;
+
+        constexpr size_t R = static_cast<size_t>(B) * TOP_K;
+        DevBuf<float> logits(static_cast<size_t>(B) * NUM_EXPERTS), logits_dec(MTP_BLOCK_SIZE * NUM_EXPERTS);
+        DevBuf<int32_t> ids_pre(R), ids_dec(R), offsets(1024), sorted_tok(R), sorted_slot(R);
+        DevBuf<float> w_pre(R), w_dec(R), sorted_w(R), o_pre(static_cast<size_t>(B) * HIDDEN), o_dec(static_cast<size_t>(B) * HIDDEN);
+        DevBuf<__half> act(R * INTERMEDIATE), act_dec(static_cast<size_t>(MTP_BLOCK_SIZE) * TOP_K * INTERMEDIATE);
+
+        launch_prefill_gemm_h(router, x, logits, w_scratch, B, stream);
+        launch_prefill_route_and_sort(logits, d_bias, ids_pre, w_pre, offsets, sorted_tok, sorted_slot, sorted_w, B, stream);
+        launch_prefill_moe_gate_up_h(up, x, offsets, sorted_tok, sorted_slot, act, B, stream);
+        launch_prefill_moe_down_h(down, act, offsets, sorted_tok, sorted_slot, sorted_w, o_pre, B, stream);
+        for (int p = 0, step = 0; p < B; ++step) {
+            const int b = std::min(decode_width(step), B - p);
+            const __half* xb = x + static_cast<size_t>(p) * HIDDEN;
+            int32_t* ids = ids_dec + p * TOP_K;
+            float* rw = w_dec + p * TOP_K;
+            launch_route_topk_nvfp4(xb, router, d_bias, logits_dec, ids, rw, nullptr, nullptr, b, stream);
+            launch_moe_gate_up_h(up, xb, ids, nullptr, act_dec, b, stream);
+            launch_moe_down_h(down, act_dec, ids, rw, nullptr, o_dec + static_cast<size_t>(p) * HIDDEN, b, stream, true);
+            p += b;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        // Router logits of the two paths round differently, so near-ties may pick another 8th expert.
+        std::vector<int32_t> ia = ids_pre.host(), ib = ids_dec.host();
+        const std::vector<float> lg = logits.host();
+        std::vector<char> differs(B, 0);
+        int n_diff = 0;
+        for (int r = 0; r < B; ++r) {
+            std::sort(ia.begin() + r * TOP_K, ia.begin() + (r + 1) * TOP_K);
+            std::sort(ib.begin() + r * TOP_K, ib.begin() + (r + 1) * TOP_K);
+            TEST_CHECK(ia[r * TOP_K] >= 0 && ia[(r + 1) * TOP_K - 1] < E, "row %d routed outside the biased experts", r);
+            if (std::equal(ia.begin() + r * TOP_K, ia.begin() + (r + 1) * TOP_K, ib.begin() + r * TOP_K)) continue;
+            differs[r] = 1;
+            ++n_diff;
+            std::vector<float> score(NUM_EXPERTS);
+            for (int e = 0; e < NUM_EXPERTS; ++e) score[e] = 1.0f / (1.0f + std::exp(-lg[static_cast<size_t>(r) * NUM_EXPERTS + e])) + bias[e];
+            std::sort(score.begin(), score.end(), [](float a, float b) { return a > b; });
+            TEST_CHECK(score[TOP_K - 1] - score[TOP_K] <= 2e-4f, "row %d: expert sets differ with a score gap of %.1e", r, score[TOP_K - 1] - score[TOP_K]);
+        }
+        TEST_CHECK(n_diff <= B / 50, "%d of %d rows route differently", n_diff, B);
+        // MXFP8 decode rounds activations and weights to BF16, prefill to FP16: about 3e-3.
+        const double tol = nvfp4 ? 5e-4 : 6e-3;
+        if (!check_err(nvfp4 ? "moe nvfp4" : "moe mxfp8", rel_err(o_pre.host(), o_dec.host(), HIDDEN, &differs), tol, tol)) return false;
+
+        // The order in which experts and rows are summed must not show in the result.
+        const std::vector<float> want = o_pre.host();
+        const std::vector<int32_t> off = offsets.host(), tok0 = sorted_tok.host(), slot0 = sorted_slot.host();
+        const std::vector<float> w0 = sorted_w.host();
+        for (int run = 0; run < 8; ++run) {
+            std::vector<int32_t> tok = tok0, slot = slot0;
+            std::vector<float> w = w0;
+            for (int e = 0; e < NUM_EXPERTS; ++e) {
+                const int n = off[e + 1] - off[e];
+                for (int i = 0; i < n; ++i) {
+                    const int src = off[e] + (i + run * 37) % n, dst = off[e] + (run & 1 ? n - 1 - i : i);
+                    tok[dst] = tok0[src]; slot[dst] = slot0[src]; w[dst] = w0[src];
+                }
+            }
+            DevBuf<int32_t> d_tok(tok), d_slot(slot);
+            DevBuf<float> d_w(w);
+            launch_prefill_moe_gate_up_h(up, x, offsets, d_tok, d_slot, act, B, stream);
+            launch_prefill_moe_down_h(down, act, offsets, d_tok, d_slot, d_w, o_pre, B, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const std::vector<float> got = o_pre.host();
+            TEST_CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0, "moe output depends on summing order (run %d)", run);
+        }
+    }
+    printf("[PASS] test_prefill_decode_moe\n");
+    return true;
+}
+
+// ============================================================================
+// Test (e): batched decode attention equals single-slot decode attention bit for bit
+// ============================================================================
+
+struct BatchCase {
+    std::vector<int> pos, width;
+    int ctx_bucket;
+    int qbox_topk;
+};
+
+static bool run_batched_vs_single(const AttnWeights& w, bool global, KVFormat fmt, const BatchCase& c, cudaStream_t stream) {
+    const int n_seq = static_cast<int>(c.pos.size());
+    const int cap = global ? 8192 : LOCAL_CAP;
+    const size_t cache_tokens = global ? cap : static_cast<size_t>(MAX_BATCH_SLOTS) * cap;
+    const bool qbox = c.qbox_topk > 0;
+
+    std::vector<int32_t> pages = shuffled_pages(cap / KV_PAGE_SIZE), pt(static_cast<size_t>(MAX_BATCH_SLOTS) * MAX_KV_PAGES, 0);
+    std::vector<int> slot(n_seq);
+    std::vector<BatchSeqMeta> seq_meta;
+    std::vector<BatchTokenMeta> tok_meta;
+    size_t next_page = 0;
+    int max_w = 0;
+    for (int i = 0; i < n_seq; ++i) {
+        slot[i] = (i * 3 + 1) % MAX_BATCH_SLOTS;
+        if (global) {
+            for (int p = 0; p * KV_PAGE_SIZE < c.pos[i] + c.width[i]; ++p) {
+                TEST_CHECK(next_page < pages.size(), "test cache too small");
+                pt[static_cast<size_t>(slot[i]) * MAX_KV_PAGES + p] = pages[next_page++];
+            }
+        }
+        seq_meta.push_back({slot[i], c.pos[i], static_cast<int32_t>(tok_meta.size()), c.width[i]});
+        for (int j = 0; j < c.width[i]; ++j) tok_meta.push_back({slot[i], c.pos[i] + j, j, i});
+        max_w = std::max(max_w, c.width[i]);
+    }
+    const int B = static_cast<int>(tok_meta.size());
+    TEST_CHECK(B <= MTP_BLOCK_SIZE, "at most %d rows per batched step", MTP_BLOCK_SIZE);
+    DevBuf<int32_t> page_table(pt), d_pos(1);
+    DevBuf<BatchSeqMeta> d_seq(seq_meta);
+    DevBuf<BatchTokenMeta> d_tok(tok_meta);
+
+    const std::vector<float> qrgs = rand_f32(B * QRGS_ROW, 1.0f);
+    DevBuf<float> k_proj(rand_f32(static_cast<size_t>(B) * KV_DIM, 1.0f)), v_proj(rand_f32(static_cast<size_t>(B) * KV_DIM, 1.0f));
+    DevBuf<float> k_in(rand_f32(static_cast<size_t>(B) * HIDDEN, 1.0f)), v_in(rand_f32(static_cast<size_t>(B) * HIDDEN, 1.0f));
+    // History blocks are reused with a rotating offset to keep the inputs small.
+    constexpr int HIST = 256;
+    DevBuf<float> hk(rand_f32(HIST * KV_DIM, 1.0f)), hv(rand_f32(HIST * KV_DIM, 1.0f)), hx(rand_f32(HIST * HIDDEN, 1.0f));
+    DevBuf<float> hq(MTP_BLOCK_SIZE * QRGS_ROW), split(SPLIT_BUFFER_FLOATS);
+
+    const int sel_stride = static_cast<int>(qbox_sel_capacity(static_cast<uint32_t>(c.qbox_topk)));
+    DevBuf<int32_t> sel_pages(static_cast<size_t>(MAX_BATCH_SLOTS) * NUM_KV_HEADS * std::max(1, sel_stride));
+    DevBuf<int32_t> sel_counts(MAX_BATCH_SLOTS * NUM_KV_HEADS);
+
+    AttnState batched(MAX_BATCH_SLOTS, cache_tokens, B), single(MAX_BATCH_SLOTS, cache_tokens, B);
+    for (AttnState* s : {&batched, &single}) {
+        s->qrgs.set(qrgs);
+        DevBuf<KVPageBox> boxes(static_cast<size_t>(cap / KV_PAGE_SIZE) * NUM_KV_HEADS);
+        KVPageBox* qb = qbox ? boxes.p : nullptr;
+        auto store_one = [&](int i, int p, int b, float* q, const float* kp, const float* vp, const float* ki, const float* vi) {
+            const size_t ring = static_cast<size_t>(slot[i]) * SCONV_RING_SLOTS * KV_DIM;
+            const size_t local = static_cast<size_t>(slot[i]) * cap * KV_DIM;
+            d_pos.set({p});
+            if (global) {
+                launch_mega_global_sconv_prep_store(
+                    q, kp, vp, ki, vi, w.ks, w.vs, w.kp, w.vp, s->k_ring + ring, s->v_ring + ring, w.q_clip, w.r_clip,
+                    s->kc, s->vc, s->k_sc, s->v_sc, fmt, cap, b, d_pos, stream, nullptr,
+                    page_table + static_cast<size_t>(slot[i]) * MAX_KV_PAGES, nullptr, qb);
+            } else {
+                launch_mega_local_sconv_prep_store(
+                    q, kp, vp, w.ks, w.vs, s->k_ring + ring, s->v_ring + ring, w.q_clip, w.r_clip,
+                    reinterpret_cast<__nv_bfloat16*>(s->kc.p) + local, reinterpret_cast<__nv_bfloat16*>(s->vc.p) + local,
+                    cap, b, d_pos, stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+        for (int i = 0; i < n_seq; ++i) {
+            for (int p = 0; p < c.pos[i];) {
+                const int b = std::min(MTP_BLOCK_SIZE, c.pos[i] - p);
+                const size_t o = static_cast<size_t>((p * 5 + i * 24) % (HIST - MTP_BLOCK_SIZE));
+                store_one(i, p, b, hq, hk + o * KV_DIM, hv + o * KV_DIM, hx + o * HIDDEN, hx + o * HIDDEN);
+                p += b;
+            }
+        }
+        if (s == &batched) {
+            if (global) {
+                launch_mega_global_sconv_prep_store(
+                    s->qrgs, k_proj, v_proj, k_in, v_in, w.ks, w.vs, w.kp, w.vp, s->k_ring, s->v_ring, w.q_clip, w.r_clip,
+                    s->kc, s->vc, s->k_sc, s->v_sc, fmt, cap, B, d_pos, stream, d_tok, page_table, nullptr, qb);
+            } else {
+                launch_mega_local_sconv_prep_store(
+                    s->qrgs, k_proj, v_proj, w.ks, w.vs, s->k_ring, s->v_ring, w.q_clip, w.r_clip,
+                    reinterpret_cast<__nv_bfloat16*>(s->kc.p), reinterpret_cast<__nv_bfloat16*>(s->vc.p), cap, B, d_pos, stream, d_tok);
+            }
+            launch_relative_attention_gated_batched(
+                s->qrgs, w.rel, s->kc, s->vc, s->k_sc, s->v_sc, fmt, split, nullptr, s->out, cap, global ? 0 : SWA_WINDOW,
+                B, n_seq, max_w, d_seq, d_tok, global ? page_table.p : nullptr, stream, c.ctx_bucket,
+                qb, sel_pages, sel_counts, c.qbox_topk, sel_stride);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            continue;
+        }
+        for (int i = 0; i < n_seq; ++i) {
+            const size_t o = static_cast<size_t>(seq_meta[i].batch_off);
+            store_one(i, c.pos[i], c.width[i], s->qrgs + o * QRGS_ROW, k_proj + o * KV_DIM, v_proj + o * KV_DIM,
+                      k_in + o * HIDDEN, v_in + o * HIDDEN);
+            const size_t local = global ? 0 : static_cast<size_t>(slot[i]) * cap * KV_DIM * 2;
+            launch_relative_attention_gated(
+                s->qrgs + o * QRGS_ROW, w.rel, s->kc + local, s->vc + local, s->k_sc, s->v_sc, fmt, split, nullptr,
+                s->out + o * Q_DIM, cap, global ? 0 : SWA_WINDOW, c.width[i], d_pos, stream,
+                global ? page_table + static_cast<size_t>(slot[i]) * MAX_KV_PAGES : nullptr,
+                qb, sel_pages, sel_counts, c.qbox_topk, sel_stride);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
+
+    const std::vector<__half> a = batched.out.host(), b = single.out.host();
+    char name[96];
+    snprintf(name, sizeof(name), "%s %s seqs=%d rows=%d bucket=%d qbox=%d", global ? "global" : "local",
+             kv_format_name(fmt), n_seq, B, c.ctx_bucket, c.qbox_topk);
+    if (!check_err(name, rel_err(a, b, HEAD_DIM), 0.0, 0.0)) return false;
+    TEST_CHECK(batched.kc.host() == single.kc.host() && batched.vc.host() == single.vc.host(), "%s: caches differ", name);
+    return true;
+}
+
+static bool test_batched_vs_single_attention(cudaStream_t stream) {
+    const AttnWeights w;
+    for (const KVFormat fmt : {KVFormat::BF16, KVFormat::FP8, KVFormat::Q4, KVFormat::Q4D4}) {
+        if (!run_batched_vs_single(w, true, fmt, {{300, 1100, 2490, 1023}, {1, 3, 2, 2}, 2, 0}, stream)) return false;
+        if (!run_batched_vs_single(w, true, fmt, {{1500, 3000}, {7, 1}, 2, 2}, stream)) return false;
+    }
+    if (!run_batched_vs_single(w, true, KVFormat::FP8, {{1016, 511}, {4, 4}, 1, 0}, stream)) return false;
+    if (!run_batched_vs_single(w, true, KVFormat::FP8, {{40, 200, 100, 9}, {2, 2, 2, 2}, 0, 0}, stream)) return false;
+    if (!run_batched_vs_single(w, false, KVFormat::BF16, {{300, 1100, 1276, 2490}, {1, 3, 2, 2}, 2, 0}, stream)) return false;
+    if (!run_batched_vs_single(w, false, KVFormat::BF16, {{2559}, {8}, 2, 0}, stream)) return false;
+    if (!run_batched_vs_single(w, false, KVFormat::BF16, {{40, 200, 100, 9}, {2, 2, 2, 2}, 0, 0}, stream)) return false;
+    printf("[PASS] test_batched_vs_single_attention\n");
+    return true;
+}
+
+// ============================================================================
+// Test (f): vision attention against a plain FP32 online-softmax reference, and encoder failure handling
+// ============================================================================
+
+// One query row per warp, scalar FP32. Grid = dim3(ceil(S / 4), VIS_HEADS), Block = 128.
+__global__ void __launch_bounds__(128)
+test_vis_attn_ref_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ out,
+    int S) {
+    const int head = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= S) return;
+    const size_t head_off = (size_t)head * S * VIS_HEAD_DIM;
+    const __nv_bfloat16* qp = q + head_off + (size_t)row * VIS_HEAD_DIM + lane;
+    const float q0 = __bfloat162float(qp[0]) * 0.125f, q1 = __bfloat162float(qp[32]) * 0.125f;
+    float m = -1e30f, l = 0.0f, o0 = 0.0f, o1 = 0.0f;
+    for (int j = 0; j < S; ++j) {
+        const __nv_bfloat16* kp = k + head_off + (size_t)j * VIS_HEAD_DIM + lane;
+        const __nv_bfloat16* vp = v + head_off + (size_t)j * VIS_HEAD_DIM + lane;
+        const float s = warp_sum(q0 * __bfloat162float(kp[0]) + q1 * __bfloat162float(kp[32]));
+        const float m_new = fmaxf(m, s);
+        const float alpha = __expf(m - m_new);
+        const float p = __expf(s - m_new);
+        l = l * alpha + p;
+        o0 = o0 * alpha + p * __bfloat162float(vp[0]);
+        o1 = o1 * alpha + p * __bfloat162float(vp[32]);
+        m = m_new;
+    }
+    __nv_bfloat16* dst = out + (size_t)row * VIS_HIDDEN + head * VIS_HEAD_DIM + lane;
+    dst[0] = __float2bfloat16(o0 / l);
+    dst[32] = __float2bfloat16(o1 / l);
+}
+
+static bool test_vision_attention(cudaStream_t stream) {
+    constexpr int GUARD = 256;
+    // Query scales give flat, mixed, peaked and near one-hot attention.
+    for (const float q_sigma : {1.0f, 4.0f, 12.0f, 300.0f}) {
+        RelErr worst;
+        for (const int S : {1, 5, 16, 17, 63, 64, 65, 127, 128, 129, 1025}) {
+            const size_t n = static_cast<size_t>(S) * VIS_HIDDEN;
+            DevBuf<__nv_bfloat16> q(rand_bf16(n, q_sigma)), k(rand_bf16(n, 1.5f)), v(rand_bf16(n, 1.0f, 0.2f));
+            DevBuf<__nv_bfloat16> ref(n), out(n + GUARD);
+            CUDA_CHECK(cudaMemset(out, 0x5a, (n + GUARD) * 2));
+            test_vis_attn_ref_kernel<<<dim3((S + 3) / 4, VIS_HEADS), 128, 0, stream>>>(q, k, v, ref, S);
+            launch_vision_attention(q, k, v, out, S, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<__nv_bfloat16> got = out.host();
+            for (int i = 0; i < GUARD; ++i) TEST_CHECK(__bfloat16_as_ushort(got[n + i]) == 0x5a5a, "S=%d: write past the output", S);
+            got.resize(n);
+            const RelErr r = rel_err(got, ref.host(), VIS_HEAD_DIM);
+            worst.finite &= r.finite;
+            worst.total = std::max(worst.total, r.total);
+            worst.worst = std::max(worst.worst, r.worst);
+        }
+        char name[96];
+        snprintf(name, sizeof(name), "vision attention q_sigma=%g, S=1..1025", q_sigma);
+        // BF16 output rounding alone gives about 1.7e-3 against exact arithmetic.
+        if (!check_err(name, worst, 3e-3, 8e-3)) return false;
+    }
+    printf("[PASS] test_vision_attention\n");
+    return true;
+}
+
+static bool test_vision_encode_alloc_failure(cudaStream_t stream) {
+    DevBuf<__nv_bfloat16> vec(rand_bf16(VIS_INTERMEDIATE, 0.1f, 1.0f)), bias(rand_bf16(VIS_INTERMEDIATE, 0.02f));
+    DevBuf<__nv_bfloat16> mat(rand_bf16(static_cast<size_t>(VIS_PROJ_HIDDEN) * VIS_PROJ_HIDDEN, 0.02f));
+    VisionWeights vw; // every tensor aliases one of three random buffers
+    vw.loaded = true;
+    vw.class_embedding = vw.cls_position_embedding = vw.ln_pre_w = vec;
+    vw.ln_pre_b = bias;
+    vw.patch_embedding = vw.position_embedding = vw.proj_in = vw.proj_out = mat;
+    for (VisionLayerWeights& l : vw.layers) {
+        l.ln_1_w = l.ln_2_w = vec;
+        l.ls_1_gamma = l.ls_2_gamma = l.ln_1_b = l.ln_2_b = l.qkv_b = l.out_proj_b = l.c_fc_b = l.c_proj_b = bias;
+        l.qkv_w = l.out_proj_w = l.c_fc_w = l.c_proj_w = mat;
+    }
+    constexpr int ROWS = 3, COLS = 5;
+    DevBuf<__nv_bfloat16> patches(rand_bf16(static_cast<size_t>(ROWS) * COLS * VIS_MERGE_SIZE * VIS_MERGE_SIZE * VIS_PATCH_DIM, 1.0f));
+    DevBuf<float> before(ROWS * COLS * HIDDEN), after(ROWS * COLS * HIDDEN);
+    TEST_CHECK(launch_vision_encode(vw, patches, ROWS, COLS, before, stream) == cudaSuccess, "encode failed");
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    // 4096 x 4096 tokens need over 1 TiB of workspace. The call must fail before touching any input.
+    const cudaError_t err = launch_vision_encode(vw, patches, 4096, 4096, after, stream);
+    TEST_CHECK(err != cudaSuccess, "oversized encode reported success");
+    TEST_CHECK(cudaGetLastError() == cudaSuccess, "allocation failure left the last error set");
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    TEST_CHECK(launch_vision_encode(vw, patches, ROWS, COLS, after, stream) == cudaSuccess, "encode after failure failed");
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!check_err("vision encode after failed allocation", rel_err(after.host(), before.host(), HIDDEN), 0.0, 0.0)) return false;
+    printf("[PASS] test_vision_encode_alloc_failure: returned \"%s\"\n", cudaGetErrorString(err));
+    return true;
+}
+
+// ============================================================================
+// Speculative decoding: width selector, and the distribution of what draft + verify emit
+// ============================================================================
+
+__global__ void test_mark_branch_kernel(int32_t* out, int32_t value) { *out = value; }
+
+static bool test_adaptive_selector(cudaStream_t stream) {
+    constexpr float TH = 0.5f; // width 2 needs conf[0] >= 0.85 * TH = 0.425
+    const struct { float conf[MTP_MAX_DRAFTS]; int32_t width; } cases[] = {
+        {{0.42f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f}, 1}, // later values are stale and must not count
+        {{0.43f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f}, 2},
+        {{0.9f, 0.49f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f}, 2},
+        {{0.5f, 0.5f, 0.49f, 0.9f, 0.9f, 0.9f, 0.9f}, 3},
+        {{0.9f, 0.9f, 0.9f, 0.49f, 0.9f, 0.9f, 0.9f}, 4},
+        {{0.9f, 0.9f, 0.9f, 0.9f, 0.49f, 0.9f, 0.9f}, 5}, // conf[4] has seen draft 3, so draft 3 must be verified
+        {{0.9f, 0.9f, 0.9f, 0.5f, 0.5f, 0.0f, 0.0f}, 8},
+    };
+    DevBuf<int32_t> anchor(std::vector<int32_t>{100}), drafts(std::vector<int32_t>{101, 102, 103, 104, 105, 106, 107});
+    DevBuf<int32_t> tokens(MTP_BLOCK_SIZE), width(1), branch(1);
+    DevBuf<float> conf(MTP_MAX_DRAFTS);
+    AdaptiveGraph* graph = nullptr;
+    CUDA_CHECK(adaptive_graph_create(anchor, drafts, conf, TH, tokens, width, stream, &graph));
+    for (int bi = 0; bi < ADAPTIVE_BRANCHES; ++bi) {
+        CUDA_CHECK(adaptive_graph_branch_begin(graph, bi, stream));
+        test_mark_branch_kernel<<<1, 1, 0, stream>>>(branch, ADAPTIVE_WIDTHS[bi]);
+        CUDA_CHECK(adaptive_graph_branch_end(stream));
+    }
+    CUDA_CHECK(adaptive_graph_instantiate(graph));
+    for (const auto& c : cases) {
+        conf.set(std::vector<float>(c.conf, c.conf + MTP_MAX_DRAFTS));
+        tokens.set(std::vector<int32_t>(MTP_BLOCK_SIZE, -7));
+        branch.set({-1});
+        CUDA_CHECK(adaptive_graph_launch(graph, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const int32_t w = width.host()[0], ran = branch.host()[0];
+        TEST_CHECK(w == c.width && ran == c.width, "expected width %d, selector chose %d and ran branch %d", c.width, w, ran);
+        const std::vector<int32_t> t = tokens.host();
+        for (int i = 0; i < MTP_BLOCK_SIZE; ++i)
+            TEST_CHECK(t[i] == (i < w ? 100 + i : -7), "width %d: token %d is %d", w, i, t[i]);
+    }
+    adaptive_graph_destroy(graph);
+    printf("[PASS] test_adaptive_selector: all %d branches\n", ADAPTIVE_BRANCHES);
+    return true;
+}
+
+// Observed tokens against p, pooling every token whose expected count is below 5.
+static bool check_distribution(const char* name, const std::vector<int32_t>& seen, const std::vector<double>& p) {
+    std::vector<double> count(p.size(), 0.0);
+    for (const int32_t t : seen) {
+        TEST_CHECK(t >= 0 && t < static_cast<int32_t>(p.size()) && p[t] > 0.0, "%s: token %d has probability 0", name, t);
+        count[t] += 1.0;
+    }
+    const double n = static_cast<double>(seen.size());
+    double chi2 = 0.0, rest_e = 0.0, rest_c = 0.0;
+    int df = -1;
+    for (size_t i = 0; i < p.size(); ++i) {
+        const double e = p[i] * n;
+        if (e < 5.0) { rest_e += e; rest_c += count[i]; continue; }
+        chi2 += (count[i] - e) * (count[i] - e) / e;
+        df += 1;
+    }
+    if (rest_e >= 5.0) { chi2 += (rest_c - rest_e) * (rest_c - rest_e) / rest_e; df += 1; }
+    const double limit = df + 5.0 * std::sqrt(2.0 * df) + 10.0; // seeds are fixed; chance level is far below 1e-6
+    printf("  %-34s n=%-6.0f chi2=%.1f df=%d limit=%.1f\n", name, n, chi2, df, limit);
+    TEST_CHECK(df > 0 && chi2 < limit, "%s: wrong distribution, chi2 %.1f over limit %.1f (df %d)", name, chi2, limit, df);
+    return true;
+}
+
+// Runs launch_dspark_draft, the adaptive selector and the verify step on a model whose p and q are known:
+// all weights are zero except the biases, plus one Markov term that makes the drafter confident after STICKY.
+static bool test_speculative_distribution(cudaStream_t stream) {
+    constexpr int V = 20000, VD = 18000, HOT = 40, STICKY = 0, STEPS = 6000; // V spans every sampling block
+    constexpr float TH = 0.5f;
+    std::vector<float> lp(V, -40.0f), lq(VD);
+    for (int i = 0; i < HOT; ++i) lp[i * 487] = rng_normal();
+    lp[STICKY] = 3.0f;
+    // The draft vocabulary drops every 10th token, except token 0.
+    std::vector<int32_t> ids, inv(V, -1);
+    for (int v = 0; v < V; ++v) {
+        if (v % 10 == 9 || static_cast<int>(ids.size()) == VD) continue;
+        inv[v] = static_cast<int32_t>(ids.size());
+        ids.push_back(v);
+    }
+    TEST_CHECK(static_cast<int>(ids.size()) == VD && inv[STICKY] == STICKY, "bad draft vocabulary");
+    for (int j = 0; j < VD; ++j) lq[j] = lp[ids[j]] + (j == STICKY ? 0.0f : 0.7f * rng_normal());
+
+    std::vector<__nv_bfloat16> unembed(static_cast<size_t>(V) * HIDDEN, __float2bfloat16(0.0f));
+    for (int v = 0; v < V; ++v) {
+        unembed[static_cast<size_t>(v) * HIDDEN] = __float2bfloat16(lp[v]);
+        lp[v] = FINAL_SOFTCAP * tanhf(__bfloat162float(unembed[static_cast<size_t>(v) * HIDDEN]) / FINAL_SOFTCAP);
+    }
+    std::vector<__nv_bfloat16> fold(static_cast<size_t>(VD) * 256, __float2bfloat16(0.0f));
+    fold[static_cast<size_t>(STICKY) * 256] = __float2bfloat16(2.5f);
+    std::vector<__nv_bfloat16> w1(static_cast<size_t>(V) * MTP_MARKOV_RANK, __float2bfloat16(0.0f));
+    w1[static_cast<size_t>(STICKY) * MTP_MARKOV_RANK] = __float2bfloat16(4.0f);
+    std::vector<__nv_bfloat16> rnn(768 * 512, __float2bfloat16(0.0f));
+    rnn[512 * 512 + 256] = __float2bfloat16(1.0f); // lat[0] = tanh(w1[prev][0])
+
+    DevBuf<__nv_bfloat16> zero(static_cast<size_t>(2 * MTP_INTERMEDIATE) * HIDDEN), d_unembed(unembed), d_fold(fold), d_w1(w1), d_rnn(rnn);
+    DevBuf<float> d_lq(lq);
+    DevBuf<int32_t> d_ids(ids), d_inv(inv);
+    const auto linear = [](int rows, int cols, __nv_bfloat16* data) {
+        LinearWeight w;
+        w.rows = rows; w.cols = cols; w.data = data;
+        return w;
+    };
+    ModelWeights mw;
+    mw.embed = mw.embed_norm = zero;
+    DsparkWeights& dw = mw.dspark;
+    dw.loaded = true;
+    dw.mask_embed = dw.norm_w = dw.rnn_w_h = dw.rnn_w_f = dw.rnn_bias = zero;
+    dw.markov_w1 = d_w1;
+    dw.rnn_w_sp = d_rnn;
+    dw.draft_vocab_size = VD;
+    dw.draft_vocab_ids = d_ids;
+    dw.unembed_draft = linear(VD, HIDDEN, zero);
+    dw.fold_w = linear(VD, MTP_MARKOV_RANK, d_fold);
+    dw.fold_b = d_lq;
+    for (int l = 0; l < MTP_LAYERS; ++l) {
+        DsparkLayerWeights& dl = dw.layers[l];
+        dl.is_local = is_mtp_local_layer(l);
+        dl.input_norm = dl.post_norm = dl.q_norm = dl.k_norm = zero;
+        dl.w_qkv = linear(DSPARK_QKV_OUT_DIM, HIDDEN, zero);
+        dl.w_o = linear(HIDDEN, Q_DIM, zero);
+        dl.w_gu = linear(2 * MTP_INTERMEDIATE, HIDDEN, zero);
+        dl.w_down = linear(HIDDEN, MTP_INTERMEDIATE, zero);
+    }
+    const LinearWeight head = linear(V, HIDDEN, d_unembed);
+
+    constexpr int CAP = 2 * SWA_WINDOW;
+    DevBuf<__nv_bfloat16> kv(static_cast<size_t>(CAP) * KV_DIM);
+    void* ctx[MTP_LAYERS] = {kv, kv, kv};
+    const __half* ctx_scale[MTP_LAYERS] = {};
+    int cap[MTP_LAYERS] = {CAP, CAP, CAP};
+    std::vector<float> xh(MTP_BLOCK_SIZE * HIDDEN, 0.0f);
+    for (int b = 0; b < MTP_BLOCK_SIZE; ++b) xh[b * HIDDEN] = 1.0f;
+    DevBuf<float> x(xh), split(SPLIT_BUFFER_FLOATS), ring(SCONV_RING_SLOTS * HIDDEN), ws((1 << 20) + MTP_MAX_DRAFTS * VD);
+    DevBuf<float> conf(MTP_MAX_DRAFTS), probs(static_cast<size_t>(MTP_BLOCK_SIZE) * VD), q_sel(MTP_BLOCK_SIZE);
+    DevBuf<float> logits(static_cast<size_t>(MTP_BLOCK_SIZE) * V), blk_val(MTP_BLOCK_SIZE * 1024);
+    DevBuf<int32_t> blk_idx(MTP_BLOCK_SIZE * 1024), anchor(1), pos(1), drafts(MTP_BLOCK_SIZE), is_delta(1);
+    DevBuf<int32_t> fed(MTP_BLOCK_SIZE), next(MTP_BLOCK_SIZE), emitted(MTP_BLOCK_SIZE), n_emitted(1), width(1);
+    DevBuf<SampleConfig> cfg(1);
+
+    const auto verify = [&](int B) {
+        launch_lm_head_argmax(head, x, next, logits, blk_val, blk_idx, cfg, pos, drafts, probs, q_sel, is_delta, d_inv, VD, B, stream);
+        launch_spec_verify(next, drafts, B, emitted, n_emitted, pos, anchor, stream);
+    };
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t draft_exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    launch_dspark_draft(mw, anchor, pos, MTP_MAX_DRAFTS, ctx, ctx, ctx_scale, ctx_scale, cap, KVFormat::BF16, split, ring, ws,
+                        drafts, conf, TH, cfg, probs, q_sel, is_delta, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+    CUDA_CHECK(cudaGraphInstantiate(&draft_exec, g, 0));
+    CUDA_CHECK(cudaGraphDestroy(g));
+    AdaptiveGraph* graph = nullptr;
+    CUDA_CHECK(adaptive_graph_create(anchor, drafts, conf, TH, fed, width, stream, &graph));
+    for (int bi = 0; bi < ADAPTIVE_BRANCHES; ++bi) {
+        CUDA_CHECK(adaptive_graph_branch_begin(graph, bi, stream));
+        verify(ADAPTIVE_WIDTHS[bi]);
+        CUDA_CHECK(adaptive_graph_branch_end(stream));
+    }
+    CUDA_CHECK(adaptive_graph_instantiate(graph));
+
+    struct Step { int32_t next[MTP_BLOCK_SIZE], emitted[MTP_BLOCK_SIZE], n, width; };
+    const auto set_step = [&](const SampleConfig& c) {
+        cfg.set({c});
+        pos.set({100});
+        anchor.set({STICKY});
+    };
+    const auto read_step = [&] {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        Step s{};
+        const auto nx = next.host(), em = emitted.host();
+        std::copy(nx.begin(), nx.end(), s.next);
+        std::copy(em.begin(), em.end(), s.emitted);
+        s.n = n_emitted.host()[0];
+        s.width = width.host()[0];
+        return s;
+    };
+    const auto spec_step = [&](const SampleConfig& c) {
+        set_step(c);
+        CUDA_CHECK(cudaGraphLaunch(draft_exec, stream));
+        CUDA_CHECK(adaptive_graph_launch(graph, stream));
+        return read_step();
+    };
+
+    const int32_t top = static_cast<int32_t>(std::max_element(lp.begin(), lp.end()) - lp.begin());
+    for (const SampleConfig& c : {SampleConfig{0.0f, 1.0f, 0, 0, 1}, SampleConfig{1.0f, 1.0f, 1, 0, 1}}) {
+        const Step s = spec_step(c);
+        TEST_CHECK(s.n >= 1 && s.n <= s.width, "greedy: %d tokens from width %d", s.n, s.width);
+        for (int b = 0; b < s.width; ++b) TEST_CHECK(s.next[b] == top, "greedy row %d is %d, expected %d", b, s.next[b], top);
+    }
+
+    const struct { const char* name; float temp, top_p; int32_t top_k; } modes[] = {
+        {"T=1", 1.0f, 1.0f, 0}, {"T=0.7 top_p=0.8", 0.7f, 0.8f, 0}, {"T=1.3 top_k=12", 1.3f, 1.0f, 12}};
+    for (const auto& m : modes) {
+        const auto config = [&](int i) { return SampleConfig{1.0f / m.temp, m.top_p, m.top_k, 0u, 7919ull * i + 13ull}; };
+        // Reference: the kernels cut whole bins of 1/12.8 below the top scaled logit, over a range of 20.
+        std::vector<double> p(V, 0.0), mass(256, 0.0);
+        std::vector<int> bin(V), count(256, 0);
+        double total = 0.0, kept = 0.0;
+        for (int v = 0; v < V; ++v) {
+            const float d = (lp[top] - lp[v]) / m.temp;
+            bin[v] = static_cast<int>(d * 12.8f);
+            p[v] = std::exp(-static_cast<double>(d));
+            if (bin[v] < 256) { mass[bin[v]] += p[v]; count[bin[v]] += 1; total += p[v]; }
+        }
+        int cut = 0, n_kept = count[0];
+        for (kept = mass[0]; cut < 255; kept += mass[++cut], n_kept += count[cut])
+            if ((m.top_p < 1.0f && kept >= m.top_p * total) || (m.top_k > 0 && n_kept >= m.top_k)) break;
+        for (int v = 0; v < V; ++v) p[v] = (bin[v] <= cut) ? p[v] / kept : 0.0;
+
+        std::vector<int32_t> all, row3, lookup;
+        std::vector<Step> first;
+        for (int i = 0; i < STEPS; ++i) {
+            const Step s = spec_step(config(i));
+            TEST_CHECK(s.n >= 1 && s.n <= s.width, "%d tokens from width %d", s.n, s.width);
+            all.insert(all.end(), s.emitted, s.emitted + s.n);
+            // Biased if draft 3 decides whether draft 3 is verified.
+            if (s.width >= 4) row3.push_back(s.next[3]);
+            if (i < 20) first.push_back(s);
+        }
+        for (int i = 0; i < 20; ++i) {
+            const Step s = spec_step(config(i));
+            TEST_CHECK(s.n == first[i].n && s.width == first[i].width && std::equal(s.next, s.next + s.width, first[i].next),
+                       "seed %d does not reproduce", i);
+        }
+        // Prompt lookup: fixed drafts with q = 1 at the draft.
+        for (int i = 0; i < STEPS / 4; ++i) {
+            set_step(config(i));
+            drafts.set({top, STICKY, 487, 974, top, 1, 9, 0});
+            is_delta.set({1});
+            verify(MTP_BLOCK_SIZE);
+            const Step s = read_step();
+            lookup.insert(lookup.end(), s.next, s.next + MTP_BLOCK_SIZE);
+        }
+        char name[64];
+        const struct { const char* what; const std::vector<int32_t>& seen; } checks[] = {{"emitted", all}, {"position 3", row3}, {"lookup", lookup}};
+        for (const auto& c : checks) {
+            snprintf(name, sizeof(name), "%s, %s", m.name, c.what);
+            if (!check_distribution(name, c.seen, p)) return false;
+        }
+    }
+    adaptive_graph_destroy(graph);
+    CUDA_CHECK(cudaGraphExecDestroy(draft_exec));
+    printf("[PASS] test_speculative_distribution\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -718,6 +1699,20 @@ int main() {
     ok &= test_q4d4_store_and_loads();
     ok &= test_qbox_build_and_select();
     ok &= test_dspark_commit_oob_guard();
+
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    ok &= test_prefill_decode_dense(stream);
+    ok &= test_prefill_decode_controller(stream);
+    ok &= test_prefill_decode_sconv(stream);
+    ok &= test_prefill_decode_attention(stream);
+    ok &= test_prefill_decode_moe(stream);
+    ok &= test_batched_vs_single_attention(stream);
+    ok &= test_vision_attention(stream);
+    ok &= test_vision_encode_alloc_failure(stream);
+    ok &= test_adaptive_selector(stream);
+    ok &= test_speculative_distribution(stream);
+    CUDA_CHECK(cudaStreamDestroy(stream));
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {

@@ -1352,6 +1352,18 @@ static void dispatch_linear_h_b(
 
 // Four CTAs per SM on a 48-SM GB10 (single-pass stage2 argmax, 2x less s_xh reload).
 constexpr int LM_HEAD_BLOCKS = 192;
+static_assert(LM_HEAD_BLOCKS * sizeof(float) + sizeof(SampleScratch) <= 1024 * sizeof(float));
+
+// scratch_vals [B, 1024]: [B, LM_HEAD_BLOCKS] block maxima, then one SampleScratch per row.
+__device__ __forceinline__ SampleScratch* lm_head_scratch(float* scratch_vals, int B) {
+    return reinterpret_cast<SampleScratch*>(scratch_vals + B * LM_HEAD_BLOCKS);
+}
+
+__device__ __forceinline__ void lm_head_zero_histograms(float* scratch_vals, int B) {
+    if (blockIdx.x != 0) return;
+    SampleScratch* sc = lm_head_scratch(scratch_vals, B);
+    for (int i = threadIdx.x; i < B * 256; i += blockDim.x) sc[i >> 8].hist[i & 255] = 0ull;
+}
 
 template <int B_CONST, int KIND>
 __global__ void __launch_bounds__(256)
@@ -1383,6 +1395,7 @@ lm_head_stage1_kernel(
             s_x16[i] = *reinterpret_cast<uint16_t*>(&hv);
         }
     }
+    if (write_logits) lm_head_zero_histograms(blk_max_val, B_CONST);
     __syncthreads();
     const __half* s_xh = reinterpret_cast<const __half*>(s_x16);
     const __nv_bfloat16* s_xbf = reinterpret_cast<const __nv_bfloat16*>(s_x16);
@@ -1546,6 +1559,7 @@ lm_head_nvfp4_mma_stage1_kernel(
 
     pdl_wait_fenced(zero);
     pdl_trigger();
+    if (write_logits) lm_head_zero_histograms(blk_max_val, B_CONST);
 
     uint32_t xw[U][16];
     const bool lx = (g < B_CONST);
@@ -1678,6 +1692,7 @@ lm_head_fp8_mma_stage1_kernel(
 
     pdl_wait_fenced(zero);
     pdl_trigger();
+    if (write_logits) lm_head_zero_histograms(blk_max_val, B_CONST);
 
     uint32_t xw[U][16];
     const bool lx = (g < B_CONST);
@@ -1777,26 +1792,25 @@ lm_head_fp8_mma_stage1_kernel(
     }
 }
 
+__device__ __forceinline__ bool lm_head_samples(const SampleConfig* sc, const float* out_logits) {
+    return sc != nullptr && sc->inv_temp > 0.0f && sc->top_k != 1 && out_logits != nullptr;
+}
+
+// Grid [SAMPLE_BLOCKS, B]. Greedy rows are finished here; sampled rows get their maximum and partition function.
 __global__ void lm_head_stage2_argmax_kernel(
-    const float* __restrict__ blk_max_val,
+    float* __restrict__ blk_max_val,
     const int32_t* __restrict__ blk_max_idx,
     const float* __restrict__ out_logits,
     int32_t* __restrict__ out_tokens,
     const SampleConfig* __restrict__ sample_cfg,
-    const int32_t* __restrict__ d_pos,
-    const int32_t* __restrict__ d_draft_tokens,
-    const float* __restrict__ d_draft_probs,
-    const float* __restrict__ d_draft_q_sel,
-    const int32_t* __restrict__ d_draft_is_delta,
-    const int32_t* __restrict__ inv_draft_vocab,
-    int draft_vocab_size,
-    int V,
-    int B,
+    int V, int B,
     const BatchTokenMeta* __restrict__ tok_meta) {
     pdl_wait_fenced(0u);
-    int b = blockIdx.x;
-    if (b >= B) return;
-    int tid = threadIdx.x;
+    const int b = blockIdx.y;
+    const SampleConfig* sc = (sample_cfg != nullptr && tok_meta) ? &sample_cfg[tok_meta[b].slot_id] : sample_cfg;
+    const bool do_sample = lm_head_samples(sc, out_logits);
+    if (!do_sample && blockIdx.x != 0) return;
+    const int tid = threadIdx.x;
     float bv = -1e30f;
     int32_t bi = 0;
     for (int i = tid; i < LM_HEAD_BLOCKS; i += 256) {
@@ -1812,190 +1826,98 @@ __global__ void lm_head_stage2_argmax_kernel(
     }
     __shared__ float sv[8];
     __shared__ int32_t si[8];
+    __shared__ float s_max_val;
+    __shared__ unsigned long long histogram[256];
     if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
     __syncthreads();
-
-    const SampleConfig* sc = (sample_cfg != nullptr)
-        ? (tok_meta ? &sample_cfg[tok_meta[b].slot_id] : sample_cfg)
-        : nullptr;
-    const bool do_sample = (sc != nullptr && sc->inv_temp > 0.0f && sc->top_k != 1 && out_logits != nullptr);
-    if (!do_sample) {
-        if (tid == 0) {
-            bv = sv[0]; bi = si[0];
-            for (int w = 1; w < 8; ++w) {
-                if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
-            }
-            out_tokens[b] = bi;
-        }
-        return;
-    }
-
-    __shared__ float s_max_val;
-    __shared__ int32_t s_max_idx;
-    __shared__ unsigned long long histogram[256];
-    __shared__ float s_tau;
-    __shared__ float s_inv_z;
-    __shared__ int32_t s_accept;
-    __shared__ int32_t s_draft_tok;
-    __shared__ int32_t s_is_delta;
-
+    SampleScratch* scratch = lm_head_scratch(blk_max_val, B) + b;
     if (tid == 0) {
-        bv = sv[0]; bi = si[0];
         for (int w = 1; w < 8; ++w) {
             if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
         }
         s_max_val = bv;
-        s_max_idx = bi;
+        if (!do_sample) {
+            out_tokens[b] = bi;
+        } else if (blockIdx.x == 0) {
+            scratch->best = 0ull;
+            scratch->done = 0u;
+            scratch->max_val = bv;
+            scratch->greedy = bi;
+        }
     }
+    if (!do_sample) return;
     __syncthreads();
+    sample_accumulate(out_logits + (size_t)b * V, V, s_max_val, sc, histogram, scratch);
+}
 
-    const float max_logit = s_max_val;
-    const int32_t greedy_idx = s_max_idx;
-    const float inv_temp = sc->inv_temp;
-    const float top_p = sc->top_p;
-    const int32_t top_k = sc->top_k;
+// Grid [SAMPLE_BLOCKS, B]. Leviathan/Chen acceptance on draft rows, Gumbel-Max sampling on the others.
+__global__ void lm_head_sample_kernel(
+    float* __restrict__ blk_max_val,
+    const float* __restrict__ out_logits,
+    int32_t* __restrict__ out_tokens,
+    const SampleConfig* __restrict__ sample_cfg,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_draft_tokens,
+    const float* __restrict__ d_draft_probs,
+    const float* __restrict__ d_draft_q_sel,
+    const int32_t* __restrict__ d_draft_is_delta,
+    const int32_t* __restrict__ inv_draft_vocab,
+    int draft_vocab_size, int V, int B,
+    const BatchTokenMeta* __restrict__ tok_meta) {
+    const int b = blockIdx.y;
+    const SampleConfig* sc = (sample_cfg != nullptr && tok_meta) ? &sample_cfg[tok_meta[b].slot_id] : sample_cfg;
+    if (!lm_head_samples(sc, out_logits)) return;
+    SampleScratch* scratch = lm_head_scratch(blk_max_val, B) + b;
+    __shared__ unsigned long long s[256];
+    const SampleCut cut = sample_cut(sc, scratch, s);
+    const float max_logit = scratch->max_val, inv_temp = sc->inv_temp;
     const uint64_t seed = sc->seed;
     const int32_t pos = tok_meta ? tok_meta[b].pos : (d_pos ? (*d_pos + b) : b);
     const float* logits = out_logits + (size_t)b * V;
 
-    if ((top_p > 0.0f && top_p < 0.9999f) || top_k > 0) {
-        histogram[tid] = 0ull;
-        __syncthreads();
-
-        for (int row = tid; row < V; row += 256) {
-            float d = (max_logit - ld_dep_f32(logits + row)) * inv_temp;
-            add_sample_histogram(d, histogram);
-        }
-        __syncthreads();
-
-        if (tid == 0) {
-            double total_z = 0.0;
-            for (int k = 0; k < 256; ++k) total_z += static_cast<double>(histogram[k] >> SAMPLE_HIST_COUNT_BITS);
-            double cum_z = 0.0;
-            uint32_t cum_c = 0u;
-            int cut_bin = 255;
-            const double target_z = (top_p > 0.0f && top_p < 1.0f) ? ((double)top_p * total_z) : total_z;
-            for (int k = 0; k < 256; ++k) {
-                cum_z += static_cast<double>(histogram[k] >> SAMPLE_HIST_COUNT_BITS);
-                cum_c += static_cast<unsigned>(histogram[k] & SAMPLE_HIST_COUNT_MASK);
-                const bool hit_p = (top_p > 0.0f && top_p < 0.9999f && cum_z >= target_z);
-                const bool hit_k = (top_k > 0 && cum_c >= (uint32_t)top_k);
-                if (hit_p || hit_k) {
-                    cut_bin = k;
-                    break;
-                }
-            }
-            s_tau = max_logit - ((float)(cut_bin + 1) / SAMPLE_HIST_SCALE) / inv_temp;
-        }
-        __syncthreads();
-    } else {
-        if (tid == 0) s_tau = max_logit - SAMPLE_HIST_RANGE / inv_temp;
-        __syncthreads();
-    }
-
-    const float tau = s_tau;
-
-    // Exact Leviathan/Chen stochastic rejection sampling for verified draft slots!
     const bool is_draft_row = (d_draft_tokens != nullptr) && (tok_meta ? (d_draft_tokens[b] >= 0) : (b < B - 1));
+    const int32_t x = is_draft_row ? d_draft_tokens[b] : -1;
+    const bool is_delta = is_draft_row && d_draft_is_delta != nullptr && *d_draft_is_delta != 0;
     if (is_draft_row) {
-        float local_z = 0.0f;
-        for (int row = tid; row < V; row += 256) {
-            float l = ld_dep_f32(logits + row);
-            if (l >= tau) local_z += __expf((l - max_logit) * inv_temp);
+        // Every block reaches the same verdict; block 0 publishes it.
+        const float dx = (x >= 0 && x < V) ? (max_logit - logits[x]) * inv_temp : 1e30f;
+        const float px = (dx * SAMPLE_HIST_SCALE < cut.limit) ? __expf(-dx) * cut.inv_z : 0.0f;
+        const float qx = is_delta ? 1.0f : (d_draft_q_sel ? d_draft_q_sel[b] : 1.0f);
+        const float u_acc = hash_u01(seed ^ 0x517CC1B727220A95ULL, pos, 0x5A5A5A5A);
+        if (px > 0.0f && (qx <= 0.0f || u_acc * qx <= px)) {
+            if (blockIdx.x == 0 && threadIdx.x == 0) out_tokens[b] = x;
+            return;
         }
-        local_z = warp_sum(local_z);
-        if ((tid & 31) == 0) sv[tid >> 5] = local_z;
-        __syncthreads();
-        if (tid == 0) {
-            float tot_z = 0.0f;
-            for (int w = 0; w < 8; ++w) tot_z += sv[w];
-            float inv_z = (tot_z > 0.0f) ? (1.0f / tot_z) : 0.0f;
-            s_inv_z = inv_z;
-            int32_t x = d_draft_tokens[b];
-            s_draft_tok = x;
-            int32_t is_d = (d_draft_is_delta != nullptr && *d_draft_is_delta != 0) ? 1 : 0;
-            s_is_delta = is_d;
-            float lx = (x >= 0 && x < V) ? ld_dep_f32(logits + x) : -1e30f;
-            float px = (lx >= tau) ? (__expf((lx - max_logit) * inv_temp) * inv_z) : 0.0f;
-            float qx = is_d ? 1.0f : (d_draft_q_sel ? d_draft_q_sel[b] : 1.0f);
-            float u_acc = hash_u01(seed ^ 0x517CC1B727220A95ULL, pos, 0x5A5A5A5A);
-            int32_t acc = (px > 0.0f && (qx <= 0.0f || (u_acc * qx <= px))) ? 1 : 0;
-            s_accept = acc;
-            if (acc) out_tokens[b] = x;
-        }
-        __syncthreads();
-        if (s_accept) return;
-
-        // Rejected: exact residual resampling from norm(max(0, p(v) - q(v))) via Gumbel-Max!
-        const float inv_z = s_inv_z;
-        const int32_t x = s_draft_tok;
-        const int32_t is_d = s_is_delta;
-        float best_s = -1e30f;
-        int32_t best_t = -1;
-        for (int row = tid; row < V; row += 256) {
-            float l = ld_dep_f32(logits + row);
-            if (l >= tau) {
-                float pv = __expf((l - max_logit) * inv_temp) * inv_z;
-                float qv = 0.0f;
-                if (is_d) {
-                    qv = (row == x) ? 1.0f : 0.0f;
-                } else if (d_draft_probs != nullptr) {
-                    int32_t didx = inv_draft_vocab ? inv_draft_vocab[row] : row;
-                    if (didx >= 0 && didx < draft_vocab_size) {
-                        qv = d_draft_probs[(size_t)b * draft_vocab_size + didx];
-                    }
-                }
-                float diff = pv - qv;
-                if (diff > 0.0f) {
-                    float sc = __logf(diff) + hash_gumbel(seed, pos, row);
-                    if (sc > best_s) { best_s = sc; best_t = row; }
-                }
-            }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float os = __shfl_xor_sync(0xffffffffu, best_s, off);
-            int32_t ot = __shfl_xor_sync(0xffffffffu, best_t, off);
-            if (os > best_s || (os == best_s && ot < best_t)) { best_s = os; best_t = ot; }
-        }
-        if ((tid & 31) == 0) { sv[tid >> 5] = best_s; si[tid >> 5] = best_t; }
-        __syncthreads();
-        if (tid == 0) {
-            best_s = sv[0]; best_t = si[0];
-            for (int w = 1; w < 8; ++w) {
-                if (sv[w] > best_s || (sv[w] == best_s && si[w] < best_t)) { best_s = sv[w]; best_t = si[w]; }
-            }
-            // Never emit rejected draft token x on degeneracy fallback
-            int32_t fallback = (greedy_idx != x) ? greedy_idx : ((x > 0) ? (x - 1) : 1);
-            out_tokens[b] = (best_t >= 0) ? best_t : fallback;
-        }
-        return;
     }
 
-    // Direct exact Gumbel-Max sampling from target p(v) (prefill, B=1, or speculative bonus token b=B-1)
-    float best_s = -1e30f;
-    int32_t best_t = greedy_idx;
-    for (int row = tid; row < V; row += 256) {
-        float l = ld_dep_f32(logits + row);
-        if (l >= tau) {
-            float sc = (l - max_logit) * inv_temp + hash_gumbel(seed, pos, row);
-            if (sc > best_s) { best_s = sc; best_t = row; }
+    unsigned long long best = 0ull;
+    for (int row = blockIdx.x * 256 + threadIdx.x; row < V; row += SAMPLE_BLOCKS * 256) {
+        const float d = (max_logit - logits[row]) * inv_temp;
+        if (!(d * SAMPLE_HIST_SCALE < cut.limit)) continue;
+        float score = -d;
+        if (is_draft_row) {
+            // Rejected: sample from norm(max(0, p - q)).
+            float qv = 0.0f;
+            if (is_delta) {
+                qv = (row == x) ? 1.0f : 0.0f;
+            } else if (d_draft_probs != nullptr) {
+                const int32_t didx = inv_draft_vocab ? inv_draft_vocab[row] : row;
+                if (didx >= 0 && didx < draft_vocab_size) qv = d_draft_probs[(size_t)b * draft_vocab_size + didx];
+            }
+            const float diff = __expf(-d) * cut.inv_z - qv;
+            if (!(diff > 0.0f)) continue;
+            score = __logf(diff);
         }
+        best = max(best, sample_key(score + hash_gumbel(seed, pos, row), row));
     }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float os = __shfl_xor_sync(0xffffffffu, best_s, off);
-        int32_t ot = __shfl_xor_sync(0xffffffffu, best_t, off);
-        if (os > best_s || (os == best_s && ot < best_t)) { best_s = os; best_t = ot; }
-    }
-    if ((tid & 31) == 0) { sv[tid >> 5] = best_s; si[tid >> 5] = best_t; }
-    __syncthreads();
-    if (tid == 0) {
-        best_s = sv[0]; best_t = si[0];
-        for (int w = 1; w < 8; ++w) {
-            if (sv[w] > best_s || (sv[w] == best_s && si[w] < best_t)) { best_s = sv[w]; best_t = si[w]; }
+    int32_t t;
+    if (sample_merge(best, scratch, &t)) {
+        if (t < 0) {
+            // Never emit the rejected draft token x on the degenerate fallback.
+            const int32_t greedy = scratch->greedy;
+            t = (!is_draft_row || greedy != x) ? greedy : ((x > 0) ? (x - 1) : 1);
         }
-        out_tokens[b] = best_t;
+        out_tokens[b] = t;
     }
 }
 
@@ -2477,8 +2399,10 @@ static void dispatch_lm_head(
         lm_head_stage1_kernel<B_CONST, 0><<<LM_HEAD_BLOCKS, 256, 0, stream>>>(
             u.data, nullptr, nullptr, 1.0f, x, out_logits, s_val, s_idx, sample_cfg, u.rows);
     }
-    launch_pdl(lm_head_stage2_argmax_kernel, dim3(B_CONST), 256, stream,
-        s_val, s_idx, out_logits, out_toks, sample_cfg, d_pos,
+    launch_pdl(lm_head_stage2_argmax_kernel, dim3(SAMPLE_BLOCKS, B_CONST), 256, stream,
+        s_val, s_idx, out_logits, out_toks, sample_cfg, u.rows, B_CONST, tok_meta);
+    lm_head_sample_kernel<<<dim3(SAMPLE_BLOCKS, B_CONST), 256, 0, stream>>>(
+        s_val, out_logits, out_toks, sample_cfg, d_pos,
         d_draft_tokens, d_draft_probs, d_draft_q_sel, d_draft_is_delta,
         inv_draft_vocab, draft_vocab_size, u.rows, B_CONST, tok_meta);
 }

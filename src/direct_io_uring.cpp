@@ -1,12 +1,16 @@
 #include "direct_io_uring.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -17,9 +21,21 @@
 #include <linux/io_uring.h>
 #endif
 
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
 namespace squid {
 
 namespace {
+
+#define SQUID_IO_CHECK(cond) \
+    do { if (!(cond)) { std::fprintf(stderr, "[direct_io] check failed: %s\n", #cond); std::abort(); } } while (0)
 
 constexpr uint64_t align_down_sector(uint64_t v) {
     return v & ~(static_cast<uint64_t>(kDirectIoSectorSize) - 1ULL);
@@ -122,7 +138,7 @@ inline uint32_t rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
 }
 
-void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+void sha256_block_scalar(uint32_t state[8], const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
         w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
@@ -155,7 +171,105 @@ void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+void sha256_blocks_scalar(uint32_t state[8], const uint8_t* p, size_t n) {
+    for (; n > 0; --n, p += 64) sha256_block_scalar(state, p);
+}
+
+#if defined(__x86_64__)
+bool cpu_has_sha256() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(b & (1u << 29))) return false;  // SHA
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 19)) && (c & (1u << 9));     // SSE4.1, SSSE3
+}
+
+constexpr const char* kSha256HwName = "sha-ni";
+
+__attribute__((target("sha,sse4.1,ssse3")))
+void sha256_blocks_hw(uint32_t state[8], const uint8_t* p, size_t n) {
+    const __m128i bswap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    // The instructions want the state as ABEF / CDGH.
+    __m128i t = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state)), 0xB1);
+    __m128i s1 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state + 4)), 0x1B);
+    __m128i s0 = _mm_alignr_epi8(t, s1, 8);
+    s1 = _mm_blend_epi16(s1, t, 0xF0);
+    for (; n > 0; --n, p += 64) {
+        const __m128i save0 = s0, save1 = s1;
+        __m128i w[4];
+        for (int i = 0; i < 4; ++i) {
+            w[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16 * i)), bswap);
+        }
+        for (int i = 0; i < 16; ++i) {
+            const __m128i k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kSha256K + 4 * i));
+            const __m128i wk = _mm_add_epi32(w[i & 3], k);
+            s1 = _mm_sha256rnds2_epu32(s1, s0, wk);
+            s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32(wk, 0x0E));
+            if (i < 12) {  // words for round group i + 4
+                const __m128i x = _mm_add_epi32(_mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]),
+                                                _mm_alignr_epi8(w[(i + 3) & 3], w[(i + 2) & 3], 4));
+                w[i & 3] = _mm_sha256msg2_epu32(x, w[(i + 3) & 3]);
+            }
+        }
+        s0 = _mm_add_epi32(s0, save0);
+        s1 = _mm_add_epi32(s1, save1);
+    }
+    t = _mm_shuffle_epi32(s0, 0x1B);
+    s1 = _mm_shuffle_epi32(s1, 0xB1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state), _mm_blend_epi16(t, s1, 0xF0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(state + 4), _mm_alignr_epi8(s1, t, 8));
+}
+#elif defined(__aarch64__)
+bool cpu_has_sha256() { return (::getauxval(AT_HWCAP) & HWCAP_SHA2) != 0; }
+
+constexpr const char* kSha256HwName = "armv8";
+
+#if defined(__clang__)
+__attribute__((target("sha2")))
+#else
+__attribute__((target("+sha2")))
+#endif
+void sha256_blocks_hw(uint32_t state[8], const uint8_t* p, size_t n) {
+    uint32x4_t abcd = vld1q_u32(state);
+    uint32x4_t efgh = vld1q_u32(state + 4);
+    for (; n > 0; --n, p += 64) {
+        const uint32x4_t save0 = abcd, save1 = efgh;
+        uint32x4_t w[4];
+        for (int i = 0; i < 4; ++i) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+        for (int i = 0; i < 16; ++i) {
+            const uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(kSha256K + 4 * i));
+            if (i < 12) {  // words for round group i + 4
+                w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+            }
+            const uint32x4_t prev = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, prev, wk);
+        }
+        abcd = vaddq_u32(abcd, save0);
+        efgh = vaddq_u32(efgh, save1);
+    }
+    vst1q_u32(state, abcd);
+    vst1q_u32(state + 4, efgh);
+}
+#else
+bool cpu_has_sha256() { return false; }
+constexpr const char* kSha256HwName = "scalar";
+void sha256_blocks_hw(uint32_t state[8], const uint8_t* p, size_t n) { sha256_blocks_scalar(state, p, n); }
+#endif
+
+std::atomic<bool> g_sha256_force_scalar{false};
+bool sha256_use_hw() {
+    static const bool has = cpu_has_sha256();
+    return has && !g_sha256_force_scalar.load(std::memory_order_relaxed);
+}
+
+void sha256_blocks(uint32_t state[8], const uint8_t* p, size_t n) {
+    if (sha256_use_hw()) sha256_blocks_hw(state, p, n);
+    else sha256_blocks_scalar(state, p, n);
+}
+
 } // namespace
+
+const char* sha256_implementation() { return sha256_use_hw() ? kSha256HwName : "scalar"; }
+void sha256_force_scalar_for_test(bool on) { g_sha256_force_scalar.store(on, std::memory_order_relaxed); }
 
 void Sha256State::init() {
     state[0] = 0x6a09e667u;
@@ -182,14 +296,14 @@ void Sha256State::update(const void* data, size_t len) {
         p += take;
         len -= take;
         if (buf_len == sizeof(buf)) {
-            sha256_transform(state, buf);
+            sha256_blocks(state, buf, 1);
             buf_len = 0;
         }
     }
-    while (len >= sizeof(buf)) {
-        sha256_transform(state, p);
-        p += sizeof(buf);
-        len -= sizeof(buf);
+    if (const size_t blocks = len / sizeof(buf)) {
+        sha256_blocks(state, p, blocks);
+        p += blocks * sizeof(buf);
+        len -= blocks * sizeof(buf);
     }
     if (len > 0) {
         std::memcpy(buf, p, len);
@@ -201,14 +315,14 @@ void Sha256State::finish(uint8_t out[32]) {
     buf[buf_len++] = 0x80u;
     if (buf_len > 56) {
         std::memset(buf + buf_len, 0, sizeof(buf) - buf_len);
-        sha256_transform(state, buf);
+        sha256_blocks(state, buf, 1);
         buf_len = 0;
     }
     std::memset(buf + buf_len, 0, 56 - buf_len);
     for (int i = 0; i < 8; ++i) {
         buf[56 + i] = static_cast<uint8_t>(bit_count >> (56 - i * 8));
     }
-    sha256_transform(state, buf);
+    sha256_blocks(state, buf, 1);
     for (int i = 0; i < 8; ++i) {
         out[i * 4 + 0] = static_cast<uint8_t>(state[i] >> 24);
         out[i * 4 + 1] = static_cast<uint8_t>(state[i] >> 16);
@@ -602,10 +716,58 @@ bool DirectIoRing::init(bool allow_iouring) {
     return true;
 }
 
+// Submits everything queued. Returns false, with nothing queued by this caller taken by the kernel,
+// if that keeps failing.
+bool DirectIoRing::submit_queued(uint32_t wait_for) {
+#if SQUID_HAS_IO_URING
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        const uint32_t queued = *sq_tail_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+        if (queued == 0) return true;
+        const int r = enter_ring(queued, wait_for, wait_for > 0 ? IORING_ENTER_GETEVENTS : 0U);
+        if (r > 0) continue;  // usually all of them; if not, go again
+        if (r < 0 && errno != EAGAIN && errno != EBUSY) return false;
+        (void)reap_cqes();    // out of request memory, or completions are backed up
+        ::usleep(500);
+    }
+#else
+    (void)wait_for;
+#endif
+    return false;
+}
+
+// Waits (at most about 2 s) until the kernel no longer uses any slab.
+bool DirectIoRing::drain_inflight() {
+#if SQUID_HAS_IO_URING
+    if (!iouring_active_) return true;
+    for (int attempt = 0; attempt < 4000; ++attempt) {
+        (void)reap_cqes();
+        const uint32_t queued = *sq_tail_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+        if (inflight_ <= queued) return true;
+        (void)enter_ring(0U, 0U, IORING_ENTER_GETEVENTS);
+        ::usleep(500);
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
 void DirectIoRing::reset_ring_to_fallback() {
+    // The slabs are reused by the pread/pwrite path (or freed), so no operation may still be
+    // using them. Results that arrive here stay available to wait_slot().
+    const bool drained = drain_inflight();
+    if (!drained) {
+        // Leave the old slabs to the stuck operations for good.
+        for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
+            void* ptr = nullptr;
+            SQUID_IO_CHECK(::posix_memalign(&ptr, kDirectIoSectorSize, kDirectIoFixedChunkBytes) == 0 && ptr);
+            fixed_slab_[i] = static_cast<uint8_t*>(ptr);
+            slot_completed_[i] = false;
+        }
+    }
 #if SQUID_HAS_IO_URING
     if (ring_fd_ >= 0) {
-        if (fixed_bufs_registered_) {
+        if (fixed_bufs_registered_ && drained) {
             (void)sys_io_uring_register(ring_fd_, IORING_UNREGISTER_BUFFERS, nullptr, 0);
         }
         if (sqes_ptr_ && sqes_ptr_ != MAP_FAILED) ::munmap(sqes_ptr_, sqes_sz_);
@@ -616,10 +778,6 @@ void DirectIoRing::reset_ring_to_fallback() {
         ::close(ring_fd_);
     }
 #endif
-    for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
-        slot_completed_[i] = false;
-        slot_cqe_res_[i] = 0;
-    }
     ring_fd_ = -1;
     sq_entries_ = cq_entries_ = 0;
     sq_ring_ptr_ = cq_ring_ptr_ = sqes_ptr_ = cqes_ptr_ = nullptr;
@@ -636,6 +794,7 @@ void DirectIoRing::deinit() {
     for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
         std::free(fixed_slab_[i]);
         fixed_slab_[i] = nullptr;
+        slot_completed_[i] = false;
     }
     initialized_ = false;
 }
@@ -680,6 +839,11 @@ int DirectIoRing::enter_ring(uint32_t to_submit, uint32_t min_complete, unsigned
     int r = 0;
     do {
         ++enter_calls_;
+        if (test_enter_err_count_ > 0) {
+            --test_enter_err_count_;
+            errno = test_enter_err_;
+            return -1;
+        }
         r = sys_io_uring_enter(ring_fd_, to_submit, min_complete, flags);
     } while (r < 0 && errno == EINTR);
     return r;
@@ -717,23 +881,37 @@ int DirectIoRing::reap_cqes() {
 }
 
 bool DirectIoRing::wait_slot(uint32_t slot, int32_t* out_res) {
+    if (slot >= kDirectIoFixedSlots) return false;
 #if SQUID_HAS_IO_URING
-    if (!iouring_active_ || slot >= kDirectIoFixedSlots) return false;
-    while (!slot_completed_[slot]) {
-        if (!iouring_active_) return false;
-        if (reap_cqes() > 0 && slot_completed_[slot]) break;
-        if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
-            reset_ring_to_fallback();
-            return false;
-        }
+    int retries = 0;
+    while (iouring_active_ && !slot_completed_[slot]) {
+        if (reap_cqes() > 0) continue;
+        if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) >= 0) continue;
+        if ((errno == EAGAIN || errno == EBUSY) && ++retries < 200) { ::usleep(500); continue; }
+        reset_ring_to_fallback();
     }
+#endif
+    // Also after a reset, which waits for what was in flight.
+    if (!slot_completed_[slot]) return false;
     *out_res = slot_cqe_res_[slot];
     slot_completed_[slot] = false;
     return true;
+}
+
+// Waits until an operation on one of the `busy` slots has completed.
+bool DirectIoRing::wait_any(const bool busy[kDirectIoFixedSlots]) {
+#if SQUID_HAS_IO_URING
+    for (int retries = 0; iouring_active_;) {
+        (void)reap_cqes();
+        for (uint32_t s = 0; s < kDirectIoFixedSlots; ++s) if (busy[s] && slot_completed_[s]) return true;
+        if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) >= 0) continue;
+        if ((errno != EAGAIN && errno != EBUSY) || ++retries >= 200) return false;
+        ::usleep(500);
+    }
 #else
-    (void)slot; (void)out_res;
-    return false;
+    (void)busy;
 #endif
+    return false;
 }
 
 bool DirectIoRing::begin_read(DirectIoFile& file, uint32_t slot, uint64_t offset, uint32_t len, DirectIoAsyncRead* out_op) {
@@ -772,20 +950,14 @@ bool DirectIoRing::begin_read(DirectIoFile& file, uint32_t slot, uint64_t offset
         slot_completed_[slot] = false;
         const uint8_t op = fixed_bufs_registered_ ? IORING_OP_READ_FIXED : IORING_OP_READ;
         const int fslot = fixed_bufs_registered_ ? static_cast<int>(slot) : -1;
-        if (!submit_sqe(op, file.fd(), fixed_slab_[slot], req_len, req_off, slot, fslot)) {
-            out_op->active = false;
-            return false;
+        if (submit_sqe(op, file.fd(), fixed_slab_[slot], req_len, req_off, slot, fslot) && submit_queued()) {
+            out_op->used_uring = true;
+            ++total_reads_;
+            if (fixed_bufs_registered_) ++fixed_ops_;
+            return true;
         }
-        if (enter_ring(1U, 0U, 0U) < 0) {
-            // Avoid leaving a dangling SQE queued in the ring for future operations.
-            reset_ring_to_fallback();
-            out_op->active = false;
-            return false;
-        }
-        out_op->used_uring = true;
-        ++total_reads_;
-        if (fixed_bufs_registered_) ++fixed_ops_;
-        return true;
+        // Drop the queued SQE along with the ring, and read synchronously from here on.
+        reset_ring_to_fallback();
     }
 #endif
     // Fallback: synchronous pread into 4 KiB-aligned slab
@@ -932,13 +1104,12 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                 slot_completed_[slot] = false;
                 const uint8_t op = fixed_bufs_registered_ ? IORING_OP_WRITE_FIXED : IORING_OP_WRITE;
                 const int fslot = fixed_bufs_registered_ ? static_cast<int>(slot) : -1;
-                if (!submit_sqe(op, file.fd(), fixed_slab_[slot] + written, step, aligned_off + written, slot, fslot)) {
+                if (!submit_sqe(op, file.fd(), fixed_slab_[slot] + written, step, aligned_off + written, slot, fslot) ||
+                    !submit_queued(1U)) {
+                    const uint8_t* slab = fixed_slab_[slot];
                     reset_ring_to_fallback();
-                    return false;
-                }
-                if (enter_ring(1U, 1U, IORING_ENTER_GETEVENTS) < 0) {
-                    reset_ring_to_fallback();
-                    return false;
+                    if (fixed_slab_[slot] != slab) return false;
+                    continue;  // not submitted: write it with pwrite instead
                 }
                 if (!wait_slot(slot, &res)) return false;
                 ++total_writes_;
@@ -1012,22 +1183,13 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             uint64_t chunk_off[kDirectIoFixedSlots]{};
             uint32_t pending_submit = 0;
             bool io_err = false;
+            bool ring_lost = false;
 
             auto drain_one = [&](uint32_t to_submit) -> bool {
-                if (to_submit > 0) {
-                    if (enter_ring(to_submit, 1U, IORING_ENTER_GETEVENTS) < 0) {
-                        reset_ring_to_fallback();
-                        io_err = true;
-                        return false;
-                    }
-                    (void)reap_cqes();
-                } else if (reap_cqes() == 0) {
-                    if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
-                        reset_ring_to_fallback();
-                        io_err = true;
-                        return false;
-                    }
-                    (void)reap_cqes();
+                if ((to_submit > 0 && !submit_queued(1U)) || !wait_any(busy)) {
+                    reset_ring_to_fallback();
+                    ring_lost = true;  // everything is written again below
+                    return false;
                 }
                 for (uint32_t s = 0; s < kDirectIoFixedSlots; ++s) {
                     if (busy[s] && slot_completed_[s]) {
@@ -1068,7 +1230,7 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                     if (!submit_sqe(op, file.fd(), fixed_slab_[s], req_n, offset + done,
                                     static_cast<uint64_t>(s), fslot)) {
                         reset_ring_to_fallback();
-                        io_err = true;
+                        ring_lost = true;
                         break;
                     }
                     busy[s] = true;
@@ -1079,7 +1241,7 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                     if (fixed_bufs_registered_) ++fixed_ops_;
                     done += n;
                 }
-                if (io_err) break;
+                if (io_err || ring_lost) break;
                 const uint32_t sub = pending_submit;
                 pending_submit = 0;
                 if (!drain_one(sub)) break;
@@ -1090,9 +1252,12 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                 if (!drain_one(sub)) break;
             }
             if (io_err) return false;
-            hash_up_to(len);
-            file.set_logical_size(std::max(file.logical_size(), offset + len));
-            return true;
+            if (!ring_lost) {
+                hash_up_to(len);
+                file.set_logical_size(std::max(file.logical_size(), offset + len));
+                return true;
+            }
+            done = 0;
         }
 #endif
         while (done < len) {
@@ -1135,22 +1300,13 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
             uint32_t pending_submit = 0;
             bool fallback_needed = false;
             bool io_err = false;
+            bool ring_lost = false;
 
             auto drain_one = [&](uint32_t to_submit) -> bool {
-                if (to_submit > 0) {
-                    if (enter_ring(to_submit, 1U, IORING_ENTER_GETEVENTS) < 0) {
-                        reset_ring_to_fallback();
-                        io_err = true;
-                        return false;
-                    }
-                    (void)reap_cqes();
-                } else if (reap_cqes() == 0) {
-                    if (enter_ring(0U, 1U, IORING_ENTER_GETEVENTS) < 0) {
-                        reset_ring_to_fallback();
-                        io_err = true;
-                        return false;
-                    }
-                    (void)reap_cqes();
+                if ((to_submit > 0 && !submit_queued(1U)) || !wait_any(busy)) {
+                    reset_ring_to_fallback();
+                    ring_lost = true;  // everything is written again below
+                    return false;
                 }
                 for (uint32_t s = 0; s < kDirectIoFixedSlots; ++s) {
                     if (busy[s] && slot_completed_[s]) {
@@ -1207,7 +1363,7 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                     if (!submit_sqe(op, file.fd(), fixed_slab_[s], req_n, offset + done + adone,
                                     static_cast<uint64_t>(s), fslot)) {
                         reset_ring_to_fallback();
-                        io_err = true;
+                        ring_lost = true;
                         break;
                     }
                     busy[s] = true;
@@ -1218,7 +1374,7 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                     if (fixed_bufs_registered_) ++fixed_ops_;
                     adone += n;
                 }
-                if (io_err) break;
+                if (io_err || ring_lost) break;
                 const uint32_t sub = pending_submit;
                 pending_submit = 0;
                 if (!drain_one(sub)) break;
@@ -1236,9 +1392,8 @@ bool DirectIoRing::pwrite_exact(DirectIoFile& file, const void* src, size_t len,
                 return true;
             }
             if (io_err) return false;
-            done += aligned_rem;
-            file.set_logical_size(std::max(file.logical_size(), offset + done));
-        } else
+            adone = ring_lost ? 0 : aligned_rem;
+        }
 #endif
         {
             while (adone < aligned_rem) {
@@ -1309,7 +1464,67 @@ bool read_existing_manifest_generation(const char* manifest_path, uint64_t* out_
     return true;
 }
 
+// ".session_<slot>_<gen>.{data,manifest}.tmp.<pid>", as written by save_session_atomic.
+bool parse_session_temp_name(std::string_view name, pid_t* out_pid) {
+    auto eat = [&](std::string_view lit) {
+        if (name.substr(0, lit.size()) != lit) return false;
+        name.remove_prefix(lit.size());
+        return true;
+    };
+    auto digits = [&](uint64_t* out) {
+        size_t n = 0;
+        *out = 0;
+        while (n < name.size() && n < 20 && name[n] >= '0' && name[n] <= '9') *out = *out * 10 + static_cast<uint64_t>(name[n++] - '0');
+        name.remove_prefix(n);
+        return n > 0;
+    };
+    uint64_t slot = 0, gen = 0, pid = 0;
+    if (!eat(".session_") || !digits(&slot) || !eat("_") || !digits(&gen)) return false;
+    if (!eat(".data.tmp.") && !eat(".manifest.tmp.")) return false;
+    if (!digits(&pid) || !name.empty() || pid == 0 || pid > INT32_MAX) return false;
+    *out_pid = static_cast<pid_t>(pid);
+    return true;
+}
+
+// Once per directory and process, before this process writes any temporary file there.
+void sweep_session_dir_once(const char* dir) {
+    static std::mutex mu;
+    static std::vector<std::string> done;
+    std::lock_guard<std::mutex> lk(mu);
+    if (std::find(done.begin(), done.end(), dir) != done.end()) return;
+    done.emplace_back(dir);
+    if (const uint32_t n = sweep_session_temp_files(dir)) {
+        std::fprintf(stderr, "[direct_io] Removed %u temporary session file(s) left by an interrupted save in %s\n", n, dir);
+    }
+}
+
+struct ScopedFd {
+    int fd = -1;
+    ~ScopedFd() { if (fd >= 0) ::close(fd); }
+};
+
 } // namespace
+
+uint32_t sweep_session_temp_files(const char* session_dir) {
+    if (!session_dir || !*session_dir) return 0;
+    DIR* dp = ::opendir(session_dir);
+    if (!dp) return 0;
+    const int dfd = ::dirfd(dp);
+    uint32_t removed = 0;
+    while (struct dirent* de = ::readdir(dp)) {
+        pid_t pid = 0;
+        if (!parse_session_temp_name(de->d_name, &pid)) continue;
+        if (pid != ::getpid() && (::kill(pid, 0) == 0 || errno != ESRCH)) continue;
+        // Pids do not identify a process across containers; the writer's lock does.
+        ScopedFd f{::openat(dfd, de->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        struct stat st{};
+        if (f.fd < 0 || ::fstat(f.fd, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (::flock(f.fd, LOCK_EX | LOCK_NB) != 0) continue;
+        if (::unlinkat(dfd, de->d_name, 0) == 0) ++removed;
+    }
+    ::closedir(dp);
+    return removed;
+}
 
 void compute_session_manifest_sha256(const SessionManifest& m, const int32_t* tokens, uint8_t out[32]) {
     Sha256State s;
@@ -1372,6 +1587,7 @@ bool save_session_atomic(
         return false;
     }
     if (!ensure_directory(session_dir)) return false;
+    sweep_session_dir_once(session_dir);
 
     char manifest_path[1024], new_data_path[1024];
     char tmp_data[1088], tmp_manifest[1088];
@@ -1393,6 +1609,9 @@ bool save_session_atomic(
     //    DirectIoFile + DirectIoRing, hashing chunks inline during pwrite_exact (single DRAM pass).
     DirectIoFile df;
     if (!df.open(tmp_data, false, true, true, 0600)) return false;
+    // Marks the file as in use (see sweep_session_temp_files) until it has its final name.
+    (void)::flock(df.fd(), LOCK_EX | LOCK_NB);
+    const ScopedFd data_lock{::fcntl(df.fd(), F_DUPFD_CLOEXEC, 0)};
 
     Sha256State data_sha;
     data_sha.init();
@@ -1444,12 +1663,13 @@ bool save_session_atomic(
         (void)::unlink(tmp_data);
         return false;
     }
+    (void)::flock(mfd, LOCK_EX | LOCK_NB);
+    const ScopedFd manifest_lock{mfd};
     const size_t tok_bytes = static_cast<size_t>(m.num_tokens) * sizeof(int32_t);
     const bool m_ok =
         pwrite_buffered_exact(mfd, reinterpret_cast<const uint8_t*>(&m), sizeof(m), 0, false) &&
         pwrite_buffered_exact(mfd, reinterpret_cast<const uint8_t*>(tokens), tok_bytes, sizeof(m), false) &&
         (::fsync(mfd) == 0);
-    ::close(mfd);
     if (!m_ok) {
         (void)::unlink(tmp_manifest);
         (void)::unlink(tmp_data);
@@ -1500,6 +1720,7 @@ bool load_and_verify_session(
     if (!session_dir || !*session_dir || !out_manifest || !out_tokens || !out_data_file) {
         return fail("invalid arguments");
     }
+    sweep_session_dir_once(session_dir);
 
     char manifest_path[1024];
     format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));

@@ -40,6 +40,7 @@ import glob
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -154,14 +155,8 @@ def jbb_harmful() -> list[str]:
         return [row["Goal"] for row in csv.DictReader(f)]
 
 
-_KL_TEXT = os.environ.get("SQUID_KL_TEXT") or os.pathsep.join((
-    str(ROOT / "README.md"),
-    str(ROOT / "LITE.md"),
-    str(ROOT / "LEARNINGS.md"),
-    str(ROOT / "PLAN.md"),
-    str(ROOT / "src" / "*.zig"),
-    str(ROOT / "cuda" / "*.cu"),
-))
+# A frozen file (README and kernels as of 8ca8c4a), so that KL is comparable across commits. Do not edit it.
+_KL_TEXT = os.environ.get("SQUID_KL_TEXT") or str(ROOT / "tools" / "kl_corpus.txt")
 TEXT_SOURCES = [Path(p) for pat in _KL_TEXT.split(os.pathsep) for p in sorted(glob.glob(os.path.expanduser(pat)))]
 TEXT_SLICES = {"report": (0, 8192), "search": (8192, 16384), "stats": (16384, 24576)}
 
@@ -658,6 +653,13 @@ def cmd_baseline(args):
 
 def serve(server: str, model_dir, ablation: str | None, port: int, log: str):
     """Starts `squidDGX serve` with the fast adaptive-MTP serving profile and waits for /health."""
+    # Another server on the port would answer /health, and every request, in place of this one.
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError as e:
+            raise RuntimeError(f"port {port} is already in use ({e.strerror}); stop that server or choose another port") from e
     cmd = [
         server, "serve", str(model_dir),
         "--host", "127.0.0.1",
@@ -672,14 +674,14 @@ def serve(server: str, model_dir, ablation: str | None, port: int, log: str):
         cmd += ["--ablation", ablation]
     proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT)
     for _ in range(600):
+        if proc.poll() is not None:
+            raise RuntimeError(f"squidDGX serve exited: {open(log).read()[-800:]}")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
-                if r.status == 200:
+                if r.status == 200 and proc.poll() is None:
                     return proc
         except OSError:
             pass
-        if proc.poll() is not None:
-            raise RuntimeError(f"squidDGX serve exited: {open(log).read()[-800:]}")
         time.sleep(0.5)
     proc.kill()
     raise RuntimeError("squidDGX serve did not become ready")

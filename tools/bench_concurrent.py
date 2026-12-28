@@ -62,6 +62,7 @@ def run_one(url: str, prompt: str, max_tokens: int, temperature: float, seed: in
                 "ttft_s": t_end - t0,
                 "prompt_tokens": usage.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0),
+                "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
                 "timings": timings,
                 "text": txt,
             }
@@ -93,6 +94,7 @@ def run_one(url: str, prompt: str, max_tokens: int, temperature: float, seed: in
         "ttft_s": ttft if ttft is not None else (t_end - t0),
         "prompt_tokens": usage.get("prompt_tokens", 0),
         "completion_tokens": usage.get("completion_tokens", 0),
+        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
         "timings": timings,
         "text": "".join(chunks_text),
     }
@@ -110,14 +112,17 @@ def wait_health(url: str, timeout_s: float = 120.0):
     raise RuntimeError(f"Server at {url} not healthy after {timeout_s}s")
 
 
+def make_prompt(concurrency: int, i: int, pad_repeat: int) -> str:
+    """Request i of a level. The level comes first, so that no level finds an earlier one's prompt in the prefix cache."""
+    base = f"[benchmark {concurrency}.{i}] " + PROMPTS[i % len(PROMPTS)]
+    if pad_repeat > 0:
+        filler = " ".join([f"[ctx{concurrency}.{i}-{k}: background technical context block for request {i}]" for k in range(pad_repeat)])
+        base = filler + "\n\n" + base
+    return base
+
+
 def bench_level(url: str, concurrency: int, max_tokens: int, temperature: float, stream: bool, mtp: int | None, pad_repeat: int):
-    prompts = []
-    for i in range(concurrency):
-        base = PROMPTS[i % len(PROMPTS)]
-        if pad_repeat > 0:
-            filler = " ".join([f"[ctx{i}-{k}: background technical context block for request {i}]" for k in range(pad_repeat)])
-            base = filler + "\n\n" + base
-        prompts.append(base)
+    prompts = [make_prompt(concurrency, i, pad_repeat) for i in range(concurrency)]
 
     t_start = time.perf_counter()
     results = [None] * concurrency
@@ -147,6 +152,7 @@ def bench_level(url: str, concurrency: int, max_tokens: int, temperature: float,
         "C": concurrency,
         "wall_s": round(wall_s, 3),
         "tot_prompt": tot_prompt,
+        "tot_cached": sum(r["cached_tokens"] for r in results),
         "tot_gen": tot_gen,
         "agg_tok_s": round(agg_tok_s, 2),
         "avg_user_tok_s": round(avg_user_tok_s, 2),
@@ -189,7 +195,9 @@ def main():
             f"C={res['C']} | agg={res['agg_tok_s']:6.2f} tok/s | user={res['avg_user_tok_s']:5.2f} tok/s | "
             f"ttft_avg={res['avg_ttft_ms']:6.1f}ms ttft_max={res['max_ttft_ms']:6.1f}ms | "
             f"wall={res['wall_s']:.3f}s | pf={res['avg_pf_ms']:.0f}ms acc={res['avg_acc']:4.1f}% dl={res['avg_dl']:.2f} | "
-            f"gen={res['tot_gen']} prompt={res['tot_prompt']}",
+            f"gen={res['tot_gen']} prompt={res['tot_prompt']}"
+            + (f" cached={res['tot_cached']} (prefill numbers are not cold: rerun on a fresh server)"
+               if res["tot_cached"] > res["tot_prompt"] // 10 else f" cached={res['tot_cached']}"),
             flush=True,
         )
 
@@ -200,10 +208,7 @@ def main():
         if ref_row is not None:
             mismatches = 0
             for i in range(ref_c):
-                base = PROMPTS[i % len(PROMPTS)]
-                if args.pad_repeat > 0:
-                    filler = " ".join([f"[ctx{i}-{k}: background technical context block for request {i}]" for k in range(args.pad_repeat)])
-                    base = filler + "\n\n" + base
+                base = make_prompt(ref_c, i, args.pad_repeat)
                 single = run_one(args.url, base, args.max_tokens, 0.0, 1000 + i, args.stream, args.mtp)
                 batched_txt = ref_row["texts"][i]
                 if single["text"] != batched_txt:

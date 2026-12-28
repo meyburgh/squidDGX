@@ -9,3 +9,4 @@
 !third_party/**
 !tests/
 !tests/**
+!tools/healthcheck.sh

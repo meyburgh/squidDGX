@@ -32,6 +32,10 @@ struct Sha256State {
 
 void sha256_bytes(const void* data, size_t len, uint8_t out[32]);
 
+// Hashing uses the CPU's SHA-256 instructions (x86 SHA-NI, ARMv8 SHA2) when it has them.
+const char* sha256_implementation();         // "sha-ni", "armv8" or "scalar"
+void sha256_force_scalar_for_test(bool on);
+
 class DirectIoRing;
 
 // Page-aligned O_DIRECT file wrapper with transparent fallback to buffered I/O + POSIX_FADV_DONTNEED.
@@ -130,12 +134,17 @@ public:
     uint64_t enter_calls() const { return enter_calls_; }
     void set_test_short_write_cap(uint32_t cap_bytes) { test_short_write_cap_ = cap_bytes; }
     void force_fallback_for_test() { reset_ring_to_fallback(); }
+    // The next `count` io_uring_enter calls fail with `err` without reaching the kernel.
+    void set_test_enter_error(int err, uint32_t count) { test_enter_err_ = err; test_enter_err_count_ = count; }
 
 private:
     void reset_ring_to_fallback();
     bool submit_sqe(uint8_t opcode, int fd, void* buf, uint32_t len, uint64_t offset,
                     uint64_t user_data, int fixed_slot);
     int enter_ring(uint32_t to_submit, uint32_t min_complete, unsigned flags);
+    bool submit_queued(uint32_t wait_for = 0);  // optionally waits for completions in the same call
+    bool wait_any(const bool busy[kDirectIoFixedSlots]);
+    bool drain_inflight();
     int reap_cqes();
     bool wait_slot(uint32_t slot, int32_t* out_res);
 
@@ -173,6 +182,8 @@ private:
     uint64_t fixed_ops_ = 0;
     uint64_t enter_calls_ = 0;
     uint32_t test_short_write_cap_ = 0;
+    int test_enter_err_ = 0;
+    uint32_t test_enter_err_count_ = 0;
 };
 
 // ============================================================================
@@ -263,6 +274,13 @@ bool load_and_verify_session(
 
 // Removes persistent manifest and data files for `slot` in `session_dir`.
 bool remove_session_files(const char* session_dir, uint32_t slot);
+
+// Deletes temporary files (".session_<slot>_<gen>.{data,manifest}.tmp.<pid>") that a crash during a
+// save left in `session_dir`, for any slot. Files of a running process are kept: writers hold a
+// lock on theirs, and a file is also kept while another process with its pid exists. Saved sessions
+// are never touched. Returns the number deleted. The first save or load of a directory in a
+// process does this by itself.
+uint32_t sweep_session_temp_files(const char* session_dir);
 
 // Streaming SHA-256 verification of an open DirectIoFile.
 bool verify_file_sha256(DirectIoRing& ring, DirectIoFile& file, uint64_t expected_bytes, const uint8_t expected_sha256[32]);

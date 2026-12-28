@@ -92,79 +92,81 @@ std::string_view decode_byte_level(std::string_view input, char* out_buf, size_t
     return std::string_view(out_buf, out_len);
 }
 
-inline bool cp_is_newline(uint32_t cp) {
-    return cp == '\r' || cp == '\n';
-}
+// Character classes of the pre-tokenizer regex (o200k):
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//   |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//   |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+enum : uint8_t {
+    kCpUpper = 1, kCpLower = 2, kCpOther = 4, kCpMark = 8, kCpNumber = 16, kCpSpace = 32,
+    kCpLetter = kCpUpper | kCpLower | kCpOther,   // \p{L}
+    kCpCased = kCpUpper | kCpOther | kCpMark,     // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+    kCpUncased = kCpLower | kCpOther | kCpMark,   // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+    kCpBoth = kCpOther | kCpMark,                 // in either of the two
+};
 
-inline bool cp_is_space(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0B || cp == 0x0C ||
-           cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 ||
-           (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
-           cp == 0x202F || cp == 0x205F || cp == 0x3000;
-}
+constexpr uint32_t kClassRuns[] = {
+#include "unicode_classes.inc"
+};
+constexpr size_t kClassRunCount = sizeof(kClassRuns) / sizeof(kClassRuns[0]);
 
-inline bool cp_is_digit(uint32_t cp) {
-    if (cp >= '0' && cp <= '9') return true;
-    if (cp < 0x80) return false;
-    return (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9) ||
-           (cp >= 0x0966 && cp <= 0x096F) || (cp >= 0xFF10 && cp <= 0xFF19);
-}
+// The first two planes (all but rare ideographs) are looked up directly, the rest by binary search.
+struct ClassTable {
+    static constexpr uint32_t kDirect = 0x20000;
+    uint8_t direct[kDirect];
+    ClassTable() {
+        for (size_t r = 0; r < kClassRunCount && (kClassRuns[r] >> 8) < kDirect; ++r) {
+            const uint32_t end = (r + 1 < kClassRunCount) ? std::min(kClassRuns[r + 1] >> 8, kDirect) : kDirect;
+            std::memset(direct + (kClassRuns[r] >> 8), static_cast<int>(kClassRuns[r] & 0xFF), end - (kClassRuns[r] >> 8));
+        }
+    }
+};
+const ClassTable kClassTable;
 
-inline bool cp_is_upper(uint32_t cp) {
-    if (cp >= 'A' && cp <= 'Z') return true;
-    if (cp < 0x80) return false;
-    return (cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE) ||
-           (cp >= 0x0391 && cp <= 0x03A9) || (cp >= 0x0410 && cp <= 0x042F) ||
-           (cp >= 0xFF21 && cp <= 0xFF3A);
+inline uint8_t cp_class(uint32_t cp) {
+    if (cp < ClassTable::kDirect) return kClassTable.direct[cp];
+    const uint32_t* r = std::upper_bound(kClassRuns, kClassRuns + kClassRunCount, (cp << 8) | 0xFF);
+    return static_cast<uint8_t>(r[-1] & 0xFF);
 }
-
-inline bool cp_is_lower(uint32_t cp) {
-    if (cp >= 'a' && cp <= 'z') return true;
-    if (cp < 0x80) return false;
-    return (cp >= 0x00DF && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FF) ||
-           (cp >= 0x03B1 && cp <= 0x03C9) || (cp >= 0x0430 && cp <= 0x044F) ||
-           (cp >= 0xFF41 && cp <= 0xFF5A);
-}
-
-inline bool cp_is_other_letter_or_mark(uint32_t cp) {
-    if (cp < 0x80) return false;
-    return (cp >= 0x0100 && cp <= 0x024F) || (cp >= 0x0300 && cp <= 0x036F) ||
-           (cp >= 0x0590 && cp <= 0x06FF) || (cp >= 0x0900 && cp <= 0x097F) ||
-           (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x9FFF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0xF900 && cp <= 0xFAFF);
-}
-
-inline bool cp_is_letter(uint32_t cp) {
-    return cp_is_upper(cp) || cp_is_lower(cp) || cp_is_other_letter_or_mark(cp);
-}
-
-inline bool cp_is_cat_U(uint32_t cp) {
-    return cp_is_upper(cp) || cp_is_other_letter_or_mark(cp);
-}
-
-inline bool cp_is_cat_L(uint32_t cp) {
-    return cp_is_lower(cp) || cp_is_other_letter_or_mark(cp);
-}
+inline bool cp_is(uint32_t cp, uint8_t classes) { return (cp_class(cp) & classes) != 0; }
+inline bool cp_is_newline(uint32_t cp) { return cp == '\r' || cp == '\n'; }
 
 inline size_t match_contraction(const uint32_t* cps, size_t n, size_t i) {
     if (i + 1 >= n || cps[i] != '\'') return 0;
-    const uint32_t c1 = (cps[i + 1] >= 'A' && cps[i + 1] <= 'Z') ? (cps[i + 1] + 32) : cps[i + 1];
+    auto fold = [](uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c == 0x017F ? 's' : c; };  // 0x17F: long s
+    const uint32_t c1 = fold(cps[i + 1]);
     if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
     if (i + 2 < n) {
-        const uint32_t c2 = (cps[i + 2] >= 'A' && cps[i + 2] <= 'Z') ? (cps[i + 2] + 32) : cps[i + 2];
+        const uint32_t c2 = fold(cps[i + 2]);
         if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
     }
     return 0;
 }
 
+// The two letter alternatives of the regex, with its backtracking. Returns the end, or 0 for no match.
 inline size_t match_letter_piece(const uint32_t* cps, size_t n, size_t start) {
-    size_t end = start;
-    if (!cp_is_newline(cps[end]) && !cp_is_letter(cps[end]) && !cp_is_digit(cps[end])) ++end;
-    const size_t letters_start = end;
-    while (end < n && cp_is_cat_U(cps[end])) ++end;
-    while (end < n && cp_is_cat_L(cps[end])) ++end;
-    if (end == letters_start) return 0;
-    return end + match_contraction(cps, n, end);
+    const uint8_t c0 = cp_class(cps[start]);
+    const bool can_prefix = !(c0 & (kCpLetter | kCpNumber)) && !cp_is_newline(cps[start]);
+    size_t upper_end[2] = {0, 0};  // with / without the leading character taken as the prefix
+    for (int without = can_prefix ? 0 : 1; without < 2; ++without) {
+        const size_t from = without ? start : start + 1;
+        size_t end = from, both_end = 0;
+        while (end < n) {
+            const uint8_t c = cp_class(cps[end]);
+            if (!(c & kCpCased)) break;
+            ++end;
+            if (c & kCpBoth) both_end = end;
+        }
+        if (end < n && cp_is(cps[end], kCpLower)) {
+            do ++end; while (end < n && cp_is(cps[end], kCpUncased));
+            return end + match_contraction(cps, n, end);
+        }
+        // No lowercase follows: the uppercase run is given back up to the last character that is in both sets.
+        if (both_end) return both_end + match_contraction(cps, n, both_end);
+        if (end > from) upper_end[without] = end;
+        if (!without && !(c0 & kCpMark)) break;  // only a mark can be both prefix and letter
+    }
+    const size_t end = upper_end[0] ? upper_end[0] : upper_end[1];
+    return end ? end + match_contraction(cps, n, end) : 0;
 }
 
 inline int hex_nibble(char c) {
@@ -1019,6 +1021,33 @@ void Tokenizer::pretokenize_and_encode(
     }
 }
 
+size_t pretoken_end(const uint32_t* cps, size_t n, size_t i) {
+    constexpr uint8_t kNotPunct = kCpSpace | kCpLetter | kCpNumber;
+    if (const size_t end = match_letter_piece(cps, n, i)) return end;
+    if (cp_is(cps[i], kCpNumber)) {
+        size_t end = i + 1;
+        while (end < n && end < i + 3 && cp_is(cps[end], kCpNumber)) ++end;
+        return end;
+    }
+    size_t j = i;
+    if (cps[j] == ' ' && j + 1 < n && !cp_is(cps[j + 1], kNotPunct)) ++j;
+    if (!cp_is(cps[j], kNotPunct)) {
+        while (j < n && !cp_is(cps[j], kNotPunct)) ++j;
+        while (j < n && (cps[j] == '\r' || cps[j] == '\n' || cps[j] == '/')) ++j;
+        return j;
+    }
+    // Whitespace: up to the last line break if there is one, else all but the last (which goes with what follows).
+    size_t ws_end = i;
+    size_t last_nl = SIZE_MAX;
+    while (ws_end < n && cp_is(cps[ws_end], kCpSpace)) {
+        if (cp_is_newline(cps[ws_end])) last_nl = ws_end;
+        ++ws_end;
+    }
+    if (last_nl != SIZE_MAX) return last_nl + 1;
+    if (ws_end < n && ws_end - i > 1) return ws_end - 1;
+    return std::max(ws_end, i + 1);
+}
+
 void Tokenizer::pretokenize_and_encode_chunk(
     std::string_view text,
     TokenizerScratch& scratch,
@@ -1080,38 +1109,7 @@ void Tokenizer::pretokenize_and_encode_chunk(
 
     size_t i = 0;
     while (i < cp_count && out_len < output_cap) {
-        size_t end = match_letter_piece(cps, cp_count, i);
-        if (end == 0) {
-            if (cp_is_digit(cps[i])) {
-                end = i + 1;
-                if (end < cp_count && cp_is_digit(cps[end])) ++end;
-                if (end < cp_count && cp_is_digit(cps[end])) ++end;
-            } else {
-                size_t j = i;
-                if (cps[j] == ' ' && j + 1 < cp_count &&
-                    !cp_is_space(cps[j + 1]) && !cp_is_letter(cps[j + 1]) && !cp_is_digit(cps[j + 1])) {
-                    ++j;
-                }
-                if (!cp_is_space(cps[j]) && !cp_is_letter(cps[j]) && !cp_is_digit(cps[j])) {
-                    while (j < cp_count && !cp_is_space(cps[j]) && !cp_is_letter(cps[j]) && !cp_is_digit(cps[j])) ++j;
-                    while (j < cp_count && (cps[j] == '\r' || cps[j] == '\n' || cps[j] == '/')) ++j;
-                    end = j;
-                } else if (cp_is_space(cps[i])) {
-                    size_t ws_end = i;
-                    size_t last_nl = SIZE_MAX;
-                    while (ws_end < cp_count && cp_is_space(cps[ws_end])) {
-                        if (cp_is_newline(cps[ws_end])) last_nl = ws_end;
-                        ++ws_end;
-                    }
-                    if (last_nl != SIZE_MAX) end = last_nl + 1;
-                    else if (ws_end == cp_count) end = ws_end;
-                    else if (ws_end - i > 1) end = ws_end - 1;
-                    else end = i + 1;
-                } else {
-                    end = i + 1;
-                }
-            }
-        }
+        const size_t end = pretoken_end(cps, cp_count, i);
         SQUID_ASSERT(end > i && end <= cp_count);
         encode_bpe_piece(text.substr(offs[i], offs[end] - offs[i]), scratch, output_ids, output_cap, out_len);
         i = end;

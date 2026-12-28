@@ -244,18 +244,11 @@ __device__ __forceinline__ float fast_tanh(float x) {
 constexpr float SAMPLE_HIST_RANGE = 20.0f;
 constexpr float SAMPLE_HIST_SCALE = 256.0f / SAMPLE_HIST_RANGE;
 
+// Low bits count vocabulary entries. The count cannot carry into the
+// fixed-point mass, so one shared atomic adds both quantities exactly.
 constexpr int SAMPLE_HIST_COUNT_BITS = 18;
 constexpr unsigned SAMPLE_HIST_COUNT_MASK = (1u << SAMPLE_HIST_COUNT_BITS) - 1;
 static_assert(VOCAB_UNPADDED <= SAMPLE_HIST_COUNT_MASK);
-
-// Low bits count vocabulary entries. The count cannot carry into the
-// fixed-point mass, so one shared atomic adds both quantities exactly.
-__device__ __forceinline__ void add_sample_histogram(float distance, unsigned long long* histogram) {
-    if (!(distance < SAMPLE_HIST_RANGE)) return;
-    const int bin = max(0, min(255, static_cast<int>(distance * SAMPLE_HIST_SCALE)));
-    const auto weight = static_cast<unsigned long long>(__expf(-distance) * 16777216.0f + 0.5f);
-    atomicAdd(&histogram[bin], (weight << SAMPLE_HIST_COUNT_BITS) | 1ull);
-}
 
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
@@ -701,7 +694,7 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
     }
 
     // Only 17.4 KB SMEM with BOTH s_k AND s_v resident together -> 2 syncs/tile + 4-5 blocks/SM!
-    __shared__ union {
+    __shared__ alignas(16) union {
         struct {
             __half s_k[32][HEAD_DIM + 8]; // 8,704 B
             __half s_v[32][HEAD_DIM + 8]; // 8,704 B
@@ -890,19 +883,140 @@ __device__ __forceinline__ void run_tc_bulk_splitk(
 
 // Stateless SplitMix64 uniform (0, 1) and Gumbel(0, 1) noise helpers for CUDA-graph sampling.
 // Strictly inside [2^-24, 1 - 2^-24] in float32 -> never produces 0.0f, 1.0f, NaN, or Inf.
-__device__ __forceinline__ float hash_u01(uint64_t seed, int32_t pos, int32_t tok) {
+__device__ __forceinline__ uint64_t hash_mix(uint64_t seed, int32_t pos, int32_t tok) {
     uint64_t h = seed ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ULL)
                       ^ ((uint64_t)(uint32_t)tok * 0xBF58476D1CE4E5B9ULL);
     h ^= h >> 30;
     h *= 0xBF58476D1CE4E5B9ULL;
     h ^= h >> 27;
     h *= 0x94D049BB133111EBULL;
-    h ^= h >> 31;
-    return ((float)(h >> 41) + 0.5f) * (1.0f / 8388608.0f);
+    return h ^ (h >> 31);
 }
 
+__device__ __forceinline__ float hash_u01(uint64_t seed, int32_t pos, int32_t tok) {
+    return ((float)(hash_mix(seed, pos, tok) >> 41) + 0.5f) * (1.0f / 8388608.0f);
+}
+
+// 1 - u keeps full float precision near 0. With u = hash_u01 the largest score had probability 2^-23,
+// so tokens far down the tail were drawn several times too often.
 __device__ __forceinline__ float hash_gumbel(uint64_t seed, int32_t pos, int32_t tok) {
-    return -__logf(-__logf(hash_u01(seed, pos, tok)));
+    const float v = ((float)(uint32_t)(hash_mix(seed, pos, tok) >> 32) + 0.5f) * (1.0f / 4294967296.0f);
+    return -__logf(-log1pf(-fminf(v, 0.99999994f)));  // v can round up to 1
+}
+
+// Sampling runs in two launches after stage 1: stage 2 (max, then histogram or partition sum) and the
+// sampling pass, each split over SAMPLE_BLOCKS blocks per row. SampleScratch carries the results between them.
+// Shared by the draft and target heads: both must cut the distribution alike.
+constexpr int SAMPLE_BLOCKS = 32;
+constexpr float SAMPLE_MASS_ONE = 134217728.0f; // 2^27: 2^18 rows still fit above the count bits
+
+struct SampleScratch {
+    unsigned long long hist[256]; // zeroed by stage 1
+    unsigned long long best;      // running maximum of sample_key
+    float z[SAMPLE_BLOCKS];       // partition sum of each block's rows when nothing is cut
+    float max_val;
+    int32_t greedy;
+    uint32_t done;
+    uint32_t unused;
+};
+
+__device__ __forceinline__ bool sample_needs_cut(const SampleConfig* sc) {
+    return (sc->top_p > 0.0f && sc->top_p < 0.9999f) || sc->top_k > 0;
+}
+
+// Stage 2: accumulate this block's rows. `s` is the block's shared 256-bin histogram.
+__device__ __forceinline__ void sample_accumulate(
+    const float* logits, int V, float max_val, const SampleConfig* sc, unsigned long long* s, SampleScratch* out) {
+    const int tid = threadIdx.x;
+    const float inv_temp = sc->inv_temp;
+    if (sample_needs_cut(sc)) {
+        s[tid] = 0ull;
+        __syncthreads();
+        for (int row = blockIdx.x * 256 + tid; row < V; row += SAMPLE_BLOCKS * 256) {
+            const float d = (max_val - ld_dep_f32(logits + row)) * inv_temp;
+            const float t = d * SAMPLE_HIST_SCALE;
+            if (!(t < 256.0f)) continue;
+            const auto mass = static_cast<unsigned long long>(__expf(-d) * SAMPLE_MASS_ONE + 0.5f);
+            atomicAdd(&s[max(0, static_cast<int>(t))], (mass << SAMPLE_HIST_COUNT_BITS) | 1ull);
+        }
+        __syncthreads();
+        if (s[tid] != 0ull) atomicAdd(&out->hist[tid], s[tid]);
+        return;
+    }
+    float z = 0.0f;
+    for (int row = blockIdx.x * 256 + tid; row < V; row += SAMPLE_BLOCKS * 256) {
+        const float d = (max_val - ld_dep_f32(logits + row)) * inv_temp;
+        if (d * SAMPLE_HIST_SCALE < 256.0f) z += __expf(-d);
+    }
+    z = warp_sum(z);
+    float* sz = reinterpret_cast<float*>(s);
+    if ((tid & 31) == 0) sz[tid >> 5] = z;
+    __syncthreads();
+    if (tid == 0) {
+        for (int w = 1; w < 8; ++w) z += sz[w];
+        out->z[blockIdx.x] = z;
+    }
+}
+
+// Sampling pass, all 256 threads: rows with (max - logit) * inv_temp * SAMPLE_HIST_SCALE < limit are kept,
+// and inv_z normalizes exactly those rows. Every block computes the same values.
+struct SampleCut { float limit, inv_z; };
+
+__device__ __forceinline__ SampleCut sample_cut(const SampleConfig* sc, const SampleScratch* in, unsigned long long* s) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (!sample_needs_cut(sc)) {
+        float z = 0.0f;
+        for (int i = 0; i < SAMPLE_BLOCKS; ++i) z += in->z[i];
+        return {256.0f, z > 0.0f ? 1.0f / z : 0.0f};
+    }
+    unsigned long long cum = in->hist[tid];
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const unsigned long long v = __shfl_up_sync(0xffffffffu, cum, off);
+        if (lane >= off) cum += v;
+    }
+    if (lane == 31) s[warp] = cum;
+    if (tid == 0) s[8] = 255ull; // cut bin
+    __syncthreads();
+    unsigned long long total = 0ull;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w == warp) cum += total;
+        total += s[w];
+    }
+    const double mass = static_cast<double>(cum >> SAMPLE_HIST_COUNT_BITS);
+    const bool hit_p = sc->top_p > 0.0f && sc->top_p < 0.9999f &&
+                       mass >= static_cast<double>(sc->top_p) * static_cast<double>(total >> SAMPLE_HIST_COUNT_BITS);
+    const bool hit_k = sc->top_k > 0 && static_cast<uint32_t>(cum & SAMPLE_HIST_COUNT_MASK) >= static_cast<uint32_t>(sc->top_k);
+    if (hit_p || hit_k) atomicMin(&s[8], static_cast<unsigned long long>(tid));
+    __syncthreads();
+    const int cut = static_cast<int>(s[8]);
+    __syncthreads();
+    if (tid == cut) s[9] = cum >> SAMPLE_HIST_COUNT_BITS;
+    __syncthreads();
+    const float z = static_cast<float>(s[9]) * (1.0f / SAMPLE_MASS_ONE);
+    return {static_cast<float>(cut + 1), z > 0.0f ? 1.0f / z : 0.0f};
+}
+
+// Orders by score, then by lower row. 0 is below every real key.
+__device__ __forceinline__ unsigned long long sample_key(float score, int32_t row) {
+    const uint32_t u = __float_as_uint(score);
+    return (static_cast<unsigned long long>((u >> 31) ? ~u : (u | 0x80000000u)) << 32) | ~static_cast<uint32_t>(row);
+}
+
+// Merges each thread's best key. Returns true in thread 0 of the last block to arrive, with the winner in
+// *row (-1 if no row was kept). Never waits for another block.
+__device__ __forceinline__ bool sample_merge(unsigned long long key, SampleScratch* sc, int32_t* row) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) key = max(key, __shfl_xor_sync(0xffffffffu, key, off));
+    if ((threadIdx.x & 31) == 0) atomicMax(&sc->best, key);
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x != 0 || atomicAdd(&sc->done, 1u) != SAMPLE_BLOCKS - 1) return false;
+    __threadfence();
+    const unsigned long long best = atomicMax(&sc->best, 0ull);
+    *row = best ? static_cast<int32_t>(~static_cast<uint32_t>(best)) : -1;
+    return true;
 }
 
 } // namespace squid

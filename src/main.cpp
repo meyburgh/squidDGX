@@ -180,7 +180,8 @@ int main(int argc, char** argv) {
     std::string_view api_key;
     if (const char* env_key = std::getenv("SQUID_API_KEY")) api_key = env_key;
     static std::string api_key_storage;
-    const char* api_key_file = std::getenv("SQUID_API_KEY_FILE");
+    bool api_key_file_flag = false;
+    const char* api_key_file = std::getenv("SQUID_API_KEY_FILE");  // overridden by either flag
 
     uint16_t port = 8000;
     uint16_t semif_port = 8897;
@@ -331,10 +332,16 @@ int main(int argc, char** argv) {
             effort = val;
         } else if (arg == "--api-key") {
             const char* val = need_val(); if (!val) return 1;
+            if (*val == '\0') {
+                fprintf(stderr, "error: --api-key is empty (leave the flag out to serve without a key)\n");
+                return 2;
+            }
             api_key = val;
+            if (!api_key_file_flag) api_key_file = nullptr;
         } else if (arg == "--api-key-file") {
             const char* val = need_val(); if (!val) return 1;
             api_key_file = val;
+            api_key_file_flag = true;
         } else if (arg == "--mtp") {
             const char* val = need_val(); if (!val) return 1;
             mtp = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
@@ -391,8 +398,20 @@ int main(int argc, char** argv) {
                 static_cast<int>(kv_str.size()), kv_str.data());
         return 1;
     }
-    if (command != "tokenize" && (ctx < 64 || ctx > kCliTokensMax)) {
-        fprintf(stderr, "--ctx must be in 64..1048576\n");
+    if (command != "tokenize") {
+        constexpr uint32_t kCtxStep = static_cast<uint32_t>(squid::KV_PAGE_SIZE);
+        if (ctx < kCtxStep || ctx > kCliTokensMax) {
+            fprintf(stderr, "--ctx must be in %u..1048576\n", kCtxStep);
+            return 1;
+        }
+        if (ctx % kCtxStep != 0) {
+            const uint32_t rounded = ctx / kCtxStep * kCtxStep;
+            printf("[memory] --ctx %u rounded down to %u (a multiple of %u)\n", ctx, rounded, kCtxStep);
+            ctx = rounded;
+        }
+    }
+    if (max_loras == 0 && (lora_spec_count > 0 || !use_lora.empty())) {
+        fprintf(stderr, "--max-loras 0 disables LoRA; remove it or --lora/--use-lora\n");
         return 1;
     }
     if (api_key_file && *api_key_file) {

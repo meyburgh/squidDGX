@@ -14,10 +14,13 @@ struct ServerConfig {
     uint16_t port = 8000;
     uint16_t semif_port = 8897;
     uint32_t semif_max_tokens = 16384;
-    uint32_t prefix_sessions = 3;
-    bool constrain_tool_calls = true;
+    uint32_t prefix_sessions = 3;        // conversations parked in host RAM besides the live one
+    bool constrain_tool_calls = true;    // grammar-constrain tool-call arguments to the tool schemas
     bool loop_guard = true;              // end repetition loops (see LoopGuard in server.cpp)
-    uint32_t max_reasoning_tokens = 8192;  // per request; 0 = no cap (request field max_reasoning_tokens overrides)  // grammar-constrain tool-call arguments to the tool schemas   // conversations parked in host RAM besides the live one
+    uint32_t max_reasoning_tokens = 8192;  // per request; 0 = no cap (request field max_reasoning_tokens overrides)
+    uint32_t header_timeout_ms = 30000;    // to receive the complete request headers
+    uint32_t image_timeout_ms = 60000;     // to download and decode all images of one request
+    uint32_t sse_keepalive_ms = 15000;     // SSE comment after this long without a frame; 0 = never
     std::string_view model_name = "inkling-2-mini";
     // Weights-specific identity reported as model.weights_id on the SemIf endpoint (see compute_weights_id).
     std::string_view weights_id = "Inkling-2-Mini@unknown";
@@ -49,5 +52,8 @@ int run_openai_server(Engine& engine, const Tokenizer& tokenizer, const ServerCo
 
 // Exposed for unit testing UTF-8 boundary handling
 size_t valid_utf8_prefix_len(std::string_view s);
+
+// Tests only: called just before a request's response_format or tool schemas are compiled.
+extern void (*g_schema_compile_hook)();
 
 } // namespace squid

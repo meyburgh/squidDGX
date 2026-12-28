@@ -45,12 +45,17 @@ docker run --rm --gpus all --memory=96000000000 --memory-swap=96000000000 \
   disk via double-buffered `io_uring` + `O_DIRECT` (falling back to
   `pread`/`pwrite` + `POSIX_FADV_DONTNEED`). Pass `--session-dir DIR` to persist
   parked sessions atomically across restarts with SHA-256 integrity verification.
+  Batched chat requests reuse parked prefixes of at least 1024 tokens too.
 - **Context & output limits**: `--ctx 262144` (262K context) and
-  `--max-tokens 65536` (64K output cap for `serve` and `generate`).
+  `--max-tokens 65536` (64K output cap for `serve` and `generate`). `--ctx` is
+  rounded down to a multiple of 256 (minimum 256).
 - **Speculative decoding**: adaptive `--mtp 7` (`--spec-threshold 0.75`). Pass
   `--mtp 0` for single-token decoding. An optional `draft_vocab_32k.bin` or
   `draft_vocab_49k.bin` in `MODEL_DIR` restricts DSpark to a shortlist; set
   `SQUID_DRAFT_VOCAB=full` to force the full draft vocabulary.
+- **Sampling cut**: `top_k` and `top_p` cut at a resolution of 1/12.8 in
+  temperature-scaled logits and keep the whole boundary bin, so slightly more
+  tokens than requested can remain (typically 42 for `top_k=40`).
 - **Memory budget**: GB10 shares unified DRAM between CUDA and host allocations.
   The Docker flags above enforce a 96 GB cgroup limit with zero swap, and the
   engine verifies available memory before allocating its single-arena CUDA
@@ -58,7 +63,8 @@ docker run --rm --gpus all --memory=96000000000 --memory-swap=96000000000 \
 - **Authentication**: `--api-key KEY` or `--api-key-file PATH` (first line of the
   file; keeps the key out of `ps` and `docker inspect`) requires
   `Authorization: Bearer KEY` on every route except `/health`, on both the
-  OpenAI port and the SemIf `/score` port.
+  OpenAI port and the SemIf `/score` port. The flags override `SQUID_API_KEY`
+  and `SQUID_API_KEY_FILE`; an empty `--api-key` is an error.
 - **LoRA adapters** (NVFP4 mode): `--lora NAME=DIR` (repeatable) serves a PEFT
   LoRA adapter as model id `NAME`, applied at runtime as a BF16 delta over the
   shared base weights; base and adapter requests share batches and never share
@@ -66,6 +72,23 @@ docker run --rm --gpus all --memory=96000000000 --memory-swap=96000000000 \
   With `--lora-root DIR`, `POST /v1/load_lora_adapter {"lora_name","lora_path"}`
   and `POST /v1/unload_lora_adapter {"lora_name"}` manage adapters under `DIR`
   at runtime; without it they are refused.
+
+### API behaviour
+
+- `finish_reason` is `tool_calls` only if every call is complete. A call cut off
+  by the token limit is dropped and reported as `length`; malformed call text is
+  returned as `content`.
+- Requests that cannot be honoured get a 400: `n` > 1, chat `logprobs`,
+  `/v1/completions` `logprobs`/`logit_bias` unless `max_tokens` is 1 and `stream`
+  is off, more than 64 `stop` strings, message content that is not valid JSON
+  text, and schemas marked `"strict": true` (tools or `response_format`) that use
+  unsupported keywords. Without `strict`, unsupported parts of a schema are
+  ignored (and logged) and the rest is enforced.
+- Closing the connection, or only its sending side, cancels the request.
+- While tokens are generated without visible output (tool calls), streams send a
+  `: keep-alive` comment every 15 s.
+- Up to 16 requests are served or queued at once; more get a 503. `/health` keeps
+  answering. All images of a request must download within 60 s.
 
 ### Supported GPUs
 

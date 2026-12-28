@@ -799,6 +799,8 @@ void launch_assemble_batched_verify_tokens(
     cudaStream_t stream);
 
 struct AdaptiveGraph;
+constexpr int32_t ADAPTIVE_WIDTHS[] = {1, 2, 3, 4, 5, 8}; // verify width of each conditional branch
+constexpr int ADAPTIVE_BRANCHES = static_cast<int>(sizeof(ADAPTIVE_WIDTHS) / sizeof(ADAPTIVE_WIDTHS[0]));
 
 cudaError_t adaptive_graph_create(
     const int32_t* d_anchor,
@@ -822,9 +824,21 @@ void adaptive_graph_destroy(AdaptiveGraph* graph);
 
 // --- Inkling-2-Mini Vision Encoder (kernels_vision.cu) ---
 
+// Bidirectional multi-head softmax(q @ k^T / 8) @ v over S vision tokens.
+// All pointers must be 16-byte aligned (q, k, v rows are 64-dim BF16).
+void launch_vision_attention(
+    const __nv_bfloat16* q,   // [VIS_HEADS, S, VIS_HEAD_DIM]
+    const __nv_bfloat16* k,   // [VIS_HEADS, S, VIS_HEAD_DIM]
+    const __nv_bfloat16* v,   // [VIS_HEADS, S, VIS_HEAD_DIM]
+    __nv_bfloat16* out,       // [S, VIS_HIDDEN]
+    int S,
+    cudaStream_t stream);
+
 // Encode one preprocessed image's BF16 spatial-merge patches [grid_rows*grid_cols*4, 1200]
 // into FP32 LLM embeddings [grid_rows*grid_cols, HIDDEN].
-void launch_vision_encode(
+// Returns cudaSuccess, or the error when temporary VRAM cannot be allocated: then nothing stays
+// allocated, the last-error state is cleared, the stream is usable and d_out_embeds is undefined.
+[[nodiscard]] cudaError_t launch_vision_encode(
     const VisionWeights& vw,
     const __nv_bfloat16* d_patches,
     int grid_rows,

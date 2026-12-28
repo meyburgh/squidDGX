@@ -5,6 +5,7 @@ CXX       := g++
 BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/squidDGX
 TEST_BIN  := $(BUILD_DIR)/test_unit
+TEST_BINS := $(TEST_BIN) $(BUILD_DIR)/test_json_schema $(BUILD_DIR)/test_tokenizer_unicode $(BUILD_DIR)/test_io $(BUILD_DIR)/test_server
 TEST_CUDA := $(BUILD_DIR)/test_cuda
 
 # GPU targets (space-separated SM numbers; an "a" suffix selects the arch-specific
@@ -31,45 +32,84 @@ NVCCFLAGS := -O3 --use_fast_math -std=c++20 $(GENCODE) --threads 0 \
              --expt-relaxed-constexpr -Icuda
 LDFLAGS   := -L$(CUDA_PATH)/lib64 -lcudart -lcublas -lwebp -lcurl -lpthread -lm
 
-CUDA_HDRS := cuda/config.hpp cuda/weights.hpp cuda/kv_d4_lattice.cuh cuda/kv_qbox.cuh cuda/kernels.hpp cuda/kernels_common.cuh
+# Every header is a dependency of every object: slower than strictly needed, never stale.
+CUDA_HDRS := $(wildcard cuda/*.hpp cuda/*.cuh)
 CUDA_SRCS := cuda/kernels_gemv.cu cuda/kernels_inkling.cu cuda/kernels_dspark.cu \
              cuda/kernels_prefill.cu cuda/kernels_vision.cu cuda/kernels_utils.cu \
              cuda/kernels_lora.cu
 CUDA_OBJS := $(patsubst cuda/%.cu,$(BUILD_DIR)/cu_%.o,$(CUDA_SRCS))
 
-CPP_HDRS  := src/tiger.hpp src/vram_arena.hpp src/safetensors.hpp src/weights.hpp src/json_constraint.hpp \
-             src/tokenizer.hpp src/vision.hpp src/direct_io_uring.hpp src/engine.hpp src/server.hpp src/lora.hpp
+CPP_HDRS  := $(wildcard src/*.hpp src/*.inc third_party/*.h)
 CPP_SRCS  := src/safetensors.cpp src/weights.cpp src/tokenizer.cpp src/json_constraint.cpp \
              src/vision.cpp src/lora.cpp src/direct_io_uring.cpp src/engine.cpp src/server.cpp src/main.cpp
 CPP_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/cpp_%.o,$(CPP_SRCS))
 
-.PHONY: all test test_cuda clean
+# test_vision needs the libcurl and libwebp headers, as the server does; without them it is skipped.
+IMAGE_LIBS := $(shell printf '\043include <curl/curl.h>\n\043include <webp/decode.h>\n' | $(CXX) $(CXXFLAGS) -E -x c++ - >/dev/null 2>&1 && echo yes)
+ifeq ($(IMAGE_LIBS),yes)
+TEST_BINS += $(BUILD_DIR)/test_vision
+endif
+
+.PHONY: all test test_cuda clean FORCE
 
 all: $(TARGET)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/cu_%.o: cuda/%.cu $(CUDA_HDRS) | $(BUILD_DIR)
+# Rewritten only when the command lines change (CUDA_ARCHS, HOST_ARCH_FLAGS, CUDA_PATH, ...), which rebuilds what used them.
+$(BUILD_DIR)/cxx.flags: FORCE | $(BUILD_DIR)
+	@echo '$(CXX) $(CXXFLAGS)' | cmp -s - $@ || echo '$(CXX) $(CXXFLAGS)' > $@
+
+$(BUILD_DIR)/nvcc.flags: FORCE | $(BUILD_DIR)
+	@echo '$(NVCC) $(NVCCFLAGS)' | cmp -s - $@ || echo '$(NVCC) $(NVCCFLAGS)' > $@
+
+$(BUILD_DIR)/cu_%.o: cuda/%.cu $(CUDA_HDRS) $(BUILD_DIR)/nvcc.flags | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/cpp_%.o: src/%.cpp $(CPP_HDRS) $(CUDA_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/cpp_%.o: src/%.cpp $(CPP_HDRS) $(CUDA_HDRS) $(BUILD_DIR)/cxx.flags | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET): $(CUDA_OBJS) $(CPP_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
-$(TEST_BIN): tests/test_unit.cpp cuda/config.hpp cuda/kv_d4_lattice.cuh cuda/kv_qbox.cuh src/safetensors.cpp src/safetensors.hpp src/tokenizer.cpp src/json_constraint.cpp src/direct_io_uring.cpp src/direct_io_uring.hpp src/json_constraint.hpp src/tiger.hpp src/tokenizer.hpp src/vram_arena.hpp src/engine.hpp src/lora.cpp src/lora.hpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) tests/test_unit.cpp src/safetensors.cpp src/tokenizer.cpp src/json_constraint.cpp src/direct_io_uring.cpp -o $@ -lpthread -lm
+# Tests link the same objects as the server.
+$(BUILD_DIR)/test_%.o: tests/test_%.cpp $(CPP_HDRS) $(CUDA_HDRS) $(BUILD_DIR)/cxx.flags | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-test: $(TEST_BIN)
-	./$(TEST_BIN)
+$(BUILD_DIR)/test_unit.o: src/lora.cpp
 
-$(TEST_CUDA): tests/test_cuda_kernels.cu $(CUDA_HDRS) $(BUILD_DIR)/cu_kernels_dspark.o $(BUILD_DIR)/cu_kernels_inkling.o $(BUILD_DIR)/cu_kernels_gemv.o $(BUILD_DIR)/cu_kernels_lora.o | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) tests/test_cuda_kernels.cu $(BUILD_DIR)/cu_kernels_dspark.o $(BUILD_DIR)/cu_kernels_inkling.o $(BUILD_DIR)/cu_kernels_gemv.o $(BUILD_DIR)/cu_kernels_lora.o -o $@ -L$(CUDA_PATH)/lib64 -lcudart -lm
+$(BUILD_DIR)/test_unit: $(BUILD_DIR)/cpp_safetensors.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o $(BUILD_DIR)/cpp_direct_io_uring.o
+$(BUILD_DIR)/test_json_schema: $(BUILD_DIR)/cpp_json_constraint.o
+$(BUILD_DIR)/test_tokenizer_unicode: $(BUILD_DIR)/cpp_tokenizer.o
+$(BUILD_DIR)/test_io: $(BUILD_DIR)/cpp_direct_io_uring.o
+$(BUILD_DIR)/test_vision: $(BUILD_DIR)/cpp_vision.o
+$(BUILD_DIR)/test_server: $(BUILD_DIR)/test_engine_stub.o $(BUILD_DIR)/cpp_server.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o
+$(BUILD_DIR)/test_vision: TEST_LIBS := -lwebp -lcurl
+
+$(BUILD_DIR)/test_server.o $(BUILD_DIR)/test_engine_stub.o: $(wildcard tests/server_stub/*.hpp)
+$(BUILD_DIR)/test_engine_stub.o: tests/server_stub/engine_stub.cpp $(CPP_HDRS) $(CUDA_HDRS) $(BUILD_DIR)/cxx.flags | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Itests -c $< -o $@
+
+$(BUILD_DIR)/test_unit $(BUILD_DIR)/test_json_schema $(BUILD_DIR)/test_tokenizer_unicode $(BUILD_DIR)/test_io $(BUILD_DIR)/test_vision $(BUILD_DIR)/test_server: $(BUILD_DIR)/%: $(BUILD_DIR)/%.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(TEST_LIBS) -lpthread -lm
+
+RUN_TESTS := $(TEST_BINS:$(BUILD_DIR)/%=run_%)
+.PHONY: $(RUN_TESTS)
+$(RUN_TESTS): run_%: $(BUILD_DIR)/%
+	$(abspath $<)
+
+test: $(RUN_TESTS)
+ifneq ($(IMAGE_LIBS),yes)
+	@echo 'test_vision skipped: no libcurl/libwebp headers'
+endif
+
+TEST_CUDA_OBJS := $(CUDA_OBJS)
+$(TEST_CUDA): tests/test_cuda_kernels.cu $(CUDA_HDRS) $(TEST_CUDA_OBJS) $(BUILD_DIR)/nvcc.flags | $(BUILD_DIR)
+	$(NVCC) $(NVCCFLAGS) tests/test_cuda_kernels.cu $(TEST_CUDA_OBJS) -o $@ -L$(CUDA_PATH)/lib64 -lcudart -lcublas -lm
 
 test_cuda: $(TEST_CUDA)
-	./$(TEST_CUDA)
+	$(abspath $(TEST_CUDA))
 
 clean:
 	rm -rf $(BUILD_DIR)

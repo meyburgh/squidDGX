@@ -121,6 +121,9 @@ private:
     void pretokenize_and_encode_chunk(std::string_view text, TokenizerScratch& scratch, int32_t* output_ids, size_t output_cap, size_t& out_len) const;
 };
 
+// End of the pre-tokenizer piece that starts at cps[i] (code points; i < n).
+size_t pretoken_end(const uint32_t* cps, size_t n, size_t i);
+
 // Iterative zero-allocation JSON scanner helpers (shared with server.cpp)
 inline void skip_ws(std::string_view data, size_t& pos) {
     while (pos < data.size()) {

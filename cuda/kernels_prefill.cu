@@ -661,6 +661,14 @@ __global__ void p_sort_experts_kernel(
 // ============================================================================
 
 enum class WgemmMode { Up, Down };
+
+// A token's TOP_K expert outputs are summed with float atomics in whatever order the blocks finish. On this
+// grid the sum is exact while it stays below 256 (measured maximum 82), so the order cannot change the result.
+// Without it the model amplifies the last-bit differences: repeating a prompt moved log-probabilities by up
+// to 0.5 and changed greedy answers.
+constexpr float MOE_SUM_GRID = 65536.0f;
+__device__ __forceinline__ float moe_round(float v) { return rintf(v * MOE_SUM_GRID) * (1.0f / MOE_SUM_GRID); }
+
 constexpr int WG_TN = 128;
 constexpr int WG_BK = 64;
 constexpr int WG_AS = 3;
@@ -962,8 +970,8 @@ p_wgemm_kernel(
                 } else {
                     const int tok = sorted_tok[pb + row];
                     const float rw = sorted_w[pb + row];
-                    atomicAdd(&out_slots[(size_t)tok * HIDDEN + n0 + cl + 0], c0 * rw);
-                    atomicAdd(&out_slots[(size_t)tok * HIDDEN + n0 + cl + 1], c1 * rw);
+                    atomicAdd(&out_slots[(size_t)tok * HIDDEN + n0 + cl + 0], moe_round(c0 * rw));
+                    atomicAdd(&out_slots[(size_t)tok * HIDDEN + n0 + cl + 1], moe_round(c1 * rw));
                 }
             }
         }
@@ -1233,10 +1241,10 @@ p_flash_attn_prefill_tc_kernel(
     int q_pos_max = q_pos_min + q_tok_cnt - 1;
 
     // 22.0 KB SMEM (Q_TOK=32) / 20.5 KB SMEM (Q_TOK=16) per CTA.
-    __shared__ __half s_k[32][HEAD_DIM + 8]; // 8,704 B
-    __shared__ __half s_v[32][HEAD_DIM + 8]; // 8,704 B
-    __shared__ __half s_r[Q_MAX][D_REL];     // 3,072 B (Q_TOK=32) / 1,536 B (Q_TOK=16)
-    __shared__ __half s_rp[64][D_REL];       // 2,048 B
+    __shared__ alignas(16) __half s_k[32][HEAD_DIM + 8]; // 8,704 B
+    __shared__ alignas(16) __half s_v[32][HEAD_DIM + 8]; // 8,704 B
+    __shared__ alignas(16) __half s_r[Q_MAX][D_REL];     // 3,072 B (Q_TOK=32) / 1,536 B (Q_TOK=16)
+    __shared__ alignas(16) __half s_rp[64][D_REL];       // 2,048 B
 
     // 1. Load R[0..q_cnt-1][0..15] into SMEM once for all KV tiles
     for (int i = tid; i < q_cnt * D_REL; i += THREADS) {

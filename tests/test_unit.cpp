@@ -1491,13 +1491,16 @@ static void test_wait_slot_after_fallback() {
     SQUID_ASSERT(ring.begin_read(f, 0U, 0ULL, 4096U, &op));
     // Simulate a second begin_read() failing enter_ring() and calling reset_ring_to_fallback()
     // while ops[0] was submitted via io_uring.
+    const bool submitted = op.used_uring;
     op.used_uring = true;
     ring.force_fallback_for_test();
     SQUID_ASSERT(!ring.iouring_active());
 
     std::vector<uint8_t> out(4096, 0);
-    // Must return false immediately instead of spinning forever in wait_slot().
-    SQUID_ASSERT(!ring.finish_read(f, op, out.data()));
+    // Must return at once instead of spinning in wait_slot(). A read that was in flight at
+    // fallback is drained, not lost.
+    SQUID_ASSERT(ring.finish_read(f, op, out.data()) == submitted);
+    SQUID_ASSERT(!submitted || out == std::vector<uint8_t>(4096, 0x5A));
 
     f.close();
     ring.deinit();
@@ -1778,12 +1781,21 @@ static void test_safetensors_bounds_and_overflow() {
         squid::SafetensorsFile sf{};
         SQUID_ASSERT(sf.open_file(path.c_str()));
         const squid::TensorInfo* ti = sf.lookup_optional("w");
-        SQUID_ASSERT(ti != nullptr && ti->byte_length == 4);
+        SQUID_ASSERT(ti != nullptr && ti->byte_length == 4 && ti->dtype == squid::TensorDtype::F32);
         const uint8_t* p = sf.data_ptr(ti);
         SQUID_ASSERT(p[0] == 1 && p[1] == 2 && p[2] == 3 && p[3] == 4);
         sf.close_file();
         SQUID_ASSERT(sf.mapped_ptr == nullptr && sf.file_descriptor == -1);
         SQUID_ASSERT(sf.file_bytes == 0 && sf.data_base_offset == 0 && sf.header_bytes == 0 && sf.tensor_count == 0);
+    }
+
+    // 1b. dtype is recorded wherever it appears in the entry; F16 stays distinguishable from BF16
+    {
+        write_st(R"({"a":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"b":{"data_offsets":[2,4],"shape":[1],"dtype":"F16"}})", "1234");
+        squid::SafetensorsFile sf{};
+        SQUID_ASSERT(sf.open_file(path.c_str()));
+        SQUID_ASSERT(sf.lookup("a")->dtype == squid::TensorDtype::BF16 && sf.lookup("b")->dtype == squid::TensorDtype::F16);
+        sf.close_file();
     }
 
     // 2. u64 overflow in data_offsets

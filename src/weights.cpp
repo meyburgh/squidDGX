@@ -111,9 +111,20 @@ struct PinnedUploader {
     }
 };
 
-void upload_raw(PinnedUploader& up, const SafetensorsFile& sf, std::string_view name, void* dst_dev,
-                uint64_t expected_bytes, uint16_t* accum_bf16_amax_bits = nullptr) {
+// F16 tensors have the byte length of BF16 ones, so a size check alone would load them as garbage.
+const TensorInfo* lookup_typed(const SafetensorsFile& sf, std::string_view name, TensorDtype want = TensorDtype::Other) {
     const TensorInfo* info = sf.lookup(name);
+    if (info->dtype == TensorDtype::F16 || (want != TensorDtype::Other && info->dtype != want)) {
+        fprintf(stderr, "[weights] tensor %.*s has an unsupported dtype (expected %s)\n", static_cast<int>(name.size()), name.data(),
+                want == TensorDtype::F32 ? "F32" : "BF16");
+        SQUID_ASSERT(!"unsupported tensor dtype");
+    }
+    return info;
+}
+
+void upload_raw(PinnedUploader& up, const SafetensorsFile& sf, std::string_view name, void* dst_dev,
+                uint64_t expected_bytes, uint16_t* accum_bf16_amax_bits = nullptr, TensorDtype want = TensorDtype::Other) {
+    const TensorInfo* info = lookup_typed(sf, name, want);
     SQUID_ASSERT(info->byte_length == expected_bytes);
     const uint8_t* ptr = sf.data_ptr(info);
     up.upload(dst_dev, ptr, static_cast<size_t>(info->byte_length), &sf, accum_bf16_amax_bits);
@@ -129,7 +140,7 @@ size_t stage_layer_raw(PinnedUploader& up, const SafetensorsFile& sf, uint32_t l
 }
 
 void read_f32_or_bf16(const SafetensorsFile& sf, std::string_view name, float* dst, size_t count) {
-    const TensorInfo* info = sf.lookup(name);
+    const TensorInfo* info = lookup_typed(sf, name);
     const uint8_t* raw = sf.data_ptr(info);
     if (info->byte_length == count * 4) {
         std::memcpy(dst, raw, count * 4);
@@ -383,7 +394,7 @@ uint64_t compute_total_vram_bytes(
 __nv_bfloat16* upload_bf16(VRAMArena& arena, PinnedUploader& up, const SafetensorsFile& sf, std::string_view name, uint64_t elems) {
     const uint64_t bytes = elems * 2;
     void* dst = arena.alloc_raw(bytes);
-    upload_raw(up, sf, name, dst, bytes);
+    upload_raw(up, sf, name, dst, bytes, nullptr, TensorDtype::BF16);
     return static_cast<__nv_bfloat16*>(dst);
 }
 
@@ -397,7 +408,7 @@ __nv_bfloat16* upload_layer_bf16(VRAMArena& arena, PinnedUploader& up, const Saf
 float* upload_f32(VRAMArena& arena, PinnedUploader& up, const SafetensorsFile& sf, std::string_view name, uint64_t elems) {
     const uint64_t bytes = elems * 4;
     float* dst = arena.alloc_many<float>(elems);
-    upload_raw(up, sf, name, dst, bytes);
+    upload_raw(up, sf, name, dst, bytes, nullptr, TensorDtype::F32);
     return dst;
 }
 
@@ -546,11 +557,11 @@ ExpertBank load_expert_bank(
 
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_amax", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* ainfo = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* ainfo = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
         const uint8_t* amax_raw = sf.data_ptr(ainfo);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_outer_scale_denominator", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* dinfo = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* dinfo = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
         const uint8_t* denom_raw = sf.data_ptr(dinfo);
         SQUID_ASSERT(ainfo->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * 4);
         SQUID_ASSERT(dinfo->byte_length >= 4);
@@ -588,13 +599,13 @@ ExpertBank load_expert_bank(
 
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* w_info = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* w_info = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
         SQUID_ASSERT(w_info->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * per_exp_mx_w);
         const uint8_t* w_ptr = sf.data_ptr(w_info);
 
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* s_info = sf.lookup(std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* s_info = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
         SQUID_ASSERT(s_info->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * per_exp_mx_s);
         const uint8_t* s_ptr = sf.data_ptr(s_info);
 
@@ -717,7 +728,7 @@ bool LoadedModel::load(
 
     const bool fuse_unembed_with_dspark_fold = (has_mtp && !has_pruned_draft_vocab && dense_kind == WeightKind::NVFP4);
     if (!fuse_unembed_with_dspark_fold) {
-        const TensorInfo* ui = sf_main.lookup("model.llm.unembed.weight");
+        const TensorInfo* ui = lookup_typed(sf_main, "model.llm.unembed.weight", TensorDtype::BF16);
         const size_t usable_bytes = static_cast<size_t>(VOCAB_UNPADDED) * HIDDEN * 2;
         SQUID_ASSERT(ui->byte_length >= usable_bytes);
         mw.unembed = pack_linear_chunked(
@@ -870,7 +881,7 @@ bool LoadedModel::load(
 
     // --- DSpark MTP Weights ---
     if (has_mtp) {
-        const TensorInfo* fwi = sf_mtp.lookup("fuse_weight");
+        const TensorInfo* fwi = lookup_typed(sf_mtp, "fuse_weight", TensorDtype::BF16);
         SQUID_ASSERT(fwi->byte_length == 16 * 2);
         const uint8_t* fw_ptr = sf_mtp.data_ptr(fwi);
         float alpha[16];
@@ -916,7 +927,7 @@ bool LoadedModel::load(
         }
 
         {
-            const TensorInfo* ui = sf_main.lookup("model.llm.unembed.weight");
+            const TensorInfo* ui = lookup_typed(sf_main, "model.llm.unembed.weight", TensorDtype::BF16);
             const size_t row_bytes = static_cast<size_t>(HIDDEN) * 2;
             const size_t unembed_min_bytes = static_cast<size_t>(VOCAB_UNPADDED) * row_bytes;
             SQUID_ASSERT(ui->byte_length >= unembed_min_bytes);

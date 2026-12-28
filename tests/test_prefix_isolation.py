@@ -174,7 +174,8 @@ def test_fairness_and_buffer_race(base_url: str, api_key: str, model: str) -> No
     print(f"[test] 2. Concurrent buffer safety & scheduler fairness ({model})")
     long_filler = "Background audit note for throughput testing. " * 220
 
-    def run_exclusive(i: int) -> tuple[str, float]:
+    # Both return (code, latency, completion time): the time must be taken here, not when the result is read.
+    def run_exclusive(i: int) -> tuple[str, float, float]:
         code = f"EXCL-{i:02d}-ZEBRA"
         r, dt = post_chat(
             base_url,
@@ -191,13 +192,13 @@ def test_fairness_and_buffer_race(base_url: str, api_key: str, model: str) -> No
                 "enable_thinking": False,
             },
         )
+        done = time.monotonic()
         txt = r["choices"][0]["message"].get("content") or ""
         assert code in txt, f"Exclusive request {i} corrupted (expected {code!r}, got {txt!r})"
-        return code, dt
+        return code, dt, done
 
     def run_batched(i: int) -> tuple[str, float, float]:
         code = f"BATCH-{i:02d}-ORCHID"
-        t_start = time.monotonic()
         r, dt = post_chat(
             base_url,
             api_key,
@@ -212,29 +213,30 @@ def test_fairness_and_buffer_race(base_url: str, api_key: str, model: str) -> No
                 "enable_thinking": False,
             },
         )
+        done = time.monotonic()
         txt = r["choices"][0]["message"].get("content") or ""
         assert code in txt, f"Batched request {i} corrupted (expected {code!r}, got {txt!r})"
-        return code, dt, time.monotonic() - t_start
+        return code, dt, done
 
     # Launch 6 back-to-back exclusive turns while firing batched requests concurrently.
     t0 = time.monotonic()
     excl_finish_times: list[float] = []
     batch_finish_times: list[float] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as ex:
         excl_futs = [ex.submit(run_exclusive, i) for i in range(5)]
         time.sleep(0.05)
         batch_futs = [ex.submit(run_batched, i) for i in range(4)]
 
         for f in concurrent.futures.as_completed(batch_futs):
-            code, dt, _ = f.result()
-            rel = time.monotonic() - t0
+            code, dt, done = f.result()
+            rel = done - t0
             batch_finish_times.append(rel)
             print(f"       batched {code} done at +{rel:.2f}s (lat={dt:.2f}s)")
 
         for f in concurrent.futures.as_completed(excl_futs):
-            code, dt = f.result()
-            rel = time.monotonic() - t0
+            code, dt, done = f.result()
+            rel = done - t0
             excl_finish_times.append(rel)
             print(f"       exclusive {code} done at +{rel:.2f}s (lat={dt:.2f}s)")
 

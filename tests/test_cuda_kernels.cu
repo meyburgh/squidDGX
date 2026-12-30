@@ -727,6 +727,9 @@ struct DevBuf {
     void set(const std::vector<T>& host) {
         CUDA_CHECK(cudaMemcpy(p, host.data(), n * sizeof(T), cudaMemcpyHostToDevice));
     }
+    void zero() {
+        CUDA_CHECK(cudaMemset(p, 0, n * sizeof(T)));
+    }
     std::vector<T> host() const {
         std::vector<T> h(n);
         CUDA_CHECK(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
@@ -1685,6 +1688,237 @@ static bool test_speculative_distribution(cudaStream_t stream) {
     return true;
 }
 
+bool test_swa_replay_preserve_global_kv(cudaStream_t stream) {
+    // 1. Verify launch_prefill_global_sconv_prep_store(..., preserve_global_kv=true) leaves
+    //    global KV cache, scales, and QBox pages bit-exact untouched across all 4 KV formats,
+    //    still clips Q/R identically, and commits trailing k_proj/v_proj into k_ring/v_ring.
+    constexpr int T_TOTAL = 1536;
+    constexpr int REPLAY_START = 512;
+    constexpr int REPLAY_B = 1024;
+    constexpr int KV_CAP = 2048;
+    constexpr int NUM_PAGES = KV_CAP / KV_PAGE_SIZE;
+
+    uint64_t rng = 20261229ULL;
+    auto next_u = [&]() -> float { return rng_uniform(rng, -0.5f, 0.5f); };
+    auto mk_f32 = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = next_u();
+        return v;
+    };
+    auto mk_bf16 = [&](size_t n, float scale = 0.5f) {
+        std::vector<__nv_bfloat16> v(n);
+        for (__nv_bfloat16& x : v) x = __float2bfloat16(next_u() * scale);
+        return v;
+    };
+
+    const std::vector<float> h_qrgs_init = mk_f32(static_cast<size_t>(REPLAY_B) * QRGS_OUT_DIM);
+    const std::vector<float> h_k_proj_orig = mk_f32(static_cast<size_t>(T_TOTAL) * KV_DIM);
+    const std::vector<float> h_v_proj_orig = mk_f32(static_cast<size_t>(T_TOTAL) * KV_DIM);
+    const std::vector<float> h_k_proj_poison(static_cast<size_t>(T_TOTAL) * KV_DIM, 77.0f);
+    const std::vector<float> h_v_proj_poison(static_cast<size_t>(T_TOTAL) * KV_DIM, -63.0f);
+
+    std::vector<__half> h_in_h(static_cast<size_t>(T_TOTAL) * HIDDEN);
+    for (size_t i = 0; i < h_in_h.size(); ++i) h_in_h[i] = __float2half(next_u());
+
+    const auto h_k_sw = mk_bf16(4 * KV_DIM);
+    const auto h_v_sw = mk_bf16(4 * KV_DIM);
+    const auto h_k_sp = mk_bf16(32 * HIDDEN);
+    const auto h_v_sp = mk_bf16(32 * HIDDEN);
+    const auto h_q_cs = mk_bf16(Q_DIM, 2.0f);
+    const auto h_r_cs = mk_bf16(R_DIM, 2.0f);
+
+    DevBuf<float> d_qrgs(static_cast<size_t>(T_TOTAL) * QRGS_OUT_DIM);
+    DevBuf<float> d_qrgs_ref(static_cast<size_t>(REPLAY_B) * QRGS_OUT_DIM);
+    DevBuf<float> d_k_proj(static_cast<size_t>(T_TOTAL) * KV_DIM);
+    DevBuf<float> d_v_proj(static_cast<size_t>(T_TOTAL) * KV_DIM);
+    DevBuf<__half> d_in_h(h_in_h.size());
+    DevBuf<__nv_bfloat16> d_k_sw(h_k_sw.size()), d_v_sw(h_v_sw.size());
+    DevBuf<__nv_bfloat16> d_k_sp(h_k_sp.size()), d_v_sp(h_v_sp.size());
+    DevBuf<__nv_bfloat16> d_q_cs(h_q_cs.size()), d_r_cs(h_r_cs.size());
+    DevBuf<float> d_k_ring(SCONV_RING_SLOTS * KV_DIM), d_v_ring(SCONV_RING_SLOTS * KV_DIM);
+    DevBuf<float> d_taps(static_cast<size_t>(T_TOTAL) * 64);
+    DevBuf<__half> d_w_f16(32 * HIDDEN);
+    DevBuf<int32_t> d_pos0(1), d_pos_rep(1);
+    DevBuf<KVPageBox> d_qbox(static_cast<size_t>(NUM_PAGES) * NUM_KV_HEADS);
+
+    d_in_h.set(h_in_h);
+    d_k_sw.set(h_k_sw); d_v_sw.set(h_v_sw);
+    d_k_sp.set(h_k_sp); d_v_sp.set(h_v_sp);
+    d_q_cs.set(h_q_cs); d_r_cs.set(h_r_cs);
+    d_pos0.set({0});
+    d_pos_rep.set({REPLAY_START});
+
+    const KVFormat fmts[4] = {KVFormat::BF16, KVFormat::FP8, KVFormat::Q4, KVFormat::Q4D4};
+    float normal_ms = 0.0f, replay_ms = 0.0f;
+
+    for (KVFormat fmt : fmts) {
+        const size_t data_bytes = (fmt == KVFormat::BF16) ? (static_cast<size_t>(KV_CAP) * KV_DIM * 2)
+                                : (fmt == KVFormat::FP8)  ? (static_cast<size_t>(KV_CAP) * KV_DIM)
+                                                          : (static_cast<size_t>(KV_CAP) * (KV_DIM / 2));
+        const size_t scale_elems = (fmt == KVFormat::BF16) ? 0
+                                 : (fmt == KVFormat::FP8)  ? (static_cast<size_t>(KV_CAP) * NUM_KV_HEADS)
+                                                           : (static_cast<size_t>(KV_CAP) * KV_Q4_SCALES_PER_TOK);
+        DevBuf<uint8_t> d_kc(data_bytes), d_vc(data_bytes);
+        DevBuf<__half> d_ks(std::max<size_t>(scale_elems, 1)), d_vs(std::max<size_t>(scale_elems, 1));
+        d_kc.zero(); d_vc.zero(); d_ks.zero(); d_vs.zero();
+        d_k_ring.zero(); d_v_ring.zero(); d_qbox.zero();
+        d_k_proj.set(h_k_proj_orig);
+        d_v_proj.set(h_v_proj_orig);
+
+        // Initial full prefill [0, T_TOTAL)
+        launch_prefill_global_sconv_prep_store(
+            d_qrgs.p, d_k_proj.p, d_v_proj.p, d_in_h.p, d_in_h.p,
+            d_k_sw.p, d_v_sw.p, d_k_sp.p, d_v_sp.p, d_k_ring.p, d_v_ring.p,
+            d_q_cs.p, d_r_cs.p, d_kc.p, d_vc.p,
+            scale_elems ? d_ks.p : nullptr, scale_elems ? d_vs.p : nullptr,
+            fmt, KV_CAP, d_taps.p, d_w_f16.p, T_TOTAL, d_pos0.p, stream, nullptr,
+            nullptr, nullptr, nullptr, d_qbox.p, false);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        const auto kc_before = d_kc.host();
+        const auto vc_before = d_vc.host();
+        const auto ks_before = d_ks.host();
+        const auto vs_before = d_vs.host();
+        const auto qb_before = d_qbox.host();
+
+        // Compute reference Q/R clipping with preserve_global_kv=false on a throwaway cache
+        DevBuf<uint8_t> d_kc_tmp(data_bytes), d_vc_tmp(data_bytes);
+        d_qrgs_ref.set(h_qrgs_init);
+        d_k_proj.set(h_k_proj_poison);
+        d_v_proj.set(h_v_proj_poison);
+        launch_prefill_global_sconv_prep_store(
+            d_qrgs_ref.p, d_k_proj.p, d_v_proj.p, d_in_h.p, d_in_h.p,
+            d_k_sw.p, d_v_sw.p, d_k_sp.p, d_v_sp.p, d_k_ring.p, d_v_ring.p,
+            d_q_cs.p, d_r_cs.p, d_kc_tmp.p, d_vc_tmp.p,
+            scale_elems ? d_ks.p : nullptr, scale_elems ? d_vs.p : nullptr,
+            fmt, KV_CAP, d_taps.p, d_w_f16.p, REPLAY_B, d_pos_rep.p, stream, nullptr,
+            nullptr, nullptr, nullptr, nullptr, false);
+        // Restore scales after tmp run
+        d_ks.set(ks_before); d_vs.set(vs_before);
+
+        // Now run SWA replay with preserve_global_kv=true using poisoned k_proj/v_proj
+        d_k_ring.zero(); d_v_ring.zero();
+        CUDA_CHECK(cudaMemcpyAsync(d_qrgs.p, h_qrgs_init.data(), h_qrgs_init.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        launch_prefill_global_sconv_prep_store(
+            d_qrgs.p, d_k_proj.p, d_v_proj.p, d_in_h.p, d_in_h.p,
+            d_k_sw.p, d_v_sw.p, d_k_sp.p, d_v_sp.p, d_k_ring.p, d_v_ring.p,
+            d_q_cs.p, d_r_cs.p, d_kc.p, d_vc.p,
+            scale_elems ? d_ks.p : nullptr, scale_elems ? d_vs.p : nullptr,
+            fmt, KV_CAP, d_taps.p, d_w_f16.p, REPLAY_B, d_pos_rep.p, stream, nullptr,
+            nullptr, nullptr, nullptr, d_qbox.p, true);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        if (d_kc.host() != kc_before || d_vc.host() != vc_before ||
+            d_ks.host() != ks_before || d_vs.host() != vs_before ||
+            std::memcmp(d_qbox.host().data(), qb_before.data(), qb_before.size() * sizeof(KVPageBox)) != 0) {
+            fprintf(stderr, "[FAIL] test_swa_replay_preserve_global_kv (%s): global KV or QBox modified during replay!\n",
+                    kv_format_name(fmt));
+            return false;
+        }
+        const auto qrgs_got = d_qrgs.host();
+        const auto qrgs_exp = d_qrgs_ref.host();
+        for (size_t i = 0; i < qrgs_exp.size(); ++i) {
+            if (qrgs_got[i] != qrgs_exp[i]) {
+                fprintf(stderr, "[FAIL] test_swa_replay_preserve_global_kv (%s): qrgs mismatch at %zu\n",
+                        kv_format_name(fmt), i);
+                return false;
+            }
+        }
+        const auto kr = d_k_ring.host();
+        const auto vr = d_v_ring.host();
+        for (int p = T_TOTAL - 3; p < T_TOTAL; ++p) {
+            const size_t slot = static_cast<size_t>(p & 15) * KV_DIM;
+            if (kr[slot] != 77.0f || vr[slot] != -63.0f) {
+                fprintf(stderr, "[FAIL] test_swa_replay_preserve_global_kv (%s): k/v_ring not updated at pos %d\n",
+                        kv_format_name(fmt), p);
+                return false;
+            }
+        }
+
+        if (fmt == KVFormat::BF16) {
+            cudaEvent_t e0, e1;
+            CUDA_CHECK(cudaEventCreate(&e0));
+            CUDA_CHECK(cudaEventCreate(&e1));
+            constexpr int ITERS = 50;
+            CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int it = 0; it < ITERS; ++it) {
+                launch_prefill_global_sconv_prep_store(
+                    d_qrgs.p, d_k_proj.p, d_v_proj.p, d_in_h.p, d_in_h.p,
+                    d_k_sw.p, d_v_sw.p, d_k_sp.p, d_v_sp.p, d_k_ring.p, d_v_ring.p,
+                    d_q_cs.p, d_r_cs.p, d_kc_tmp.p, d_vc_tmp.p, nullptr, nullptr,
+                    fmt, KV_CAP, d_taps.p, d_w_f16.p, REPLAY_B, d_pos_rep.p, stream, nullptr,
+                    nullptr, nullptr, nullptr, d_qbox.p, false);
+            }
+            CUDA_CHECK(cudaEventRecord(e1, stream));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            CUDA_CHECK(cudaEventElapsedTime(&normal_ms, e0, e1));
+            normal_ms /= ITERS;
+
+            CUDA_CHECK(cudaEventRecord(e0, stream));
+            for (int it = 0; it < ITERS; ++it) {
+                launch_prefill_global_sconv_prep_store(
+                    d_qrgs.p, d_k_proj.p, d_v_proj.p, d_in_h.p, d_in_h.p,
+                    d_k_sw.p, d_v_sw.p, d_k_sp.p, d_v_sp.p, d_k_ring.p, d_v_ring.p,
+                    d_q_cs.p, d_r_cs.p, d_kc.p, d_vc.p, nullptr, nullptr,
+                    fmt, KV_CAP, d_taps.p, d_w_f16.p, REPLAY_B, d_pos_rep.p, stream, nullptr,
+                    nullptr, nullptr, nullptr, d_qbox.p, true);
+            }
+            CUDA_CHECK(cudaEventRecord(e1, stream));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            CUDA_CHECK(cudaEventElapsedTime(&replay_ms, e0, e1));
+            replay_ms /= ITERS;
+            CUDA_CHECK(cudaEventDestroy(e0));
+            CUDA_CHECK(cudaEventDestroy(e1));
+        }
+    }
+
+    // 2. Verify local SWA FlashAttention with min_k_pos=REPLAY_START completely ignores
+    //    stale/poisoned slots < REPLAY_START in the 1024-slot local KV ring.
+    constexpr int LOC_B = 256;
+    std::vector<__nv_bfloat16> h_loc_poison(static_cast<size_t>(SWA_WINDOW) * KV_DIM, __float2bfloat16(50.0f));
+    std::vector<__nv_bfloat16> h_loc_clean(static_cast<size_t>(SWA_WINDOW) * KV_DIM, __float2bfloat16(0.0f));
+    for (int p = REPLAY_START; p < REPLAY_START + LOC_B; ++p) {
+        const size_t off = static_cast<size_t>(p % SWA_WINDOW) * KV_DIM;
+        for (int c = 0; c < KV_DIM; ++c) {
+            const __nv_bfloat16 val = __float2bfloat16(next_u());
+            h_loc_poison[off + c] = val;
+            h_loc_clean[off + c] = val;
+        }
+    }
+    const auto h_rel_proj = mk_bf16(REL_EXTENT * D_REL);
+    DevBuf<__nv_bfloat16> d_loc_k_p(h_loc_poison.size()), d_loc_v_p(h_loc_poison.size());
+    DevBuf<__nv_bfloat16> d_loc_k_c(h_loc_clean.size()), d_loc_v_c(h_loc_clean.size());
+    DevBuf<__nv_bfloat16> d_rel_p(h_rel_proj.size());
+    DevBuf<__half> d_out_p(static_cast<size_t>(LOC_B) * Q_DIM), d_out_c(static_cast<size_t>(LOC_B) * Q_DIM);
+    d_loc_k_p.set(h_loc_poison); d_loc_v_p.set(h_loc_poison);
+    d_loc_k_c.set(h_loc_clean);  d_loc_v_c.set(h_loc_clean);
+    d_rel_p.set(h_rel_proj);
+    CUDA_CHECK(cudaMemcpyAsync(d_qrgs.p, h_qrgs_init.data(), static_cast<size_t>(LOC_B) * QRGS_OUT_DIM * sizeof(float),
+                               cudaMemcpyHostToDevice, stream));
+
+    launch_prefill_flash_attn_tc(
+        d_qrgs.p, d_rel_p.p, d_loc_k_p.p, d_loc_v_p.p, nullptr, nullptr,
+        KVFormat::BF16, d_out_p.p, SWA_WINDOW, SWA_WINDOW, LOC_B, d_pos_rep.p, stream, nullptr, REPLAY_START);
+    launch_prefill_flash_attn_tc(
+        d_qrgs.p, d_rel_p.p, d_loc_k_c.p, d_loc_v_c.p, nullptr, nullptr,
+        KVFormat::BF16, d_out_c.p, SWA_WINDOW, SWA_WINDOW, LOC_B, d_pos_rep.p, stream, nullptr, REPLAY_START);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const auto out_p = d_out_p.host();
+    const auto out_c = d_out_c.host();
+    for (size_t i = 0; i < out_p.size(); ++i) {
+        if (__half2float(out_p[i]) != __half2float(out_c[i])) {
+            fprintf(stderr, "[FAIL] test_swa_replay_preserve_global_kv: local SWA boundary leak at %zu (%f vs %f)\n",
+                    i, __half2float(out_p[i]), __half2float(out_c[i]));
+            return false;
+        }
+    }
+
+    printf("[PASS] test_swa_replay_preserve_global_kv: 4 KV formats bit-exact preserved, local min_k_pos boundary exact (prep_store B=1024: normal=%.3f ms vs replay=%.3f ms)\n",
+           normal_ms, replay_ms);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1712,6 +1946,7 @@ int main() {
     ok &= test_vision_encode_alloc_failure(stream);
     ok &= test_adaptive_selector(stream);
     ok &= test_speculative_distribution(stream);
+    ok &= test_swa_replay_preserve_global_kv(stream);
     CUDA_CHECK(cudaStreamDestroy(stream));
 
     const cudaError_t err = cudaGetLastError();

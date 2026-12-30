@@ -240,10 +240,11 @@ KV_D4_HD void kv_d4_quantize_group64(
         for (int i = 0; i < 4; ++i) {
             transformed[q * 4 + i] = y[i];
             const float ay = fabsf(y[i]);
-            if (ay > gmax) gmax = ay;
+            if (ay > gmax && ay <= 3.402823466e+38f) gmax = ay;
         }
     }
-    const float sc = (gmax / 7.0f > 1e-7f) ? (gmax / 7.0f) : 1e-7f;
+    float sc = (gmax / 7.0f > 1e-7f) ? (gmax / 7.0f) : 1e-7f;
+    if (sc > 65504.0f) sc = 65504.0f;
     const float inv_sc = 1.0f / sc;
     for (int q = 0; q < KV_Q4_GROUP / 4; ++q) {
         const float scaled[4] = {

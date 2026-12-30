@@ -1,5 +1,7 @@
 #include "kernels.hpp"
 #include "kernels_common.cuh"
+#include <cstdio>
+#include <cstdlib>
 
 namespace squid {
 
@@ -119,14 +121,17 @@ fused_depth_norm_kernel(
     int lane = tid & 31;
     int warp = tid >> 5;
 
-    __shared__ float s_partial[HIDDEN];
+    static_assert(HIDDEN == 9 * 256, "fused_depth_norm_kernel assumes HIDDEN == 9 * 256");
     __shared__ float sm[8];
 
     const float* hb = hidden + (size_t)b * HIDDEN;
+    float r_partial[9];
     float sum_sq = 0.0f;
-    for (int d = tid; d < HIDDEN; d += 256) {
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        int d = tid + i * 256;
         float v = hb[d];
-        s_partial[d] = v;
+        r_partial[i] = v;
         sum_sq = fmaf(v, v, sum_sq);
     }
     sum_sq = warp_sum(sum_sq);
@@ -142,14 +147,14 @@ fused_depth_norm_kernel(
 
     float ir = inv_rms;
     float* po = (s == 0 && partial_out) ? (partial_out + (size_t)b * HIDDEN) : nullptr;
-    for (int d = tid; d < HIDDEN; d += 256) {
-        float pv = s_partial[d] * ir;
-        s_partial[d] = pv;
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        int d = tid + i * 256;
+        float pv = r_partial[i] * ir;
+        r_partial[i] = pv;
         if (po) po[d] = pv;
     }
-    __syncthreads();
 
-    __shared__ float s_val[HIDDEN];
     __half* oh_base = sel3(outs_h.p, s);
     __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN) : nullptr;
     const __nv_bfloat16* nw = sel3(norms.p, s);
@@ -163,9 +168,21 @@ fused_depth_norm_kernel(
         __shared__ float weights[8];
 
         for (int c = 0; c < n_cand; ++c) {
-            const float* src = (c < n_blocks) ? (blk_b + (size_t)c * HIDDEN) : s_partial;
             float acc = 0.0f;
-            for (int d = tid; d < HIDDEN; d += 256) acc = fmaf(q[d], src[d], acc);
+            if (c < n_blocks) {
+                const float* src = blk_b + (size_t)c * HIDDEN;
+                #pragma unroll
+                for (int i = 0; i < 9; ++i) {
+                    int d = tid + i * 256;
+                    acc = fmaf(q[d], src[d], acc);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 9; ++i) {
+                    int d = tid + i * 256;
+                    acc = fmaf(q[d], r_partial[i], acc);
+                }
+            }
             acc = warp_sum(acc);
             if (lane == 0) partials[warp][c] = acc;
         }
@@ -186,14 +203,16 @@ fused_depth_norm_kernel(
         }
         __syncthreads();
 
+        float r_val[9];
         float n_sq = 0.0f;
-        for (int d = tid; d < HIDDEN; d += 256) {
-            float v = 0.0f;
-            for (int c = 0; c < n_cand; ++c) {
-                const float* src = (c < n_blocks) ? (blk_b + (size_t)c * HIDDEN) : s_partial;
-                v = fmaf(weights[c], src[d], v);
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            int d = tid + i * 256;
+            float v = weights[n_blocks] * r_partial[i];
+            for (int c = 0; c < n_blocks; ++c) {
+                v = fmaf(weights[c], blk_b[(size_t)c * HIDDEN + d], v);
             }
-            s_val[d] = v;
+            r_val[i] = v;
             n_sq = fmaf(v, v, n_sq);
         }
         if (nw) {
@@ -207,21 +226,27 @@ fused_depth_norm_kernel(
             }
             __syncthreads();
             float s2 = inv_rms;
-            for (int d = tid; d < HIDDEN; d += 256) {
-                float v = s_val[d] * s2 * __bfloat162float(nw[d]);
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                int d = tid + i * 256;
+                float v = r_val[i] * s2 * __bfloat162float(nw[d]);
                 if (ob) ob[d] = v;
                 if (oh) oh[d] = __float2half(v);
             }
         } else {
-            for (int d = tid; d < HIDDEN; d += 256) {
-                float v = s_val[d];
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                int d = tid + i * 256;
+                float v = r_val[i];
                 if (ob) ob[d] = v;
                 if (oh) oh[d] = __float2half(v);
             }
         }
     } else {
-        for (int d = tid; d < HIDDEN; d += 256) {
-            float v = s_partial[d];
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            int d = tid + i * 256;
+            float v = r_partial[i];
             if (nw) v = round_bf16(v) * __bfloat162float(nw[d]);
             if (ob) ob[d] = v;
             if (oh) oh[d] = __float2half(v);
@@ -443,20 +468,21 @@ __device__ __forceinline__ void store_f4_and_h4(float4 v, float* dst_f, __half* 
 
 // Batched RMSNorm for n_streams (1 or 3) in ONE launch (+ optional half copy!), 576-thread vectorized + PDL!
 __global__ void __launch_bounds__(576)
-batched_rmsnorm_kernel(MutPtr3 xs, HalfPtr3 xs_h, BF16Ptr3 norms) {
+batched_rmsnorm_kernel(MutPtr3 xs, HalfPtr3 xs_h, BF16Ptr3 norms, uint32_t zero) {
     int b = blockIdx.x;
     int s = blockIdx.y;
     int tid = threadIdx.x; // 0..575
     int lane = tid & 31;
     int warp = tid >> 5;   // 0..17
     int c4 = tid << 2;
-    pdl_wait();
+    const __nv_bfloat16* nw = sel3(norms.p, s);
+    uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(nw + c4));
+    pdl_wait_fenced(zero);
     pdl_trigger();
 
     float* xb = sel3(xs.p, s) + (size_t)b * HIDDEN + c4;
     __half* xhb_base = sel3(xs_h.p, s);
     __half* xhb = xhb_base ? (xhb_base + (size_t)b * HIDDEN + c4) : nullptr;
-    const __nv_bfloat16* nw = sel3(norms.p, s);
 
     uint4 raw = ld_dep_u4(xb);
     float4 xv = *reinterpret_cast<const float4*>(&raw);
@@ -471,7 +497,6 @@ batched_rmsnorm_kernel(MutPtr3 xs, HalfPtr3 xs_h, BF16Ptr3 norms) {
     }
     __syncthreads();
     float ir = inv_rms;
-    uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(nw + c4));
     const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
     float2 nf0 = __bfloat1622float2(nb[0]), nf1 = __bfloat1622float2(nb[1]);
     float4 ov = make_float4(xv.x * ir * nf0.x, xv.y * ir * nf0.y, xv.z * ir * nf1.x, xv.w * ir * nf1.y);
@@ -703,30 +728,61 @@ __device__ __forceinline__ void qbox_select_bulk_pages_impl(
     }
     __syncthreads();
 
+    // Warp-parallel bitset OR + sink/local pinning + __popc prefix-sum compaction (bit-exact with host).
+    static_assert(kBitWords == 128, "qbox_select_bulk_pages_impl expects kBitWords == 128");
+    __shared__ int s_warp_tot[4];
+    uint32_t word = 0u;
+    int cnt = 0;
+    int warp_inc = 0;
+    const int cw = tid >> 5;
+    const int cl = tid & 31;
     if (tid < kBitWords) {
-        s_work.sel[0].sel_bits[tid] |= s_work.sel[1].sel_bits[tid];
+        word = s_work.sel[0].sel_bits[tid] | s_work.sel[1].sel_bits[tid];
+        const int p_base = tid << 5;
+        if (p_base < QBOX_SINK_PAGES) {
+            const int sb = min(32, QBOX_SINK_PAGES - p_base);
+            word |= (sb == 32) ? 0xFFFFFFFFu : ((1u << sb) - 1u);
+        }
+        const int loc_lo = max(p_base, interior_hi);
+        const int loc_hi = min(p_base + 32, num_bulk_pages);
+        if (loc_lo < loc_hi) {
+            const int lb = loc_hi - loc_lo;
+            const uint32_t lm = (lb == 32) ? 0xFFFFFFFFu : ((1u << lb) - 1u);
+            word |= (lm << (loc_lo - p_base));
+        }
+        if (p_base >= num_bulk_pages) {
+            word = 0u;
+        } else if (p_base + 32 > num_bulk_pages) {
+            word &= (1u << (num_bulk_pages - p_base)) - 1u;
+        }
+        cnt = __popc(word);
+        warp_inc = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+            if (cl >= off) warp_inc += v;
+        }
+        if (cl == 31) s_warp_tot[cw] = warp_inc;
     }
     __syncthreads();
 
-    if (tid == 0) {
-        uint32_t* sel_bits = s_work.sel[0].sel_bits;
-        for (int p = 0; p < QBOX_SINK_PAGES; ++p) detail::qbox_bitset_set(sel_bits, p);
-        for (int p = interior_hi; p < num_bulk_pages; ++p) detail::qbox_bitset_set(sel_bits, p);
-
-        int32_t* dst = sel_pages_all + (size_t)out_slot * qbox_sel_stride;
-        int out_cnt = 0;
-        const int n_words = (num_bulk_pages + 31) >> 5;
-        #pragma unroll 1
-        for (int w = 0; w < n_words && out_cnt < qbox_sel_stride; ++w) {
-            uint32_t mask = sel_bits[w];
-            while (mask != 0u && out_cnt < qbox_sel_stride) {
-                const int bit = __ffs(mask) - 1;
-                const int p = (w << 5) + bit;
-                if (p < num_bulk_pages) dst[out_cnt++] = p;
-                mask &= (mask - 1u);
-            }
+    if (tid < kBitWords) {
+        int pos = warp_inc - cnt;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < cw) pos += s_warp_tot[w];
         }
-        sel_counts_all[out_slot] = out_cnt;
+        int32_t* dst = sel_pages_all + (size_t)out_slot * qbox_sel_stride;
+        uint32_t mask = word;
+        while (mask != 0u && pos < qbox_sel_stride) {
+            const int bit = __ffs(mask) - 1;
+            dst[pos++] = (tid << 5) + bit;
+            mask &= (mask - 1u);
+        }
+        if (tid == 0) {
+            const int total_set = s_warp_tot[0] + s_warp_tot[1] + s_warp_tot[2] + s_warp_tot[3];
+            sel_counts_all[out_slot] = min(total_set, qbox_sel_stride);
+        }
     }
 }
 
@@ -856,7 +912,8 @@ local_tail_attn_tc_kernel(
     int window,
     const int32_t* __restrict__ d_pos,
     float* __restrict__ split_buf,
-    const int32_t* __restrict__ page_table) {
+    const int32_t* __restrict__ page_table,
+    uint32_t zero) {
     constexpr int Q_CNT = GQA_RATIO * B_CONST;
     constexpr int NM = (Q_CNT > 16) ? 2 : 1;
     constexpr int THREADS = (NM == 2) ? 256 : 128;
@@ -866,9 +923,6 @@ local_tail_attn_tc_kernel(
     int lsplit = blockIdx.y; // 0..16
     int split_slot = (window == 0) ? (KV_SPLIT_K + lsplit) : lsplit;
     int tid = threadIdx.x;
-
-    pdl_wait();
-    pdl_trigger();
 
     int pos0 = *d_pos;
     int win_start = (window > 0) ? max(0, pos0 + 1 - window) : max(0, pos0 - REL_EXTENT + 1);
@@ -889,7 +943,7 @@ local_tail_attn_tc_kernel(
     int slice = warp & 3;
     int m_tile = warp >> 2;
 
-    // 20.7 KB SMEM total per CTA.
+    // 21.0 KB SMEM total per CTA.
     __shared__ alignas(16) __half s_r[32][D_REL];      // 1,024 B
     __shared__ alignas(16) __half s_rp[72][D_REL];     // 2,304 B
     __shared__ alignas(16) union {
@@ -897,20 +951,11 @@ local_tail_attn_tc_kernel(
         struct {
             float m[8][4];
             float d[8][4];
-            float o[4][8][HEAD_DIM];       // 16,384 B
+            float o[4][8][HEAD_DIM + 8];   // 17,408 B (padded to avoid 8-way bank conflicts)
         } red;
     } smem;
 
-    // 1. Load R[0..Q_CNT-1][0..15] into SMEM
-    for (int i = tid; i < Q_CNT * D_REL; i += THREADS) {
-        int qi = i >> 4;
-        int k = i & 15;
-        int h = kvh * GQA_RATIO + (qi % GQA_RATIO);
-        int b = qi / GQA_RATIO;
-        s_r[qi][k] = __float2half(qrgs[(size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL + k]);
-    }
-
-    // 2. Load relevant rel_proj columns [d_min .. d_max] transposed into s_rp[0..d_span-1][0..15]
+    // Hoist constant rel_proj loads before PDL wait to overlap with predecessor epilogue.
     int d_min = max(0, pos0 - (t0 + tile_len - 1));
     int d_max = min(REL_EXTENT - 1, pos0 + B_CONST - 1 - t0);
     int d_span = (d_max >= d_min) ? (d_max - d_min + 1) : 0;
@@ -919,6 +964,18 @@ local_tail_attn_tc_kernel(
         int k = i & 15;
         int dist = d_min + di;
         s_rp[di][k] = __float2half(__bfloat162float(__ldg(&rel_proj[k * REL_EXTENT + dist])));
+    }
+
+    pdl_wait_fenced(zero);
+    pdl_trigger();
+
+    // 1. Load R[0..Q_CNT-1][0..15] into SMEM
+    for (int i = tid; i < Q_CNT * D_REL; i += THREADS) {
+        int qi = i >> 4;
+        int k = i & 15;
+        int h = kvh * GQA_RATIO + (qi % GQA_RATIO);
+        int b = qi / GQA_RATIO;
+        s_r[qi][k] = __float2half(qrgs[(size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL + k]);
     }
 
     // 3. Load K tile into SMEM
@@ -1311,7 +1368,8 @@ local_tail_attn_tc_batched_kernel(
     int window,
     const BatchSeqMeta* __restrict__ seq_meta,
     const int32_t* __restrict__ page_table,
-    float* __restrict__ split_buf) {
+    float* __restrict__ split_buf,
+    uint32_t zero) {
     constexpr int Q_CNT_MAX = GQA_RATIO * MAX_W;
     constexpr int NM = (Q_CNT_MAX > 16) ? 2 : 1;
     constexpr int THREADS = (NM == 2) ? 256 : 128;
@@ -1321,9 +1379,6 @@ local_tail_attn_tc_batched_kernel(
     const int lsplit = blockIdx.y;
     const int split_slot = (window == 0) ? (KV_SPLIT_K + lsplit) : lsplit;
     const int tid = threadIdx.x;
-
-    pdl_wait();
-    pdl_trigger();
 
     const BatchSeqMeta bsm = seq_meta[blockIdx.z];
     const int pos0 = bsm.pos0;
@@ -1366,18 +1421,11 @@ local_tail_attn_tc_batched_kernel(
         struct {
             float m[8][4];
             float d[8][4];
-            float o[4][8][HEAD_DIM];
+            float o[4][8][HEAD_DIM + 8];
         } red;
     } smem;
 
-    for (int i = tid; i < q_cnt * D_REL; i += THREADS) {
-        int qi = i >> 4;
-        int k = i & 15;
-        int h = kvh * GQA_RATIO + (qi % GQA_RATIO);
-        int b = b_off + (qi / GQA_RATIO);
-        s_r[qi][k] = __float2half(qrgs[(size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL + k]);
-    }
-
+    // Hoist constant rel_proj loads before PDL wait to overlap with predecessor epilogue.
     int d_min = max(0, pos0 - (t0 + tile_len - 1));
     int d_max = min(REL_EXTENT - 1, pos0 + seq_w - 1 - t0);
     int d_span = (d_max >= d_min) ? (d_max - d_min + 1) : 0;
@@ -1386,6 +1434,17 @@ local_tail_attn_tc_batched_kernel(
         int k = i & 15;
         int dist = d_min + di;
         s_rp[di][k] = __float2half(__bfloat162float(__ldg(&rel_proj[k * REL_EXTENT + dist])));
+    }
+
+    pdl_wait_fenced(zero);
+    pdl_trigger();
+
+    for (int i = tid; i < q_cnt * D_REL; i += THREADS) {
+        int qi = i >> 4;
+        int k = i & 15;
+        int h = kvh * GQA_RATIO + (qi % GQA_RATIO);
+        int b = b_off + (qi / GQA_RATIO);
+        s_r[qi][k] = __float2half(qrgs[(size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL + k]);
     }
 
     #pragma unroll
@@ -1883,7 +1942,7 @@ route_logits_nvfp4_parallel_kernel(
     const uint8_t* __restrict__ w_scales,      // [128, HIDDEN/16]
     float gscale,
     float* __restrict__ out_logits,            // [B, 128]
-    float* __restrict__ /*moe_down_zero*/,
+    float* __restrict__ moe_down_zero,
     uint32_t zero) {
     int sub_e = threadIdx.x >> 4;  // 0 or 1
     int lane = threadIdx.x & 15;   // 0..15
@@ -1936,6 +1995,15 @@ route_logits_nvfp4_parallel_kernel(
         float val = half_warp_sum(acc[b]) * gscale;
         if (lane == 0) out_logits[b * NUM_EXPERTS + e] = val;
     }
+    if constexpr (B_CONST > 1) {
+        if (moe_down_zero) {
+            float4* md4 = reinterpret_cast<float4*>(moe_down_zero);
+            constexpr int N4 = (B_CONST * HIDDEN) >> 2;
+            for (int i = blockIdx.x * 32 + threadIdx.x; i < N4; i += 64 * 32) {
+                md4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+    }
 }
 
 // FUSED Top-8 Selection + SMEM-staged ExpertGroups Deduplication in ONE single launch!
@@ -1966,6 +2034,7 @@ route_select_and_group_kernel(
         sc[i] = raw;
         bi[i] = raw + rb[i];
     }
+    uint32_t picked_mask = 0u;
     int winners[TOP_K];
     float chosen[TOP_K];
     for (int k = 0; k < TOP_K; ++k) {
@@ -1973,6 +2042,7 @@ route_select_and_group_kernel(
         int best_e = NUM_EXPERTS;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
+            if (picked_mask & (1u << i)) continue;
             int e = lane + 32 * i;
             if (bi[i] > best || (bi[i] == best && e < best_e)) { best = bi[i]; best_e = e; }
         }
@@ -1982,11 +2052,23 @@ route_select_and_group_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             cand = min(cand, __shfl_xor_sync(0xffffffffu, cand, off));
         }
-        cand = min(cand, NUM_EXPERTS - 1);
+        if (cand >= NUM_EXPERTS) {
+            // All remaining logits are NaN or < -1e30f: deterministically pick lowest unpicked expert.
+            int fb = NUM_EXPERTS;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (!(picked_mask & (1u << i))) { fb = lane + 32 * i; break; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                fb = min(fb, __shfl_xor_sync(0xffffffffu, fb, off));
+            }
+            cand = fb;
+        }
         float sel = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            if (lane + 32 * i == cand) { sel = sc[i]; bi[i] = -1e30f; }
+            if (lane + 32 * i == cand) { sel = sc[i]; picked_mask |= (1u << i); }
         }
         chosen[k] = warp_sum(sel);
         winners[k] = cand;
@@ -2058,10 +2140,10 @@ struct CtrlNVFP4Ptr3 {
     const uint8_t* gain_d[3];   const uint8_t* gain_s[3];   float gain_gs[3];
 };
 
-// Vectorized 4-channel short-conv helper (2x uint4 weight loads + float4 data loads!)
-__device__ __forceinline__ float4 sconv_apply_f4(
+// Vectorized 4-channel short-conv helper with pre-loaded weights (2x uint4 weight loads + float4 data loads!)
+__device__ __forceinline__ float4 sconv_apply_f4_w(
     const float* __restrict__ src,
-    const __nv_bfloat16* __restrict__ sconv_w,
+    uint4 sw0, uint4 sw1,
     float* __restrict__ ring,
     int b, int lo, int p, int c4, bool write_ring) {
     float4 cur = *reinterpret_cast<const float4*>(src + (size_t)b * HIDDEN + c4);
@@ -2075,8 +2157,6 @@ __device__ __forceinline__ float4 sconv_apply_f4(
     if (write_ring) {
         *reinterpret_cast<float4*>(ring + (size_t)(p & 15) * HIDDEN + c4) = cur;
     }
-    const uint4* sw = reinterpret_cast<const uint4*>(sconv_w + c4 * 4);
-    uint4 sw0 = __ldg(sw), sw1 = __ldg(sw + 1);
     const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&sw0);
     const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&sw1);
     float2 w0a = __bfloat1622float2(b0[0]), w0b = __bfloat1622float2(b0[1]);
@@ -2105,10 +2185,10 @@ __device__ __forceinline__ float4 load_moe_f4(const float* __restrict__ src, int
     return acc;
 }
 
-__device__ __forceinline__ float4 sconv_apply_f4_slotted(
+__device__ __forceinline__ float4 sconv_apply_f4_slotted_w(
     const float* __restrict__ src,
     bool is_slotted,
-    const __nv_bfloat16* __restrict__ sconv_w,
+    uint4 sw0, uint4 sw1,
     float* __restrict__ ring,
     int b, int lo, int p, int c4, bool write_ring) {
     float4 cur = load_moe_f4(src, b, c4, is_slotted);
@@ -2122,8 +2202,6 @@ __device__ __forceinline__ float4 sconv_apply_f4_slotted(
     if (write_ring) {
         *reinterpret_cast<float4*>(ring + (size_t)(p & 15) * HIDDEN + c4) = cur;
     }
-    const uint4* sw = reinterpret_cast<const uint4*>(sconv_w + c4 * 4);
-    uint4 sw0 = __ldg(sw), sw1 = __ldg(sw + 1);
     const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&sw0);
     const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&sw1);
     float2 w0a = __bfloat1622float2(b0[0]), w0b = __bfloat1622float2(b0[1]);
@@ -2140,7 +2218,7 @@ __device__ __forceinline__ float4 sconv_apply_f4_slotted(
 
 // MEGA-FUSION 6: Global-layer dynamic k_sconv + v_sconv + Q/R/K clip + log-pos tau + V norm + KV store (BF16/FP8/Q4)!
 // Replaces 5 sequential kernels per global visit (40 launches -> 8 launches!) with ONE parallel kernel!
-// Grid = dim3(64, B), Block = 128 threads (4 warps).
+// Grid = dim3(43, B) [24 Q + 3 packed R (8 heads/CTA) + 8 K + 8 V], Block = 128 threads (4 warps).
 template <int KV_FMT>
 __global__ void __launch_bounds__(128)
 mega_global_sconv_prep_store_kernel(
@@ -2164,13 +2242,47 @@ mega_global_sconv_prep_store_kernel(
     int kv_cap, const int32_t* __restrict__ d_pos,
     const BatchTokenMeta* __restrict__ tok_meta,
     const int32_t* __restrict__ page_table,
-    const float* __restrict__ dyn_delta) { // [B, 64] LoRA delta of k (0..31) and v (32..63) taps, or nullptr
+    const float* __restrict__ dyn_delta, // [B, 64] LoRA delta of k (0..31) and v (32..63) taps, or nullptr
+    uint32_t zero) {
     int kind_id = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
-    pdl_wait();
+
+    // Pre-issue constant weight loads before PDL wait to overlap with predecessor epilogue.
+    float clip_w = 0.0f;
+    float sc_w0 = 0.0f, sc_w1 = 0.0f, sc_w2 = 0.0f, sc_w3 = 0.0f;
+    uint4 proj_w[9];
+    if (kind_id < 24) {
+        clip_w = __bfloat162float(__ldg(&q_clip_scale[kind_id * HEAD_DIM + tid]));
+    } else if (kind_id < 27) {
+        int h = (kind_id - 24) * 8 + (tid >> 4);
+        int d = tid & 15;
+        clip_w = __bfloat162float(__ldg(&rel_clip_scale[h * D_REL + d]));
+    } else if (kind_id < 35) {
+        int h = kind_id - 27;
+        int c = h * HEAD_DIM + tid;
+        sc_w0 = __bfloat162float(__ldg(&k_sconv_w[0 * KV_DIM + c]));
+        sc_w1 = __bfloat162float(__ldg(&k_sconv_w[1 * KV_DIM + c]));
+        sc_w2 = __bfloat162float(__ldg(&k_sconv_w[2 * KV_DIM + c]));
+        sc_w3 = __bfloat162float(__ldg(&k_sconv_w[3 * KV_DIM + c]));
+        const uint4* wr = reinterpret_cast<const uint4*>(k_sconv_proj + (size_t)(h * 4 + warp) * HIDDEN);
+        #pragma unroll
+        for (int iter = 0; iter < 9; ++iter) proj_w[iter] = __ldg(wr + lane + iter * 32);
+    } else {
+        int h = kind_id - 35;
+        int c = h * HEAD_DIM + tid;
+        sc_w0 = __bfloat162float(__ldg(&v_sconv_w[0 * KV_DIM + c]));
+        sc_w1 = __bfloat162float(__ldg(&v_sconv_w[1 * KV_DIM + c]));
+        sc_w2 = __bfloat162float(__ldg(&v_sconv_w[2 * KV_DIM + c]));
+        sc_w3 = __bfloat162float(__ldg(&v_sconv_w[3 * KV_DIM + c]));
+        const uint4* wr = reinterpret_cast<const uint4*>(v_sconv_proj + (size_t)(h * 4 + warp) * HIDDEN);
+        #pragma unroll
+        for (int iter = 0; iter < 9; ++iter) proj_w[iter] = __ldg(wr + lane + iter * 32);
+    }
+
+    pdl_wait_fenced(zero);
     pdl_trigger();
     const int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
     const int p = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
@@ -2188,32 +2300,32 @@ mega_global_sconv_prep_store_kernel(
     if (kind_id < 24) {
         int h = kind_id;
         float* qp = qrgs + (size_t)b * QRGS_STRIDE + h * HEAD_DIM;
-        float val = qp[tid] * __bfloat162float(q_clip_scale[h * HEAD_DIM + tid]);
+        float val = qp[tid] * clip_w;
         float sq = warp_sum(val * val);
         if (lane == 0) sm[warp] = sq;
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f) * tau;
         __syncthreads();
         qp[tid] = val * factor;
-    } else if (kind_id < 48) {
-        if (tid >= D_REL) return;
-        int h = kind_id - 24;
+    } else if (kind_id < 27) {
+        // 8 R-heads packed into 1 CTA (16 threads/head = half-warp, 128/128 threads active).
+        int h = (kind_id - 24) * 8 + (tid >> 4);
+        int d = tid & 15;
         float* rp = qrgs + (size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL;
-        float val = rp[tid] * __bfloat162float(rel_clip_scale[h * D_REL + tid]);
+        float val = rp[d] * clip_w;
         float sq = val * val;
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFu, sq, off);
-        rp[tid] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f) * tau;
-    } else if (kind_id < 56) {
-        int h = kind_id - 48;
+        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        rp[d] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f) * tau;
+    } else if (kind_id < 35) {
+        int h = kind_id - 27;
         // 4 warps compute the 4 dynamic taps dt[0..3] for KV head `h` in parallel!
-        const uint4* wr = reinterpret_cast<const uint4*>(k_sconv_proj + (size_t)(h * 4 + warp) * HIDDEN);
         const float* x_in = in_k + (size_t)b * HIDDEN;
         float dacc = 0.0f;
         #pragma unroll
         for (int iter = 0; iter < 9; ++iter) {
             int v = lane + iter * 32; // 288 = 9 * 32 EXACT (288 * 8 = 2304)!
-            uint4 w8 = __ldg(wr + v);
+            uint4 w8 = proj_w[iter];
             const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
             float2 wf0 = __bfloat1622float2(wb[0]), wf1 = __bfloat1622float2(wb[1]);
             float2 wf2 = __bfloat1622float2(wb[2]), wf3 = __bfloat1622float2(wb[3]);
@@ -2234,10 +2346,10 @@ mega_global_sconv_prep_store_kernel(
         float h2 = (lo >= 2) ? k_proj[(size_t)(b - 2) * KV_DIM + c] : ((p >= 2) ? kr_slot[((p - 2) & 15) * KV_DIM + c] : 0.0f);
         float h3 = (lo >= 3) ? k_proj[(size_t)(b - 3) * KV_DIM + c] : ((p >= 3) ? kr_slot[((p - 3) & 15) * KV_DIM + c] : 0.0f);
         kr_slot[(p & 15) * KV_DIM + c] = cur;
-        float acc = cur * (__bfloat162float(k_sconv_w[0 * KV_DIM + c]) + s_dt[0])
-                  + h1  * (__bfloat162float(k_sconv_w[1 * KV_DIM + c]) + s_dt[1])
-                  + h2  * (__bfloat162float(k_sconv_w[2 * KV_DIM + c]) + s_dt[2])
-                  + h3  * (__bfloat162float(k_sconv_w[3 * KV_DIM + c]) + s_dt[3]);
+        float acc = cur * (sc_w0 + s_dt[0])
+                  + h1  * (sc_w1 + s_dt[1])
+                  + h2  * (sc_w2 + s_dt[2])
+                  + h3  * (sc_w3 + s_dt[3]);
         float val = (acc + cur) * INV_SQRT_9;
         float sq = warp_sum(val * val);
         if (lane == 0) sm[warp] = sq;
@@ -2246,14 +2358,13 @@ mega_global_sconv_prep_store_kernel(
         __syncthreads();
         store_kv_head_128<KV_FMT>(val * factor, kv_phys_slot(pt, p, kv_cap), h, tid, k_cache, k_scale, sm);
     } else {
-        int h = kind_id - 56;
-        const uint4* wr = reinterpret_cast<const uint4*>(v_sconv_proj + (size_t)(h * 4 + warp) * HIDDEN);
+        int h = kind_id - 35;
         const float* x_in = in_v + (size_t)b * HIDDEN;
         float dacc = 0.0f;
         #pragma unroll
         for (int iter = 0; iter < 9; ++iter) {
             int v = lane + iter * 32;
-            uint4 w8 = __ldg(wr + v);
+            uint4 w8 = proj_w[iter];
             const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
             float2 wf0 = __bfloat1622float2(wb[0]), wf1 = __bfloat1622float2(wb[1]);
             float2 wf2 = __bfloat1622float2(wb[2]), wf3 = __bfloat1622float2(wb[3]);
@@ -2274,10 +2385,10 @@ mega_global_sconv_prep_store_kernel(
         float h2 = (lo >= 2) ? v_proj[(size_t)(b - 2) * KV_DIM + c] : ((p >= 2) ? vr_slot[((p - 2) & 15) * KV_DIM + c] : 0.0f);
         float h3 = (lo >= 3) ? v_proj[(size_t)(b - 3) * KV_DIM + c] : ((p >= 3) ? vr_slot[((p - 3) & 15) * KV_DIM + c] : 0.0f);
         vr_slot[(p & 15) * KV_DIM + c] = cur;
-        float acc = cur * (__bfloat162float(v_sconv_w[0 * KV_DIM + c]) + s_dt[0])
-                  + h1  * (__bfloat162float(v_sconv_w[1 * KV_DIM + c]) + s_dt[1])
-                  + h2  * (__bfloat162float(v_sconv_w[2 * KV_DIM + c]) + s_dt[2])
-                  + h3  * (__bfloat162float(v_sconv_w[3 * KV_DIM + c]) + s_dt[3]);
+        float acc = cur * (sc_w0 + s_dt[0])
+                  + h1  * (sc_w1 + s_dt[1])
+                  + h2  * (sc_w2 + s_dt[2])
+                  + h3  * (sc_w3 + s_dt[3]);
         float val = (acc + cur) * INV_SQRT_9;
         float sq = warp_sum(val * val);
         if (lane == 0) sm[warp] = sq;
@@ -2288,7 +2399,7 @@ mega_global_sconv_prep_store_kernel(
     }
 }
 
-// MEGA-FUSION 2 (v2): PARALLEL across B tokens! Grid = dim3(64, B), Block = 128!
+// MEGA-FUSION 2 (v2): PARALLEL across B tokens! Grid = dim3(43, B), Block = 128!
 // Safe on 16-slot ring because b=0..B-1 ONLY reads prior slots pos0-3..pos0-1 from ring and reads
 // intra-batch history from read-only k_proj/v_proj, while writing distinct slots (pos0+b)&15!
 __global__ void __launch_bounds__(128)
@@ -2305,11 +2416,30 @@ mega_local_sconv_prep_store_kernel(
     __nv_bfloat16* __restrict__ k_cache,
     __nv_bfloat16* __restrict__ v_cache,
     int kv_cap, const int32_t* __restrict__ d_pos,
-    const BatchTokenMeta* __restrict__ tok_meta) {
+    const BatchTokenMeta* __restrict__ tok_meta,
+    uint32_t zero) {
     int kind_id = blockIdx.x;
     int b = blockIdx.y;
     int tid = threadIdx.x;
-    pdl_wait();
+
+    // Pre-issue constant weight loads before PDL wait to overlap with predecessor epilogue.
+    float clip_w = 0.0f;
+    uint2 sc_w4 = make_uint2(0u, 0u);
+    if (kind_id < 24) {
+        clip_w = __bfloat162float(__ldg(&q_clip_scale[kind_id * HEAD_DIM + tid]));
+    } else if (kind_id < 27) {
+        int h = (kind_id - 24) * 8 + (tid >> 4);
+        int d = tid & 15;
+        clip_w = __bfloat162float(__ldg(&rel_clip_scale[h * D_REL + d]));
+    } else if (kind_id < 35) {
+        int c = (kind_id - 27) * HEAD_DIM + tid;
+        sc_w4 = __ldg(reinterpret_cast<const uint2*>(k_sconv_w + c * 4));
+    } else {
+        int c = (kind_id - 35) * HEAD_DIM + tid;
+        sc_w4 = __ldg(reinterpret_cast<const uint2*>(v_sconv_w + c * 4));
+    }
+
+    pdl_wait_fenced(zero);
     pdl_trigger();
     const int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
     const int p = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
@@ -2325,34 +2455,35 @@ mega_local_sconv_prep_store_kernel(
     if (kind_id < 24) {
         int h = kind_id;
         float* qp = qrgs + (size_t)b * QRGS_STRIDE + h * HEAD_DIM;
-        float val = qp[tid] * __bfloat162float(q_clip_scale[h * HEAD_DIM + tid]);
+        float val = qp[tid] * clip_w;
         float sq = warp_sum(val * val);
         if ((tid & 31) == 0) sm[tid >> 5] = sq;
         __syncthreads();
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
         qp[tid] = val * factor;
-    } else if (kind_id < 48) {
-        if (tid >= D_REL) return;
-        int h = kind_id - 24;
+    } else if (kind_id < 27) {
+        // 8 R-heads packed into 1 CTA (16 threads/head = half-warp, 128/128 threads active).
+        int h = (kind_id - 24) * 8 + (tid >> 4);
+        int d = tid & 15;
         float* rp = qrgs + (size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL;
-        float val = rp[tid] * __bfloat162float(rel_clip_scale[h * D_REL + tid]);
+        float val = rp[d] * clip_w;
         float sq = val * val;
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFu, sq, off);
-        rp[tid] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f);
-    } else if (kind_id < 56) {
-        int h = kind_id - 48;
+        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        rp[d] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f);
+    } else if (kind_id < 35) {
+        int h = kind_id - 27;
         int c = h * HEAD_DIM + tid;
         float cur = k_proj[(size_t)b * KV_DIM + c];
         float t2 = (lo >= 1) ? k_proj[(size_t)(b - 1) * KV_DIM + c] : ((p >= 1) ? kr_slot[((p - 1) & 15) * KV_DIM + c] : 0.0f);
         float t1 = (lo >= 2) ? k_proj[(size_t)(b - 2) * KV_DIM + c] : ((p >= 2) ? kr_slot[((p - 2) & 15) * KV_DIM + c] : 0.0f);
         float t0 = (lo >= 3) ? k_proj[(size_t)(b - 3) * KV_DIM + c] : ((p >= 3) ? kr_slot[((p - 3) & 15) * KV_DIM + c] : 0.0f);
         kr_slot[(p & 15) * KV_DIM + c] = cur;
-        float val = (__bfloat162float(k_sconv_w[c * 4 + 0]) * t0
-                   + __bfloat162float(k_sconv_w[c * 4 + 1]) * t1
-                   + __bfloat162float(k_sconv_w[c * 4 + 2]) * t2
-                   + __bfloat162float(k_sconv_w[c * 4 + 3]) * cur + cur) * INV_SQRT_5;
+        const __nv_bfloat162* swb = reinterpret_cast<const __nv_bfloat162*>(&sc_w4);
+        float2 sw01 = __bfloat1622float2(swb[0]);
+        float2 sw23 = __bfloat1622float2(swb[1]);
+        float val = (sw01.x * t0 + sw01.y * t1 + sw23.x * t2 + sw23.y * cur + cur) * INV_SQRT_5;
         float sq = warp_sum(val * val);
         if ((tid & 31) == 0) sm[tid >> 5] = sq;
         __syncthreads();
@@ -2360,17 +2491,17 @@ mega_local_sconv_prep_store_kernel(
         __syncthreads();
         kc_slot[(size_t)(p % kv_cap) * KV_DIM + c] = __float2bfloat16(val * factor);
     } else {
-        int h = kind_id - 56;
+        int h = kind_id - 35;
         int c = h * HEAD_DIM + tid;
         float cur = v_proj[(size_t)b * KV_DIM + c];
         float t2 = (lo >= 1) ? v_proj[(size_t)(b - 1) * KV_DIM + c] : ((p >= 1) ? vr_slot[((p - 1) & 15) * KV_DIM + c] : 0.0f);
         float t1 = (lo >= 2) ? v_proj[(size_t)(b - 2) * KV_DIM + c] : ((p >= 2) ? vr_slot[((p - 2) & 15) * KV_DIM + c] : 0.0f);
         float t0 = (lo >= 3) ? v_proj[(size_t)(b - 3) * KV_DIM + c] : ((p >= 3) ? vr_slot[((p - 3) & 15) * KV_DIM + c] : 0.0f);
         vr_slot[(p & 15) * KV_DIM + c] = cur;
-        float val = (__bfloat162float(v_sconv_w[c * 4 + 0]) * t0
-                   + __bfloat162float(v_sconv_w[c * 4 + 1]) * t1
-                   + __bfloat162float(v_sconv_w[c * 4 + 2]) * t2
-                   + __bfloat162float(v_sconv_w[c * 4 + 3]) * cur + cur) * INV_SQRT_5;
+        const __nv_bfloat162* swb = reinterpret_cast<const __nv_bfloat162*>(&sc_w4);
+        float2 sw01 = __bfloat1622float2(swb[0]);
+        float2 sw23 = __bfloat1622float2(swb[1]);
+        float val = (sw01.x * t0 + sw01.y * t1 + sw23.x * t2 + sw23.y * cur + cur) * INV_SQRT_5;
         float sq = warp_sum(val * val);
         if ((tid & 31) == 0) sm[tid >> 5] = sq;
         __syncthreads();
@@ -2434,13 +2565,21 @@ mega_attn_post_mlp_in_kernel(
     const float* __restrict__ abl_r,
     const float* __restrict__ abl_d,
     const float* __restrict__ abl_p,
-    const BatchTokenMeta* __restrict__ tok_meta) {
+    const BatchTokenMeta* __restrict__ tok_meta,
+    uint32_t zero) {
     int b = blockIdx.x;
     int tid = threadIdx.x; // 0..575
     int lane = tid & 31;
     int warp = tid >> 5;   // 0..17
     int c4 = tid << 2;     // 0, 4, ..., 2300
-    pdl_wait();
+
+    // Pre-issue constant weight loads before PDL wait to overlap with predecessor epilogue.
+    const uint4* sw = reinterpret_cast<const uint4*>(attn_sconv_w + c4 * 4);
+    uint4 sw0 = __ldg(sw), sw1 = __ldg(sw + 1);
+    float4 qv = *reinterpret_cast<const float4*>(mlp_query + c4);
+    uint2 nw4 = mlp_norm_w ? __ldg(reinterpret_cast<const uint2*>(mlp_norm_w + c4)) : make_uint2(0u, 0u);
+
+    pdl_wait_fenced(zero);
     pdl_trigger();
     const int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
     const int p = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
@@ -2458,7 +2597,7 @@ mega_attn_post_mlp_in_kernel(
     float* blk_b = blocks + (size_t)b * 4 * HIDDEN;
 
     // 1. Vectorized attn_sconv + optional runtime-gated ablation + block copy/residual -> r_mp in registers!
-    float4 ao = sconv_apply_f4(o_proj, attn_sconv_w, ring_slot, b, lo, p, c4, true);
+    float4 ao = sconv_apply_f4_w(o_proj, sw0, sw1, ring_slot, b, lo, p, c4, true);
     ao = apply_ablation_576(ao, abl_r, abl_d, abl_p, c4, lane, warp, sm, sm_abl, &inv_rms);
     float4 rv;
     if (is_boundary) {
@@ -2483,7 +2622,6 @@ mega_attn_post_mlp_in_kernel(
     float4 r_mp = make_float4(rv.x * ir, rv.y * ir, rv.z * ir, rv.w * ir);
 
     // 2. Depth attention: load blocks[] ONCE into registers r_blk[0..3]!
-    float4 qv = *reinterpret_cast<const float4*>(mlp_query + c4);
     float4 r_blk[4];
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -2543,7 +2681,6 @@ mega_attn_post_mlp_in_kernel(
         }
         __syncthreads();
         float s2 = inv_rms;
-        uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(mlp_norm_w + c4));
         const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
         float2 nf0 = __bfloat1622float2(nb[0]), nf1 = __bfloat1622float2(nb[1]);
         v.x = v.x * s2 * nf0.x;
@@ -2569,13 +2706,16 @@ mega_mlp_post_res_kernel(
     const float* __restrict__ abl_r,
     const float* __restrict__ abl_d,
     const float* __restrict__ abl_p,
-    const BatchTokenMeta* __restrict__ tok_meta) {
+    const BatchTokenMeta* __restrict__ tok_meta,
+    uint32_t zero) {
     int b = blockIdx.x;
     int tid = threadIdx.x;
     int lane = tid & 31;
     int warp = tid >> 5;
     int c4 = tid << 2;
-    pdl_wait();
+    const uint4* sw = reinterpret_cast<const uint4*>(mlp_sconv_w + c4 * 4);
+    uint4 sw0 = __ldg(sw), sw1 = __ldg(sw + 1);
+    pdl_wait_fenced(zero);
     pdl_trigger();
     const int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
     const int p = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
@@ -2584,7 +2724,7 @@ mega_mlp_post_res_kernel(
     __shared__ float sm_r[18];
     __shared__ float sm_d[18];
     __shared__ float s_coeff;
-    float4 ff = sconv_apply_f4_slotted(moe_down_or_slots, moe_is_slotted, mlp_sconv_w, ring_slot, b, lo, p, c4, true);
+    float4 ff = sconv_apply_f4_slotted_w(moe_down_or_slots, moe_is_slotted, sw0, sw1, ring_slot, b, lo, p, c4, true);
     ff = apply_ablation_576(ff, abl_r, abl_d, abl_p, c4, lane, warp, sm_r, sm_d, &s_coeff);
     float4 res = *reinterpret_cast<const float4*>(residual + (size_t)b * HIDDEN + c4);
     *reinterpret_cast<float4*>(hidden_out + (size_t)b * HIDDEN + c4) =
@@ -2847,13 +2987,16 @@ mega_mlp_post_next_depth_norm_kernel(
     const float* __restrict__ abl_r,
     const float* __restrict__ abl_d,
     const float* __restrict__ abl_p,
-    const BatchTokenMeta* __restrict__ tok_meta) {
+    const BatchTokenMeta* __restrict__ tok_meta,
+    uint32_t zero) {
     int b = blockIdx.x;
     int tid = threadIdx.x; // 0..575
     int lane = tid & 31;
     int warp = tid >> 5;   // 0..17
     int c4 = tid << 2;     // 0, 4, ..., 2300
-    pdl_wait();
+    const uint4* sw = reinterpret_cast<const uint4*>(prev_mlp_sconv_w + c4 * 4);
+    uint4 sw0 = __ldg(sw), sw1 = __ldg(sw + 1);
+    pdl_wait_fenced(zero);
     pdl_trigger();
     const int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
     const int p = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
@@ -2867,7 +3010,7 @@ mega_mlp_post_next_depth_norm_kernel(
     __shared__ float inv_rms;
 
     // 1. Vectorized mlp_sconv (with deterministic 8-slot MoE sum when B>1!) + optional ablation + residual add -> hv in regs!
-    float4 ff = sconv_apply_f4_slotted(moe_down_or_slots, moe_is_slotted, prev_mlp_sconv_w, ring_slot, b, lo, p, c4, true);
+    float4 ff = sconv_apply_f4_slotted_w(moe_down_or_slots, moe_is_slotted, sw0, sw1, ring_slot, b, lo, p, c4, true);
     ff = apply_ablation_576(ff, abl_r, abl_d, abl_p, c4, lane, warp, sm, sm_abl, &inv_rms);
     float4 res = *reinterpret_cast<const float4*>(residual + (size_t)b * HIDDEN + c4);
     float4 hv = make_float4(res.x + ff.x, res.y + ff.y, res.z + ff.z, res.w + ff.w);
@@ -3048,10 +3191,11 @@ void launch_controller_merge_batched(
         case 6: ctrl_down_batched_kernel<6><<<dim3(16, n_streams), 128, 0, stream>>>(cp, scratch_cat, scratch_d); break;
         case 7: ctrl_down_batched_kernel<7><<<dim3(16, n_streams), 128, 0, stream>>>(cp, scratch_cat, scratch_d); break;
         case 8: ctrl_down_batched_kernel<8><<<dim3(16, n_streams), 128, 0, stream>>>(cp, scratch_cat, scratch_d); break;
+        default: fprintf(stderr, "Unsupported batch size B=%d in launch_controller_batched\n", B); std::abort();
     }
     ctrl_up_merge_batched_kernel<<<dim3(36, n_streams), 256, 0, stream>>>(
         cp, xp, scratch_msg, scratch_d, op, B);
-    launch_pdl(batched_rmsnorm_kernel, dim3(B, n_streams), 576, stream, op, ohp, np);
+    launch_pdl(batched_rmsnorm_kernel, dim3(B, n_streams), 576, stream, op, ohp, np, 0u);
 }
 
 template <int KV_FMT, int B_CONST>
@@ -3081,7 +3225,7 @@ static void dispatch_tc_attn_b(
         }
     }
     launch_pdl(local_tail_attn_tc_kernel<KV_FMT, B_CONST>, dim3(NUM_KV_HEADS, KV_LOCAL_SPLITS), LOCAL_THREADS, stream,
-        qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, d_pos, split_buf, (window == 0) ? page_table : nullptr);
+        qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, d_pos, split_buf, (window == 0) ? page_table : nullptr, 0u);
     launch_pdl(attn_merge_sink_gate_kernel, dim3(NUM_HEADS, B_CONST), HEAD_DIM, stream,
         qrgs, split_buf, out_gated, out_gated_h, window, B_CONST, d_pos);
 }
@@ -3105,6 +3249,7 @@ static void dispatch_relative_attention_fmt(
             case 6: dispatch_tc_attn_b<KV_FMT, 6>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, page_table, qbox_pages, qbox_sel_pages, qbox_sel_counts, qbox_topk, qbox_sel_stride, stream); break;
             case 7: dispatch_tc_attn_b<KV_FMT, 7>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, page_table, qbox_pages, qbox_sel_pages, qbox_sel_counts, qbox_topk, qbox_sel_stride, stream); break;
             case 8: dispatch_tc_attn_b<KV_FMT, 8>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, d_pos, page_table, qbox_pages, qbox_sel_pages, qbox_sel_counts, qbox_topk, qbox_sel_stride, stream); break;
+            default: fprintf(stderr, "Unsupported batch size B=%d in dispatch_relative_attention_fmt\n", B); std::abort();
         }
         return;
     }
@@ -3167,7 +3312,7 @@ static void dispatch_tc_attn_batched_w(
     launch_pdl(local_tail_attn_tc_batched_kernel<KV_FMT, MAX_W>,
         dim3(NUM_KV_HEADS, loc_splits, num_seqs), LOCAL_THREADS, stream,
         qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, kv_cap, window, d_seq_meta,
-        (window == 0) ? d_page_table : nullptr, split_buf);
+        (window == 0) ? d_page_table : nullptr, split_buf, 0u);
     launch_pdl(attn_merge_sink_gate_batched_kernel, dim3(NUM_HEADS, B), HEAD_DIM, stream,
         qrgs, split_buf, out_gated, out_gated_h, window, d_seq_meta, d_tok_meta);
 }
@@ -3270,6 +3415,7 @@ void launch_route_topk(
         case 6: dispatch_route_bf16<6>(m, router_w, router_bias, scratch_logits, out_ids, out_weights, groups, moe_down_zero, stream); break;
         case 7: dispatch_route_bf16<7>(m, router_w, router_bias, scratch_logits, out_ids, out_weights, groups, moe_down_zero, stream); break;
         case 8: dispatch_route_bf16<8>(m, router_w, router_bias, scratch_logits, out_ids, out_weights, groups, moe_down_zero, stream); break;
+        default: fprintf(stderr, "Unsupported batch size B=%d in launch_route_topk\n", B); std::abort();
     }
 }
 
@@ -3297,6 +3443,7 @@ void launch_route_topk_nvfp4(
         case 6: dispatch_route_nvfp4<6>(m_h, router_nvfp4, router_bias, scratch_logits, out_ids, out_weights, groups, moe_down_zero, stream); break;
         case 7: dispatch_route_nvfp4<7>(m_h, router_nvfp4, router_bias, scratch_logits, out_ids, out_weights, groups, moe_down_zero, stream); break;
         case 8: dispatch_route_nvfp4<8>(m_h, router_nvfp4, router_bias, scratch_logits, out_ids, out_weights, groups, moe_down_zero, stream); break;
+        default: fprintf(stderr, "Unsupported batch size B=%d in launch_route_topk_nvfp4\n", B); std::abort();
     }
 }
 
@@ -3374,8 +3521,9 @@ void launch_controller_nvfp4_batched(
         case 6: dispatch_ctrl_nvfp4_b<6>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
         case 7: dispatch_ctrl_nvfp4_b<7>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
         case 8: dispatch_ctrl_nvfp4_b<8>(cp, xp, op, scratch_msg, scratch_cat_h, scratch_d_h, n_streams, stream, lora); break;
+        default: fprintf(stderr, "Unsupported batch size B=%d in launch_controller_nvfp4_batched\n", B); std::abort();
     }
-    launch_pdl(batched_rmsnorm_kernel, dim3(B, n_streams), 576, stream, op, ohp, np);
+    launch_pdl(batched_rmsnorm_kernel, dim3(B, n_streams), 576, stream, op, ohp, np, 0u);
 }
 
 void launch_mega_global_sconv_prep_store(
@@ -3389,33 +3537,33 @@ void launch_mega_global_sconv_prep_store(
     const BatchTokenMeta* tok_meta, const int32_t* page_table, const float* dyn_delta,
     KVPageBox* qbox_pages) {
     if (kv_fmt == KVFormat::FP8) {
-        launch_pdl(mega_global_sconv_prep_store_kernel<1>, dim3(64, B), 128, stream,
+        launch_pdl(mega_global_sconv_prep_store_kernel<1>, dim3(43, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta, 0u);
         if (qbox_pages != nullptr) {
             qbox_update_completed_pages_kernel<1><<<dim3(NUM_KV_HEADS, B), 128, 0, stream>>>(
                 k_cache, k_scale, kv_cap, d_pos, tok_meta, page_table, qbox_pages);
         }
     } else if (kv_fmt == KVFormat::Q4) {
-        launch_pdl(mega_global_sconv_prep_store_kernel<2>, dim3(64, B), 128, stream,
+        launch_pdl(mega_global_sconv_prep_store_kernel<2>, dim3(43, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta, 0u);
         if (qbox_pages != nullptr) {
             qbox_update_completed_pages_kernel<2><<<dim3(NUM_KV_HEADS, B), 128, 0, stream>>>(
                 k_cache, k_scale, kv_cap, d_pos, tok_meta, page_table, qbox_pages);
         }
     } else if (kv_fmt == KVFormat::Q4D4) {
-        launch_pdl(mega_global_sconv_prep_store_kernel<3>, dim3(64, B), 128, stream,
+        launch_pdl(mega_global_sconv_prep_store_kernel<3>, dim3(43, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta, 0u);
         if (qbox_pages != nullptr) {
             qbox_update_completed_pages_kernel<3><<<dim3(NUM_KV_HEADS, B), 128, 0, stream>>>(
                 k_cache, k_scale, kv_cap, d_pos, tok_meta, page_table, qbox_pages);
         }
     } else {
-        launch_pdl(mega_global_sconv_prep_store_kernel<0>, dim3(64, B), 128, stream,
+        launch_pdl(mega_global_sconv_prep_store_kernel<0>, dim3(43, B), 128, stream,
             qrgs, k_proj, v_proj, in_k, in_v, k_sconv_w, v_sconv_w, k_sconv_proj, v_sconv_proj,
-            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta);
+            k_ring, v_ring, q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, tok_meta, page_table, dyn_delta, 0u);
         if (qbox_pages != nullptr) {
             qbox_update_completed_pages_kernel<0><<<dim3(NUM_KV_HEADS, B), 128, 0, stream>>>(
                 k_cache, k_scale, kv_cap, d_pos, tok_meta, page_table, qbox_pages);
@@ -3439,7 +3587,7 @@ void launch_mega_mlp_post_next_depth_norm(
     launch_pdl(mega_mlp_post_next_depth_norm_kernel, dim3(B), 576, stream,
         moe_down_or_slots, moe_is_slotted, prev_mlp_sconv_w, prev_mlp_ring, residual, hidden_out,
         pre_tap_out, post_tap_out, partial_out, blocks, n_blocks, queries, np, op, ohp, n_out, d_pos,
-        abl_r, abl_d, abl_p, tok_meta);
+        abl_r, abl_d, abl_p, tok_meta, 0u);
 }
 
 void launch_mega_local_sconv_prep_store(
@@ -3449,9 +3597,9 @@ void launch_mega_local_sconv_prep_store(
     const __nv_bfloat16* q_clip_scale, const __nv_bfloat16* rel_clip_scale,
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, int kv_cap, int B, const int32_t* d_pos, cudaStream_t stream,
     const BatchTokenMeta* tok_meta) {
-    launch_pdl(mega_local_sconv_prep_store_kernel, dim3(64, B), 128, stream,
+    launch_pdl(mega_local_sconv_prep_store_kernel, dim3(43, B), 128, stream,
         qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_ring, v_ring,
-        q_clip_scale, rel_clip_scale, k_cache, v_cache, kv_cap, d_pos, tok_meta);
+        q_clip_scale, rel_clip_scale, k_cache, v_cache, kv_cap, d_pos, tok_meta, 0u);
 }
 
 void launch_mega_attn_post_mlp_in(
@@ -3463,7 +3611,7 @@ void launch_mega_attn_post_mlp_in(
     const BatchTokenMeta* tok_meta) {
     launch_pdl(mega_attn_post_mlp_in_kernel, dim3(B), 576, stream,
         o_proj, attn_sconv_w, attn_ring, hidden, partial_prev, blocks, block_count_before, is_boundary,
-        residual_out, mlp_query, mlp_norm_w, mlp_out, mlp_out_h, d_pos, abl_r, abl_d, abl_p, tok_meta);
+        residual_out, mlp_query, mlp_norm_w, mlp_out, mlp_out_h, d_pos, abl_r, abl_d, abl_p, tok_meta, 0u);
 }
 
 void launch_mega_mlp_post_res(
@@ -3473,7 +3621,7 @@ void launch_mega_mlp_post_res(
     const BatchTokenMeta* tok_meta) {
     launch_pdl(mega_mlp_post_res_kernel, dim3(B), 576, stream,
         moe_down_or_slots, moe_is_slotted, mlp_sconv_w, mlp_ring, residual, hidden_out, d_pos,
-        abl_r, abl_d, abl_p, tok_meta);
+        abl_r, abl_d, abl_p, tok_meta, 0u);
 }
 
 void launch_extract_block(const float* blocks, int max_blocks, int slot_idx, float* dst, int B, cudaStream_t stream) {

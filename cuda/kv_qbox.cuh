@@ -160,21 +160,23 @@ QBOX_HD uint16_t fp16_scale_ceil(float amax) {
 
 // Outward-rounded int8 lower bound: guarantees float(q) * scale_f32 <= xmin.
 QBOX_HD int8_t qbox_pack_lo(float xmin, float scale_f32) {
-    const double s64 = static_cast<double>(scale_f32);
-    int q = static_cast<int>(floor(static_cast<double>(xmin) / s64));
-    if (q < -127) q = -127;
-    if (q > 127) q = 127;
-    if (static_cast<float>(q) * scale_f32 > xmin && q > -127) --q;
+    float r = floorf(xmin / scale_f32);
+    if (!(r >= -127.0f)) r = -127.0f;
+    if (r > 127.0f) r = 127.0f;
+    int q = static_cast<int>(r);
+    while (q > -127 && static_cast<float>(q) * scale_f32 > xmin) --q;
+    while (q < 127 && static_cast<float>(q + 1) * scale_f32 <= xmin) ++q;
     return static_cast<int8_t>(q);
 }
 
 // Outward-rounded int8 upper bound: guarantees float(q) * scale_f32 >= xmax.
 QBOX_HD int8_t qbox_pack_hi(float xmax, float scale_f32) {
-    const double s64 = static_cast<double>(scale_f32);
-    int q = static_cast<int>(ceil(static_cast<double>(xmax) / s64));
-    if (q < -127) q = -127;
-    if (q > 127) q = 127;
-    if (static_cast<float>(q) * scale_f32 < xmax && q < 127) ++q;
+    float r = ceilf(xmax / scale_f32);
+    if (!(r <= 127.0f)) r = 127.0f;
+    if (r < -127.0f) r = -127.0f;
+    int q = static_cast<int>(r);
+    while (q < 127 && static_cast<float>(q) * scale_f32 < xmax) ++q;
+    while (q > -127 && static_cast<float>(q - 1) * scale_f32 >= xmax) --q;
     return static_cast<int8_t>(q);
 }
 

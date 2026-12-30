@@ -7,25 +7,9 @@
 
 namespace squid {
 
-namespace {
+cublasHandle_t get_shared_cublas();
 
-// Returns nullptr when the handle's device workspace cannot be allocated.
-static cublasHandle_t get_vis_cublas() {
-    static cublasHandle_t handle = nullptr;
-    if (!handle) {
-        cublasStatus_t st = cublasCreate(&handle);
-        if (st == CUBLAS_STATUS_ALLOC_FAILED) {
-            handle = nullptr;
-            return nullptr;
-        }
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            fprintf(stderr, "[vision] cublasCreate failed: %d\n", static_cast<int>(st));
-            std::exit(1);
-        }
-        cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH);
-    }
-    return handle;
-}
+namespace {
 
 // Row-major BF16 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (FP32 accumulation on Tensor Cores).
 // Returns false when cuBLAS cannot allocate workspace.
@@ -124,13 +108,13 @@ __global__ void vis_embed_add_posemb_kernel(
     }
 }
 
-// Exact FP32 LayerNorm (eps=1e-5) for VIS_HIDDEN=1024: BF16 -> BF16.
+// Exact FP32 LayerNorm (eps=1e-5) for VIS_HIDDEN=1024: BF16 -> BF16 (safe in-place when in == out).
 // Grid = S, Block = 256.
 __global__ void vis_layernorm_kernel(
-    const __nv_bfloat16* __restrict__ in,
+    const __nv_bfloat16* in,
     const __nv_bfloat16* __restrict__ weight,
     const __nv_bfloat16* __restrict__ bias,
-    __nv_bfloat16* __restrict__ out) {
+    __nv_bfloat16* out) {
     const int s = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -295,8 +279,8 @@ vis_flash_attn_kernel(
         q_reg[kt][3] = load_q2(q1, kt * 16 + c0 + 8);
     }
 
-    __shared__ alignas(16) __nv_bfloat16 s_k[VIS_ATTN_KEYS][VIS_HEAD_DIM];
-    __shared__ alignas(16) __nv_bfloat16 s_v[VIS_ATTN_KEYS][VIS_HEAD_DIM];
+    __shared__ alignas(16) __nv_bfloat16 s_k[VIS_ATTN_KEYS][VIS_HEAD_DIM + 8];
+    __shared__ alignas(16) __nv_bfloat16 s_v[VIS_ATTN_KEYS][VIS_HEAD_DIM + 8];
 
     float m0 = MASKED, m1 = MASKED;
     float d0 = 0.0f, d1 = 0.0f;
@@ -403,41 +387,101 @@ vis_flash_attn_kernel(
 }
 
 // Fused bias + LayerScale + residual: x[s, c] = bf16(float(x[s, c]) + float(gamma[c]) * (float(y[s, c]) + float(bias[c]))).
+// Grid = S, Block = VIS_HIDDEN / 8 = 128 (8 BF16/thread via uint4).
 __global__ void vis_bias_layerscale_res_kernel(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ y,
     const __nv_bfloat16* __restrict__ bias,
-    const __nv_bfloat16* __restrict__ gamma,
-    int total_elems) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_elems) return;
-    const int c = idx & (VIS_HIDDEN - 1);
-    float val = __bfloat162float(x[idx])
-              + __bfloat162float(gamma[c]) * (__bfloat162float(y[idx]) + __bfloat162float(bias[c]));
-    x[idx] = __float2bfloat16(val);
+    const __nv_bfloat16* __restrict__ gamma) {
+    const int s = blockIdx.x;
+    const int c8 = threadIdx.x; // 0..127
+    const size_t off8 = (size_t)s * (VIS_HIDDEN >> 3) + c8;
+    const uint4 xu = reinterpret_cast<const uint4*>(x)[off8];
+    const uint4 yu = reinterpret_cast<const uint4*>(y)[off8];
+    const uint4 bu = __ldg(reinterpret_cast<const uint4*>(bias) + c8);
+    const uint4 gu = __ldg(reinterpret_cast<const uint4*>(gamma) + c8);
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xu);
+    const __nv_bfloat162* y2 = reinterpret_cast<const __nv_bfloat162*>(&yu);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bu);
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gu);
+    __nv_bfloat162 o2[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 xf = __bfloat1622float2(x2[j]);
+        const float2 yf = __bfloat1622float2(y2[j]);
+        const float2 bf = __bfloat1622float2(b2[j]);
+        const float2 gf = __bfloat1622float2(g2[j]);
+        o2[j] = __floats2bfloat162_rn(
+            fmaf(gf.x, yf.x + bf.x, xf.x),
+            fmaf(gf.y, yf.y + bf.y, xf.y));
+    }
+    reinterpret_cast<uint4*>(x)[off8] = *reinterpret_cast<const uint4*>(o2);
 }
 
 // Fused optional bias + exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
+// Grid = dim3(rows, ceil((width / 8) / 256)), Block = 256 (8 BF16/thread via uint4, no div/mod).
 __global__ void vis_bias_gelu_kernel(
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ bias, // optional (nullptr for proj_in)
-    int width,
-    int total_elems) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_elems) return;
-    float v = __bfloat162float(x[idx]);
-    if (bias) v += __bfloat162float(bias[idx % width]);
-    v = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
-    x[idx] = __float2bfloat16(v);
+    int width) {
+    const int row = blockIdx.x;
+    const int col = (blockIdx.y * blockDim.x + threadIdx.x) << 3;
+    if (col >= width) return;
+    const size_t off = (size_t)row * width + col;
+    if (col + 7 < width) {
+        const uint4 xu = *reinterpret_cast<const uint4*>(x + off);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xu);
+        uint4 bu;
+        const __nv_bfloat162* b2 = nullptr;
+        if (bias) {
+            bu = __ldg(reinterpret_cast<const uint4*>(bias + col));
+            b2 = reinterpret_cast<const __nv_bfloat162*>(&bu);
+        }
+        __nv_bfloat162 o2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(x2[j]);
+            if (b2) {
+                const float2 bf = __bfloat1622float2(b2[j]);
+                xf.x += bf.x;
+                xf.y += bf.y;
+            }
+            xf.x = 0.5f * xf.x * (1.0f + erff(xf.x * 0.7071067811865475f));
+            xf.y = 0.5f * xf.y * (1.0f + erff(xf.y * 0.7071067811865475f));
+            o2[j] = __floats2bfloat162_rn(xf.x, xf.y);
+        }
+        *reinterpret_cast<uint4*>(x + off) = *reinterpret_cast<const uint4*>(o2);
+    } else {
+        for (int c = col; c < width && c < col + 8; ++c) {
+            float v = __bfloat162float(x[(size_t)row * width + c]);
+            if (bias) v += __bfloat162float(bias[c]);
+            v = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+            x[(size_t)row * width + c] = __float2bfloat16(v);
+        }
+    }
 }
 
 __global__ void vis_bf16_to_f32_kernel(
     const __nv_bfloat16* __restrict__ in,
     float* __restrict__ out,
     int total_elems) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
     if (idx >= total_elems) return;
-    out[idx] = __bfloat162float(in[idx]);
+    if (idx + 7 < total_elems) {
+        const uint4 xu = *reinterpret_cast<const uint4*>(in + idx);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xu);
+        const float2 f0 = __bfloat1622float2(x2[0]);
+        const float2 f1 = __bfloat1622float2(x2[1]);
+        const float2 f2 = __bfloat1622float2(x2[2]);
+        const float2 f3 = __bfloat1622float2(x2[3]);
+        float4* dst = reinterpret_cast<float4*>(out + idx);
+        dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        for (int i = idx; i < total_elems && i < idx + 8; ++i) {
+            out[i] = __bfloat162float(in[i]);
+        }
+    }
 }
 
 // Scatter encoded vision embeddings into LLM hidden states after embed_norm.
@@ -480,7 +524,7 @@ cudaError_t launch_vision_encode(
     const int n_patch = n_tok * VIS_MERGE_SIZE * VIS_MERGE_SIZE;
     const int S = n_patch + 1;
 
-    cublasHandle_t h = get_vis_cublas();
+    cublasHandle_t h = get_shared_cublas();
     if (!h) {
         (void)cudaGetLastError();
         return cudaErrorMemoryAllocation;
@@ -547,14 +591,10 @@ cudaError_t launch_vision_encode(
     vis_embed_add_posemb_kernel<<<S, 256, 0, stream>>>(
         d_x, vw.class_embedding, vw.cls_position_embedding, vw.position_embedding, grid_rows, grid_cols);
 
-    // 3. Pre-LayerNorm (in-place via d_h -> swap or write back to d_x)
-    vis_layernorm_kernel<<<S, 256, 0, stream>>>(d_x, vw.ln_pre_w, vw.ln_pre_b, d_h);
-    CUDA_CHECK(cudaMemcpyAsync(d_x, d_h, x_bytes, cudaMemcpyDeviceToDevice, stream));
+    // 3. Pre-LayerNorm in-place (d_x -> d_x)
+    vis_layernorm_kernel<<<S, 256, 0, stream>>>(d_x, vw.ln_pre_w, vw.ln_pre_b, d_x);
 
-    const int x_elems = S * VIS_HIDDEN;
-    const int mlp_elems = S * VIS_INTERMEDIATE;
-    const int x_blks = (x_elems + 255) / 256;
-    const int mlp_blks = (mlp_elems + 255) / 256;
+    const dim3 mlp_grid(S, ((VIS_INTERMEDIATE >> 3) + 255) / 256);
 
     // 4. 23 ViT Encoder Layers
     for (int l = 0; l < VIS_LAYERS; ++l) {
@@ -566,25 +606,26 @@ cudaError_t launch_vision_encode(
         vis_add_bias_rope_qkv_kernel<<<S, 512, 0, stream>>>(d_tmp, lw.qkv_b, d_q, d_k, d_v, S, grid_cols);
         launch_vision_attention(d_q, d_k, d_v, d_attn, S, stream);
         if (!vis_gemm_bf16(h, d_attn, lw.out_proj_w, d_h, S, VIS_HIDDEN, VIS_HIDDEN)) return gemm_alloc_failed();
-        vis_bias_layerscale_res_kernel<<<x_blks, 256, 0, stream>>>(d_x, d_h, lw.out_proj_b, lw.ls_1_gamma, x_elems);
+        vis_bias_layerscale_res_kernel<<<S, VIS_HIDDEN >> 3, 0, stream>>>(d_x, d_h, lw.out_proj_b, lw.ls_1_gamma);
 
         // MLP block
         vis_layernorm_kernel<<<S, 256, 0, stream>>>(d_x, lw.ln_2_w, lw.ln_2_b, d_h);
         if (!vis_gemm_bf16(h, d_h, lw.c_fc_w, d_tmp, S, VIS_INTERMEDIATE, VIS_HIDDEN)) return gemm_alloc_failed();
-        vis_bias_gelu_kernel<<<mlp_blks, 256, 0, stream>>>(d_tmp, lw.c_fc_b, VIS_INTERMEDIATE, mlp_elems);
+        vis_bias_gelu_kernel<<<mlp_grid, 256, 0, stream>>>(d_tmp, lw.c_fc_b, VIS_INTERMEDIATE);
         if (!vis_gemm_bf16(h, d_tmp, lw.c_proj_w, d_h, S, VIS_HIDDEN, VIS_INTERMEDIATE)) return gemm_alloc_failed();
-        vis_bias_layerscale_res_kernel<<<x_blks, 256, 0, stream>>>(d_x, d_h, lw.c_proj_b, lw.ls_2_gamma, x_elems);
+        vis_bias_layerscale_res_kernel<<<S, VIS_HIDDEN >> 3, 0, stream>>>(d_x, d_h, lw.c_proj_b, lw.ls_2_gamma);
     }
 
     // 5. Spatial merger (drop CLS; X[1..N_patch] is already [n_tok, 4096] in merge-block order!) + 2-layer GELU projector
     if (!vis_gemm_bf16(h, d_x + VIS_HIDDEN, vw.proj_in, d_tmp, n_tok, VIS_PROJ_HIDDEN, VIS_MERGE_SIZE * VIS_MERGE_SIZE * VIS_HIDDEN)) return gemm_alloc_failed();
-    const int proj_elems = n_tok * VIS_PROJ_HIDDEN;
-    vis_bias_gelu_kernel<<<(proj_elems + 255) / 256, 256, 0, stream>>>(d_tmp, nullptr, VIS_PROJ_HIDDEN, proj_elems);
+    const dim3 proj_grid(n_tok, ((VIS_PROJ_HIDDEN >> 3) + 255) / 256);
+    vis_bias_gelu_kernel<<<proj_grid, 256, 0, stream>>>(d_tmp, nullptr, VIS_PROJ_HIDDEN);
     if (!vis_gemm_bf16(h, d_tmp, vw.proj_out, d_attn, n_tok, HIDDEN, VIS_PROJ_HIDDEN)) return gemm_alloc_failed();
 
     // 6. Convert BF16 -> FP32 [n_tok, HIDDEN]
     const int out_elems = n_tok * HIDDEN;
-    vis_bf16_to_f32_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(d_attn, d_out_embeds, out_elems);
+    const int out_v8 = (out_elems + 7) >> 3;
+    vis_bf16_to_f32_kernel<<<(out_v8 + 255) / 256, 256, 0, stream>>>(d_attn, d_out_embeds, out_elems);
 
     release_ws();
     return cudaSuccess;

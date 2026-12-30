@@ -372,7 +372,6 @@ struct Compiler {
     static constexpr uint32_t kMaxSteps = 200000;    // expansion steps of one node
     static constexpr size_t kMaxChain = 2000;        // $ref / allOf members in one conjunction
     static constexpr int kMaxRelax = 8;
-    static constexpr int kNoFit = JsonMatcher::kMaxDepth + 1;
     static constexpr const char* kTooManyCombinations = "schema has too many combinations of alternatives";
     using Conj = std::vector<const JVal*>;
 
@@ -382,6 +381,8 @@ struct Compiler {
     std::vector<std::string>& warnings;
     uint64_t& work_left;
     uint64_t& bytes_left;
+    const int max_depth;
+    const int no_fit;
     std::string prefix;        // of the warnings
     std::string err;
     bool over = false;         // a budget is used up
@@ -397,8 +398,10 @@ struct Compiler {
     std::map<Conj, int32_t> plain_memo;  // union-free conjunction -> node
     std::deque<std::pair<Conj, int32_t>> todo;  // first in, first out: a used-up budget costs the deepest parts
 
-    Compiler(JsonSchema& s, const JVal& d, bool strict_mode, std::vector<std::string>& warn, uint64_t& work, uint64_t& bytes)
-        : sch(s), doc(d), strict(strict_mode), warnings(warn), work_left(work), bytes_left(bytes) {
+    Compiler(JsonSchema& s, const JVal& d, bool strict_mode, std::vector<std::string>& warn, uint64_t& work, uint64_t& bytes,
+             int max_depth_limit = JsonMatcher::kMaxDepth)
+        : sch(s), doc(d), strict(strict_mode), warnings(warn), work_left(work), bytes_left(bytes),
+          max_depth(max_depth_limit), no_fit(max_depth_limit + 1) {
         JVal ty;
         ty.t = JVal::Str;
         ty.s = "object";
@@ -666,7 +669,7 @@ struct Compiler {
         }
         if (!prune(first, root)) {
             fail("no JSON value can satisfy the schema (or only one nested deeper than " +
-                 std::to_string(JsonMatcher::kMaxDepth) + " levels)");
+                 std::to_string(max_depth) + " levels)");
         }
         return sch.resolve(root);
     }
@@ -1033,21 +1036,21 @@ struct Compiler {
         std::vector<std::vector<uint32_t>> must(nodes.size() - first);
         for (size_t i = first; i < nodes.size(); ++i) {
             JsonSchemaNode& n = nodes[i];
-            n.height = n.obj_height = n.arr_height = kNoFit;
+            n.height = n.obj_height = n.arr_height = static_cast<uint8_t>(no_fit);
             if (!(n.types & kJsObj)) continue;
             for (size_t p = 0; p < n.prop_bit.size(); ++p) {
                 const int32_t bit = n.prop_bit[p];
                 if (bit >= 0 && ((n.required[bit >> 6] >> (bit & 63)) & 1ULL)) must[i - first].push_back(static_cast<uint32_t>(p));
             }
         }
-        auto h = [&](int32_t i) -> int { return i < 0 ? kNoFit : nodes[static_cast<size_t>(i)].height; };
+        auto h = [&](int32_t i) -> int { return i < 0 ? no_fit : nodes[static_cast<size_t>(i)].height; };
         auto settle = [&] {
             for (bool changed = true; changed;) {
                 changed = false;
                 for (size_t i = nodes.size(); i-- > first;) {
                     JsonSchemaNode& n = nodes[i];
                     if (n.height == 1 && n.obj_height == 1 && n.arr_height == 1) continue;
-                    int best = kNoFit;
+                    int best = no_fit;
                     if (n.ref >= 0) {
                         best = h(n.ref);
                     } else if (!n.alts.empty()) {
@@ -1060,15 +1063,15 @@ struct Compiler {
                             int o = 1;
                             for (const uint32_t p : must[i - first]) o = std::max(o, 1 + h(n.prop_schema[p]));
                             changed |= o < n.obj_height;
-                            n.obj_height = static_cast<uint8_t>(std::min(o, kNoFit));
+                            n.obj_height = static_cast<uint8_t>(std::min(o, no_fit));
                             best = std::min<int>(best, n.obj_height);
                         }
                         if (n.types & kJsArr) {
-                            int o = (n.min_items > n.max_items) ? kNoFit : 1;
-                            for (size_t e = 0; e < n.prefix.size() && e < n.min_items && o < kNoFit; ++e) o = std::max(o, 1 + h(n.prefix[e]));
+                            int o = (n.min_items > n.max_items) ? no_fit : 1;
+                            for (size_t e = 0; e < n.prefix.size() && e < n.min_items && o < no_fit; ++e) o = std::max(o, 1 + h(n.prefix[e]));
                             if (n.min_items > n.prefix.size()) o = std::max(o, 1 + h(n.items));
                             changed |= o < n.arr_height;
-                            n.arr_height = static_cast<uint8_t>(std::min(o, kNoFit));
+                            n.arr_height = static_cast<uint8_t>(std::min(o, no_fit));
                             best = std::min<int>(best, n.arr_height);
                         }
                     }
@@ -1078,18 +1081,18 @@ struct Compiler {
         };
         settle();
         if (!strict) {
-            for (int round = 0; round < kMaxRelax && h(root) >= kNoFit; ++round) {
+            for (int round = 0; round < kMaxRelax && h(root) >= no_fit; ++round) {
                 std::vector<uint8_t> state(nodes.size(), 0);
                 if (!relax(root, 1, first, must, state)) break;
                 drop("a required part of the schema that no JSON value can satisfy is not enforced");
                 settle();
             }
         }
-        if (h(root) >= kNoFit) return false;
+        if (h(root) >= no_fit) return false;
         for (size_t i = first; i < nodes.size(); ++i) {
             JsonSchemaNode& n = nodes[i];
-            auto link = [&](int32_t& x) { if (x >= 0) x = h(x) >= kNoFit ? kJsForbidden : sch.resolve(x); };
-            n.alts.erase(std::remove_if(n.alts.begin(), n.alts.end(), [&](int32_t a) { return h(a) >= kNoFit; }), n.alts.end());
+            auto link = [&](int32_t& x) { if (x >= 0) x = h(x) >= no_fit ? kJsForbidden : sch.resolve(x); };
+            n.alts.erase(std::remove_if(n.alts.begin(), n.alts.end(), [&](int32_t a) { return h(a) >= no_fit; }), n.alts.end());
             for (int32_t& a : n.alts) a = sch.resolve(a);
             for (int32_t& p : n.prop_schema) link(p);
             link(n.additional);
@@ -1099,8 +1102,8 @@ struct Compiler {
             }
             link(n.items);
             if (n.items == kJsForbidden) n.max_items = std::min(n.max_items, static_cast<uint32_t>(n.prefix.size()));
-            if (n.obj_height >= kNoFit) n.types &= static_cast<uint8_t>(~kJsObj);
-            if (n.arr_height >= kNoFit) n.types &= static_cast<uint8_t>(~kJsArr);
+            if (n.obj_height >= no_fit) n.types &= static_cast<uint8_t>(~kJsObj);
+            if (n.arr_height >= no_fit) n.types &= static_cast<uint8_t>(~kJsArr);
         }
         return true;
     }
@@ -1112,12 +1115,12 @@ struct Compiler {
         if (static_cast<size_t>(i) < first) return true;
         JsonSchemaNode& n = node(i);
         uint8_t& st = state[static_cast<size_t>(i)];
-        if (n.height < kNoFit || st == Fixed) return true;
-        if (st != New || depth >= JsonMatcher::kMaxDepth) return false;
+        if (n.height < no_fit || st == Fixed) return true;
+        if (st != New || depth >= max_depth) return false;
         st = Open;
         bool fixed = false;
         auto child = [&](int32_t& x) {
-            if (node(x).height < kNoFit) return;
+            if (node(x).height < no_fit) return;
             if (!relax(x, depth + 1, first, must, state)) x = kJsAnyNode;
             fixed = true;
         };
@@ -1308,9 +1311,12 @@ int32_t JsonSchema::add_tool(std::string_view name, std::string_view parameters_
         const std::string label = "tool '" + shorten(name) + "': ";
         if (!jp.parse(v)) {
             last_error_ = label + jp.why;
-        } else if (v.t == JVal::Obj) {
+        } else if (v.t != JVal::Obj && v.t != JVal::Bool) {
+            last_error_ = label + "schema must be a JSON object";
+        } else {
             // Tool parameters are always an object, whatever the schema says.
-            Compiler c(*this, v, strict, warnings_, work_left_, bytes_left_);
+            // Reserve one nesting level for the outer {"name": ..., "args": <params>} wrapper.
+            Compiler c(*this, v, strict, warnings_, work_left_, bytes_left_, JsonMatcher::kMaxDepth - 1);
             c.prefix = label;
             params = c.run({&v, &c.object_schema});
             if (!c.err.empty()) {
@@ -1514,6 +1520,7 @@ void JsonMatcher::feed(Work& s, uint8_t c, StackSet& out, bool& popped) const {
             return;
         }
         if ((s.ws & 0x3FFF) >= kWsSpaceCap) return;
+        s.ws &= static_cast<uint16_t>(~0x4000);
         s.ws++;
         emit(false);
     };
@@ -1981,6 +1988,48 @@ bool JsonMatcher::step_byte(uint8_t c) {
     // Alternatives become identical once the value they disagreed on is complete: keep one of each.
     cur_.n = 0;
     cur_.n_frames = 0;
+    if (out.n > 16) {
+        constexpr uint32_t kHtSize = 512;
+        constexpr uint32_t kHtMask = kHtSize - 1;
+        static_assert(kHtSize >= kMaxStacks * 2);
+        static_assert(sizeof(Frame) % sizeof(uint64_t) == 0);
+        int16_t ht[kHtSize];
+        std::memset(ht, -1, sizeof(ht));
+        for (int i = 0; i < out.n; ++i) {
+            Head h = out.s[i];
+            const Frame* hf = out.f + h.first;
+            const size_t sz = sizeof(Frame) * h.depth;
+            uint64_t hv = (static_cast<uint64_t>(h.depth) << 32) | (static_cast<uint64_t>(h.ws) << 16) | h.done;
+            hv ^= hv >> 33;
+            hv *= 0xff51afd7ed558ccdULL;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(hf);
+            for (size_t off = 0; off < sz; off += sizeof(uint64_t)) {
+                uint64_t w = 0;
+                std::memcpy(&w, bytes + off, sizeof(uint64_t));
+                hv ^= w;
+                hv *= 0x9e3779b97f4a7c15ULL;
+                hv ^= hv >> 29;
+            }
+            uint32_t slot = static_cast<uint32_t>(hv) & kHtMask;
+            bool dup = false;
+            while (ht[slot] >= 0) {
+                const Head& o = cur_.s[ht[slot]];
+                if (o.depth == h.depth && o.ws == h.ws && o.done == h.done &&
+                    std::memcmp(cur_.f + o.first, hf, sz) == 0) {
+                    dup = true;
+                    break;
+                }
+                slot = (slot + 1) & kHtMask;
+            }
+            if (dup) continue;
+            ht[slot] = static_cast<int16_t>(cur_.n);
+            h.first = static_cast<uint16_t>(cur_.n_frames);
+            std::memcpy(cur_.f + cur_.n_frames, hf, sz);
+            cur_.n_frames += h.depth;
+            cur_.s[cur_.n++] = h;
+        }
+        return true;
+    }
     for (int i = 0; i < out.n; ++i) {
         Head h = out.s[i];
         const Frame* hf = out.f + h.first;

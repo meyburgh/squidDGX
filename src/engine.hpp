@@ -221,15 +221,20 @@ struct SingleAdaptiveStepOut {
     bool used_lookup = false;
 };
 
-struct BatchStepHostIO {
-    int32_t tokens[MTP_BLOCK_SIZE];
-    int32_t draft_tokens[MTP_BLOCK_SIZE];
-    int32_t next_tokens[MTP_BLOCK_SIZE];
+constexpr uint32_t BATCH_H2D_RING = 4;
+
+struct BatchStepH2D {
     BatchTokenMeta tok_meta[MTP_BLOCK_SIZE];
     BatchSeqMeta seq_meta[MAX_BATCH_SLOTS];
-    SampleConfig sample_cfgs[MAX_BATCH_SLOTS];
+    int32_t tokens[MTP_BLOCK_SIZE];
     int32_t slot_pos[MAX_BATCH_SLOTS];
     int32_t slot_anchor[MAX_BATCH_SLOTS];
+    SampleConfig sample_cfgs[MAX_BATCH_SLOTS];
+};
+
+struct BatchStepD2H {
+    int32_t next_tokens[MTP_BLOCK_SIZE];
+    int32_t draft_tokens[MTP_BLOCK_SIZE];
 };
 
 struct PrefillSlotChunk {
@@ -432,14 +437,17 @@ struct Engine {
     BatchGraphEntry batch_graphs[BATCH_GRAPH_CACHE_MAX]{};
     uint64_t batch_graph_clock = 0;
 
-    // Pinned coherent decode results & lookup draft staging
+    // Pinned coherent decode results, lookup draft staging, and batched step IO
     DecodeResult* h_decode_result = nullptr;
     DecodeResult* d_decode_result = nullptr;
     LookupDraft* h_lookup_draft = nullptr;
     LookupDraft* d_lookup_draft = nullptr;
-    BatchStepHostIO* h_batch_io = nullptr;
+    BatchStepH2D* h_batch_h2d = nullptr;      // pinned ring [BATCH_H2D_RING]
+    BatchStepH2D* d_batch_h2d = nullptr;      // contiguous device struct in arena
+    BatchStepD2H* h_batch_d2h = nullptr;      // mapped zero-copy host view
+    BatchStepD2H* d_batch_d2h = nullptr;      // mapped zero-copy device view
 
-    // Continuous batching device metadata
+    // Continuous batching device metadata (pointers into d_batch_h2d / d_batch_d2h / arena)
     int32_t* d_page_table = nullptr;          // [MAX_BATCH_SLOTS * MAX_KV_PAGES]
     BatchTokenMeta* d_tok_meta = nullptr;     // [MTP_BLOCK_SIZE]
     BatchSeqMeta* d_seq_meta = nullptr;       // [MAX_BATCH_SLOTS]
@@ -451,17 +459,22 @@ struct Engine {
 
     PrefixCache prefix_cache{};
     PromptLookupIndex prompt_lookup{};
+    uint32_t swa_replay_tokens = 0;  // 0 = disabled; >= SWA_WINDOW enables SWA bounded replay on arbitrary prefix hits
 
-    // Per-visit KV caches and sconv rings
+    // Per-visit KV caches and contiguous sconv ring slabs
     int kv_cap[NUM_VISITS]{};
     void* k_cache[NUM_VISITS]{};
     void* v_cache[NUM_VISITS]{};
     __half* k_scale[NUM_VISITS]{};
     __half* v_scale[NUM_VISITS]{};
+    float* kv_ring_slab = nullptr;
+    float* h_ring_slab = nullptr;
     float* k_ring[NUM_VISITS]{};
     float* v_ring[NUM_VISITS]{};
     float* attn_ring[NUM_VISITS]{};
     float* mlp_ring[NUM_VISITS]{};
+    void* qbox_pages_slab = nullptr;
+    size_t qbox_pages_slab_bytes = 0;
     KVPageBox* qbox_pages[NUM_VISITS]{};
     int32_t* qbox_sel_pages = nullptr;
     int32_t* qbox_sel_counts = nullptr;
@@ -624,6 +637,7 @@ struct Engine {
     static uint32_t fit_context_tokens(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0, uint64_t extra_reserve_bytes = 0);
     void deinit();
     void reset();
+    void reset_local_rings();
     void enable_prefix_cache(uint32_t parked_sessions = 3, std::string_view session_dir = "", std::string_view model_id = "");
     uint32_t reload_persistent_sessions();
     uint32_t spill_stale_parked_sessions(uint64_t timeout_ns = PARK_DISK_SPILL_NS, int32_t exclude_slot = -1);
@@ -729,7 +743,8 @@ private:
     uint32_t prefill_range(const int32_t* prompt, uint32_t start_i, uint32_t end_i, bool use_mtp, bool compute_last_lm);
     uint32_t prefill_final_range(const int32_t* prompt, uint32_t start_i, uint32_t prompt_len, bool use_mtp);
     void prefill_chunk_batched(const int32_t* prompt, uint32_t start_i, uint32_t chunk_len, bool commit_dspark);
-    void prefill_chunk_batched_slot(int slot_id, const int32_t* prompt, uint32_t start_pos, uint32_t chunk_len, bool commit_dspark);
+    void prefill_chunk_batched_slot(int slot_id, const int32_t* prompt, uint32_t start_pos, uint32_t chunk_len, bool commit_dspark,
+                                    bool preserve_global_kv = false, int local_min_k_pos = 0);
     void record_target_forward(int32_t batch_size, bool commit_dspark, bool compute_lm_head, bool is_verify, const int32_t* host_tokens = nullptr);
     void record_batched_target_forward(int32_t batch_size, int32_t num_seqs, int32_t max_seq_width, bool commit_dspark, bool compute_lm_head, bool is_verify, int32_t ctx_bucket = 2);
     cudaGraphExec_t get_or_capture_batch_graph(

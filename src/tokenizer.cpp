@@ -70,7 +70,7 @@ inline uint32_t next_utf8(std::string_view s, size_t& pos) {
             }
         }
     }
-    return c0;
+    return 0xFFFDu;
 }
 
 std::string_view decode_byte_level(std::string_view input, char* out_buf, size_t out_cap) {
@@ -357,7 +357,7 @@ bool Tokenizer::load(std::string_view model_directory) {
                 if (data[pos] == ']') { ++pos; break; }
                 if (data[pos] == '{') {
                     ++pos;
-                    int32_t aid = -1;
+                    int64_t raw_aid = -1;
                     size_t content_len = 0;
                     for (uint32_t fiter = 0; ok && pos < data.size() && fiter < 32; ++fiter) {
                         skip_ws(data, pos);
@@ -368,7 +368,11 @@ bool Tokenizer::load(std::string_view model_directory) {
                         if (pos < data.size() && data[pos] == ':') ++pos;
                         skip_ws(data, pos);
                         if (fk == "id") {
-                            aid = static_cast<int32_t>(parse_i64(data, pos));
+                            raw_aid = parse_i64(data, pos);
+                            if (raw_aid < 0 || raw_aid >= static_cast<int64_t>(VOCAB_ID_CAPACITY)) {
+                                ok = false;
+                                break;
+                            }
                         } else if (fk == "content") {
                             std::string_view content;
                             if (!parse_json_string(data, pos, unescape_b, sizeof(unescape_b), &content)) { ok = false; break; }
@@ -379,7 +383,8 @@ bool Tokenizer::load(std::string_view model_directory) {
                         skip_ws(data, pos);
                         if (pos < data.size() && data[pos] == ',') ++pos;
                     }
-                    if (ok && aid >= 0 && content_len > 0) {
+                    if (ok && raw_aid >= 0 && content_len > 0) {
+                        const int32_t aid = static_cast<int32_t>(raw_aid);
                         const uint32_t uid = static_cast<uint32_t>(aid);
                         if (uid >= VOCAB_ID_CAPACITY || content_len > UINT16_MAX ||
                             byte_arena_used + content_len > BYTE_ARENA_CAPACITY ||
@@ -537,6 +542,18 @@ bool Tokenizer::load(std::string_view model_directory) {
         special_tokens[sj] = cur;
     }
 
+    specials_all_angle_pipe = true;
+    std::memset(special_first_byte, 0, sizeof(special_first_byte));
+    for (uint32_t si = 0; si < special_count; ++si) {
+        const SpecialTokenEntry& sp = special_tokens[si];
+        if (sp.length > 0) {
+            special_first_byte[byte_arena[sp.offset]] = 1;
+        }
+        if (sp.length < 2 || byte_arena[sp.offset] != '<' || byte_arena[sp.offset + 1] != '|') {
+            specials_all_angle_pipe = false;
+        }
+    }
+
     id_message_model = lookup_special("<|message_model|>", 200001);
     id_thinking = lookup_special("<|content_thinking|>", 200008);
     id_text = lookup_special("<|content_text|>", 200004);
@@ -592,7 +609,17 @@ size_t Tokenizer::encode_into(
     size_t seg_start = 0;
     const size_t iter_max = text.size() + 1;
     for (size_t iter = 0; pos < text.size() && out_len < output_cap && iter < iter_max; ++iter) {
-        const size_t cand = text.find("<|", pos);
+        size_t cand = std::string_view::npos;
+        if (specials_all_angle_pipe) {
+            cand = text.find("<|", pos);
+        } else {
+            for (size_t i = pos; i < text.size(); ++i) {
+                if (special_first_byte[static_cast<uint8_t>(text[i])]) {
+                    cand = i;
+                    break;
+                }
+            }
+        }
         if (cand == std::string_view::npos) break;
         int32_t matched_id = -1;
         size_t matched_len = 0;
@@ -614,7 +641,7 @@ size_t Tokenizer::encode_into(
             pos = cand + matched_len;
             seg_start = pos;
         } else {
-            pos = cand + 2;
+            pos = cand + (specials_all_angle_pipe ? 2 : 1);
         }
     }
     if (seg_start < text.size() && out_len < output_cap) {
@@ -1000,14 +1027,36 @@ void Tokenizer::pretokenize_and_encode(
         if (end < text.size()) {
             const size_t search_floor = (end > off + 65536) ? (end - 65536) : (off + 1);
             size_t split_pos = 0;
+            auto is_ascii_ws = [](uint8_t c) {
+                return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+            };
             for (size_t scan = end; scan > search_floor; ) {
                 --scan;
-                if (p[scan] == '\n') { split_pos = scan + 1; break; }
+                if (p[scan] == '\n' && scan + 1 < end) {
+                    const uint8_t next = p[scan + 1];
+                    if (next != '\n' && next != '\r' && next != '/' && !is_ascii_ws(next)) {
+                        split_pos = scan + 1;
+                        break;
+                    }
+                }
             }
             if (split_pos == 0) {
+                size_t k = end;
+                while (k < text.size() && (p[k] == ' ' || p[k] == '\t')) ++k;
+                bool leads_to_nl = (k < text.size() && (p[k] == '\r' || p[k] == '\n'));
                 for (size_t scan = end; scan > search_floor; ) {
                     --scan;
-                    if (p[scan] == ' ' || p[scan] == '\t' || p[scan] == '\r') { split_pos = scan; break; }
+                    const uint8_t c = p[scan];
+                    if (c == '\r' || c == '\n') {
+                        leads_to_nl = true;
+                    } else if (c == ' ' || c == '\t') {
+                        if (!leads_to_nl && (scan + 1 >= text.size() || (p[scan + 1] != ' ' && p[scan + 1] != '\t'))) {
+                            split_pos = scan;
+                            break;
+                        }
+                    } else {
+                        leads_to_nl = false;
+                    }
                 }
             }
             if (split_pos > off) {

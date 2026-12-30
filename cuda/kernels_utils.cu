@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace squid {
 
@@ -55,26 +56,26 @@ __device__ __forceinline__ uint8_t quantize_e2m1(float v) {
 __global__ void quant_bf16_to_nvfp4_kernel(
     const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst_w, uint8_t* __restrict__ dst_s,
     int N, int K, float global_scale) {
+    // 16 threads (1 half-warp) per 16-element block for coalesced BF16 loads & FP4 stores.
     size_t total_blocks = (size_t)N * (K / 16);
-    size_t bidx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (bidx >= total_blocks) return;
-    const __nv_bfloat16* row_in = src + bidx * 16;
-    float vals[16];
-    float bmax = 0.0f;
+    size_t bidx = (size_t)blockIdx.x * (blockDim.x >> 4) + (threadIdx.x >> 4);
+    int elem = threadIdx.x & 15;
+    bool active = (bidx < total_blocks);
+    float v = active ? __bfloat162float(src[bidx * 16 + elem]) : 0.0f;
+    float bmax = fabsf(v);
     #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        vals[i] = __bfloat162float(row_in[i]);
-        bmax = fmaxf(bmax, fabsf(vals[i]));
+    for (int off = 8; off > 0; off >>= 1) {
+        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, off));
     }
     float raw_scale = (global_scale > 0.0f) ? fminf(bmax / (6.0f * global_scale), 448.0f) : 0.0f;
     __nv_fp8_e4m3 s_fp8(raw_scale);
-    dst_s[bidx] = s_fp8.__x;
+    if (active && elem == 0) dst_s[bidx] = s_fp8.__x;
     float s_eff = static_cast<float>(s_fp8) * global_scale;
     float inv_s = (s_eff > 1e-30f) ? (1.0f / s_eff) : 0.0f;
-    uint8_t* out_w = dst_w + bidx * 8;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        out_w[i] = quantize_e2m1(vals[2 * i] * inv_s) | (quantize_e2m1(vals[2 * i + 1] * inv_s) << 4);
+    uint8_t q = quantize_e2m1(v * inv_s);
+    uint8_t q_odd = static_cast<uint8_t>(__shfl_xor_sync(0xffffffffu, static_cast<int>(q), 1));
+    if (active && (elem & 1) == 0) {
+        dst_w[bidx * 8 + (elem >> 1)] = static_cast<uint8_t>(q | (q_odd << 4));
     }
 }
 
@@ -149,29 +150,35 @@ __global__ void mxfp8_to_nvfp4_expert_kernel(
     const uint8_t* __restrict__ src_w, const uint8_t* __restrict__ src_s,
     const float* __restrict__ exp_global_scale, uint8_t* __restrict__ dst_w, uint8_t* __restrict__ dst_s,
     int n_experts, int rows, int cols) {
+    // 16 threads (1 half-warp) per 16-element block for coalesced FP8 loads & FP4 stores.
     size_t blocks_per_expert = (size_t)rows * (cols / 16);
     size_t total_blocks = (size_t)n_experts * blocks_per_expert;
-    size_t bidx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (bidx >= total_blocks) return;
-    int e = (int)(bidx / blocks_per_expert);
-    float gscale = exp_global_scale[e];
-    size_t elem_off = bidx * 16;
-    float mx_scale = cvt_ue8m0_to_float(src_s[elem_off >> 5]);
-    float vals[16];
-    float bmax = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        vals[i] = cvt_e4m3_to_float(src_w[elem_off + i]) * mx_scale;
-        bmax = fmaxf(bmax, fabsf(vals[i]));
+    size_t bidx = (size_t)blockIdx.x * (blockDim.x >> 4) + (threadIdx.x >> 4);
+    int elem = threadIdx.x & 15;
+    bool active = (bidx < total_blocks);
+    float gscale = 0.0f;
+    float v = 0.0f;
+    if (active) {
+        int e = (int)(bidx / blocks_per_expert);
+        gscale = exp_global_scale[e];
+        size_t elem_off = bidx * 16;
+        float mx_scale = cvt_ue8m0_to_float(src_s[elem_off >> 5]);
+        v = cvt_e4m3_to_float(src_w[elem_off + elem]) * mx_scale;
     }
-    __nv_fp8_e4m3 s_fp8(fminf(bmax / (6.0f * gscale), 448.0f));
-    dst_s[bidx] = s_fp8.__x;
+    float bmax = fabsf(v);
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, off));
+    }
+    float raw_scale = (active && gscale > 0.0f) ? fminf(bmax / (6.0f * gscale), 448.0f) : 0.0f;
+    __nv_fp8_e4m3 s_fp8(raw_scale);
+    if (active && elem == 0) dst_s[bidx] = s_fp8.__x;
     float s_eff = static_cast<float>(s_fp8) * gscale;
     float inv_s = (s_eff > 1e-30f) ? (1.0f / s_eff) : 0.0f;
-    uint8_t* out_w = dst_w + bidx * 8;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        out_w[i] = quantize_e2m1(vals[2 * i] * inv_s) | (quantize_e2m1(vals[2 * i + 1] * inv_s) << 4);
+    uint8_t q = quantize_e2m1(v * inv_s);
+    uint8_t q_odd = static_cast<uint8_t>(__shfl_xor_sync(0xffffffffu, static_cast<int>(q), 1));
+    if (active && (elem & 1) == 0) {
+        dst_w[bidx * 8 + (elem >> 1)] = static_cast<uint8_t>(q | (q_odd << 4));
     }
 }
 
@@ -198,6 +205,7 @@ __global__ void compute_dspark_fold_w_kernel(
     const __nv_bfloat16* u_ptr = unembed + (size_t)v * K;
     for (int k = r; k < K; k += 256) u_row[k] = __bfloat162float(u_ptr[k]);
     __syncthreads();
+    if (r >= R) return;
     float acc = 0.0f;
     for (int k = 0; k < K; ++k) acc = fmaf(u_row[k], __bfloat162float(hidden_out_w[(size_t)k * R + r]), acc);
     fold_out[(size_t)v * R + r] = __float2bfloat16(acc);
@@ -288,15 +296,17 @@ void launch_bf16_amax_accum(
     int grid = (int)std::min<size_t>((elems + 255) / 256, 2048);
     bf16_amax_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), elems, d_amax_scratch);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_pack_bf16_to_nvfp4_with_scale(
     const void* src_bf16_dev, void* dst_data, uint8_t* dst_scales,
     float global_scale, int32_t rows, int32_t cols, cudaStream_t stream) {
     size_t total_blocks = (size_t)rows * (cols / 16);
-    quant_bf16_to_nvfp4_kernel<<<(int)((total_blocks + 255) / 256), 256, 0, stream>>>(
+    quant_bf16_to_nvfp4_kernel<<<(int)((total_blocks + 15) / 16), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev),
         static_cast<uint8_t*>(dst_data), dst_scales, rows, cols, global_scale);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 float pack_bf16_to_nvfp4(
@@ -306,13 +316,15 @@ float pack_bf16_to_nvfp4(
     size_t n = (size_t)rows * cols;
     int grid = (int)std::min<size_t>((n + 255) / 256, 2048);
     bf16_amax_kernel<<<grid, 256>>>(static_cast<const __nv_bfloat16*>(src_bf16_dev), n, d_amax_scratch);
+    CUDA_CHECK(cudaGetLastError());
     float h_amax = 0.0f;
     CUDA_CHECK(cudaMemcpy(&h_amax, d_amax_scratch, sizeof(float), cudaMemcpyDeviceToHost));
     float gscale = std::max(h_amax / (448.0f * 6.0f), 1e-12f);
     size_t total_blocks = (size_t)rows * (cols / 16);
-    quant_bf16_to_nvfp4_kernel<<<(int)((total_blocks + 255) / 256), 256>>>(
+    quant_bf16_to_nvfp4_kernel<<<(int)((total_blocks + 15) / 16), 256>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev),
         static_cast<uint8_t*>(dst_data), dst_scales, rows, cols, gscale);
+    CUDA_CHECK(cudaGetLastError());
     return gscale;
 }
 
@@ -321,6 +333,7 @@ void pack_bf16_to_fp8(
     quant_bf16_to_fp8_kernel<<<rows, 256>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev),
         static_cast<uint8_t*>(dst_data), dst_row_scales, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void convert_mxfp8_to_nvfp4_experts(
@@ -328,9 +341,11 @@ void convert_mxfp8_to_nvfp4_experts(
     uint8_t* dst_w, uint8_t* dst_s, float* dst_expert_scale,
     int32_t n_experts, int32_t rows, int32_t cols) {
     mxfp8_expert_amax_kernel<<<n_experts, 256>>>(src_w, src_s, dst_expert_scale, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
     size_t total_blocks = (size_t)n_experts * rows * (cols / 16);
-    mxfp8_to_nvfp4_expert_kernel<<<(int)((total_blocks + 255) / 256), 256>>>(
+    mxfp8_to_nvfp4_expert_kernel<<<(int)((total_blocks + 15) / 16), 256>>>(
         src_w, src_s, dst_expert_scale, dst_w, dst_s, n_experts, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void split_dspark_rnn(const void* src_bf16, void* w_sp, void* w_h, void* w_f) {
@@ -339,6 +354,7 @@ void split_dspark_rnn(const void* src_bf16, void* w_sp, void* w_h, void* w_f) {
         static_cast<__nv_bfloat16*>(w_sp),
         static_cast<__nv_bfloat16*>(w_h),
         static_cast<__nv_bfloat16*>(w_f));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void compute_dspark_fold(
@@ -348,14 +364,11 @@ void compute_dspark_fold(
     compute_dspark_fold_bias_kernel<<<(V + 7) / 8, fb_blk>>>(
         static_cast<const __nv_bfloat16*>(unembed_bf16),
         static_cast<const __nv_bfloat16*>(hidden_out_b), fold_b, V, K);
+    CUDA_CHECK(cudaGetLastError());
 
-    static cublasHandle_t fold_cublas = nullptr;
-    if (!fold_cublas) {
-        if (cublasCreate(&fold_cublas) == CUBLAS_STATUS_SUCCESS) {
-            cublasSetMathMode(fold_cublas, CUBLAS_DEFAULT_MATH);
-        }
-    }
-    if (fold_cublas) {
+    cublasHandle_t fold_cublas = nullptr;
+    if (cublasCreate(&fold_cublas) == CUBLAS_STATUS_SUCCESS) {
+        cublasSetMathMode(fold_cublas, CUBLAS_DEFAULT_MATH);
         float alpha = 1.0f, beta = 0.0f;
         cublasStatus_t st = cublasGemmEx(
             fold_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -366,26 +379,36 @@ void compute_dspark_fold(
             &beta,
             fold_bf16_out, CUDA_R_16BF, R,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasDestroy(fold_cublas);
         if (st == CUBLAS_STATUS_SUCCESS) return;
+    }
+    if (K > HIDDEN || R > 256) {
+        fprintf(stderr, "compute_dspark_fold fallback requires K (%d) <= HIDDEN (%d) and R (%d) <= 256\n",
+                K, HIDDEN, R);
+        std::abort();
     }
     compute_dspark_fold_w_kernel<<<V, 256>>>(
         static_cast<const __nv_bfloat16*>(unembed_bf16),
         static_cast<const __nv_bfloat16*>(hidden_out_w),
         static_cast<__nv_bfloat16*>(fold_bf16_out), V, K, R);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_inc_pos_and_copy_tok(
     int32_t* d_pos, int32_t* d_tok_in, const int32_t* d_tok_out, int32_t* result, cudaStream_t stream) {
     inc_pos_and_copy_tok_kernel<<<1, 1, 0, stream>>>(d_pos, d_tok_in, d_tok_out, result);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_inc_pos_by(int32_t* d_pos, int32_t delta, cudaStream_t stream) {
     inc_pos_by_kernel<<<1, 1, 0, stream>>>(d_pos, delta);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_assemble_verify_tokens(
     const int32_t* d_anchor, const int32_t* d_drafts, int32_t* d_tokens, int32_t num_drafts, cudaStream_t stream) {
     assemble_verify_tokens_kernel<<<1, num_drafts + 1, 0, stream>>>(d_anchor, d_drafts, d_tokens, num_drafts);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 cudaError_t adaptive_graph_create(
@@ -502,6 +525,7 @@ void launch_assemble_batched_verify_tokens(
     cudaStream_t stream) {
     assemble_batched_verify_tokens_kernel<<<1, 1, 0, stream>>>(
         d_seq_meta, num_seqs, d_slot_anchors, d_slot_drafts, d_out_tokens, d_out_draft_tokens);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 namespace {

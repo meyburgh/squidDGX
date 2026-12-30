@@ -133,16 +133,20 @@ bool is_blocked_sockaddr(const struct sockaddr* sa) {
     if (sa->sa_family == AF_INET6) {
         const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
         const uint8_t* b = sin6->sin6_addr.s6_addr;
-        bool all_zero = true;
-        for (int i = 0; i < 15; ++i) {
-            if (b[i] != 0) { all_zero = false; break; }
+        // ::/96 (includes ::, ::1, and deprecated IPv4-compatible IPv6 addresses)
+        bool top96_zero = true;
+        for (int i = 0; i < 12; ++i) {
+            if (b[i] != 0) { top96_zero = false; break; }
         }
-        if (all_zero && (b[15] == 0 || b[15] == 1)) return true;       // :: and ::1
+        if (top96_zero) return true;
         if ((b[0] & 0xFEu) == 0xFCu) return true;                      // fc00::/7 (ULA)
         if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true;     // fe80::/10 (link-local)
         if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true;     // fec0::/10 (deprecated site-local)
         if (b[0] == 0xFFu) return true;                                // ff00::/8 (multicast)
         if (b[0] == 0x20u && b[1] == 0x02u) return true;               // 2002::/16 (6to4)
+        if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x00u && b[3] == 0x00u) return true; // 2001:0000::/32 (Teredo)
+        if (b[0] == 0x01u && b[1] == 0x00u && b[2] == 0x00u && b[3] == 0x00u &&
+            b[4] == 0x00u && b[5] == 0x00u && b[6] == 0x00u && b[7] == 0x00u) return true; // 100::/64 (RFC 6666 discard)
         // NAT64: 64:ff9b::/96 (RFC 6052) and 64:ff9b:1::/48 (RFC 8215)
         if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
             if (b[4] == 0x00u && b[5] == 0x01u) return true;           // 64:ff9b:1::/48
@@ -310,6 +314,7 @@ bool fetch_http_url(std::string_view url, uint8_t** out_buf, size_t* out_len, ui
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "squidDGX/1.0");
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(kMaxImageFileBytes));
 
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
@@ -427,10 +432,12 @@ uint8_t* downscale_rgb(const uint8_t* src, int sw, int sh, int dw, int dh) {
 int jpeg_orientation(const uint8_t* d, size_t len) {
     if (len < 4 || d[0] != 0xFF || d[1] != 0xD8) return 1;
     size_t p = 2;
-    while (p + 4 <= len && d[p] == 0xFF) {
+    while (p + 2 <= len && d[p] == 0xFF) {
         const uint8_t marker = d[p + 1];
         if (marker == 0xFF) { ++p; continue; }              // fill byte
         if (marker == 0xDA || marker == 0xD9) break;        // image data: no more headers
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { p += 2; continue; } // standalone markers (TEM, RST0..RST7)
+        if (p + 4 > len) break;
         const size_t seg = (static_cast<size_t>(d[p + 2]) << 8) | d[p + 3];
         if (seg < 2 || p + 2 + seg > len) break;
         const uint8_t* t = d + p + 4;                        // "Exif\0\0", then a TIFF header
@@ -439,9 +446,11 @@ int jpeg_orientation(const uint8_t* d, size_t len) {
         if (marker != 0xE1 || n < 14 || std::memcmp(t, "Exif\0\0", 6) != 0) continue;
         t += 6;
         const size_t tn = n - 6;
+        if (!((t[0] == 'I' && t[1] == 'I') || (t[0] == 'M' && t[1] == 'M'))) continue;
         const bool le = (t[0] == 'I');
         auto u16 = [&](size_t o) -> uint32_t { return le ? (t[o] | t[o + 1] << 8) : (t[o] << 8 | t[o + 1]); };
         auto u32 = [&](size_t o) -> uint32_t { return le ? (u16(o) | u16(o + 2) << 16) : (u16(o) << 16 | u16(o + 2)); };
+        if (u16(2) != 42) continue;
         const size_t ifd = u32(4);
         if (ifd > tn || tn - ifd < 2) return 1;
         const size_t entries = u16(ifd);
@@ -486,77 +495,100 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     if (!data || len == 0 || len > kMaxImageFileBytes) return false;
 
     int width = 0, height = 0, orig_comp = 0;
-    uint8_t* rgba = nullptr;
     bool from_webp = false;
+    bool has_alpha = true;
 
     // Probe dimensions BEFORE full decode to block decompression bombs.
     if (is_webp_header(data, len)) {
-        if (!WebPGetInfo(data, len, &width, &height)) return false;
+        WebPBitstreamFeatures features{};
+        if (WebPGetFeatures(data, len, &features) != VP8_STATUS_OK) return false;
+        width = features.width;
+        height = features.height;
+        has_alpha = (features.has_alpha != 0);
         from_webp = true;
     } else {
         if (len > static_cast<size_t>(INT_MAX)) return false;
         if (!stbi_info_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp)) return false;
+        has_alpha = !(orig_comp == 1 || orig_comp == 3);
     }
     if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
         static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
         return false;
     }
 
-    if (from_webp) {
-        rgba = WebPDecodeRGBA(data, len, &width, &height);
-        orig_comp = 4;
-    } else {
-        rgba = stbi_load_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp, 4);
-    }
+    enum class RgbOwner { Heap, Stbi, Webp };
+    auto free_rgb = [](uint8_t* ptr, RgbOwner owner) {
+        if (!ptr) return;
+        if (owner == RgbOwner::Webp) WebPFree(ptr);
+        else if (owner == RgbOwner::Stbi) stbi_image_free(ptr);
+        else free_host(ptr);
+    };
 
-    if (!rgba || width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
-        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
-        if (rgba) {
+    uint8_t* rgb = nullptr;
+    RgbOwner rgb_owner = RgbOwner::Heap;
+    if (!has_alpha) {
+        if (from_webp) {
+            rgb = WebPDecodeRGB(data, len, &width, &height);
+            rgb_owner = RgbOwner::Webp;
+        } else {
+            rgb = stbi_load_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp, 3);
+            rgb_owner = RgbOwner::Stbi;
+        }
+        if (!rgb || width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
+            static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
+            free_rgb(rgb, rgb_owner);
+            return false;
+        }
+    } else {
+        uint8_t* rgba = nullptr;
+        if (from_webp) {
+            rgba = WebPDecodeRGBA(data, len, &width, &height);
+        } else {
+            rgba = stbi_load_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp, 4);
+        }
+
+        if (!rgba || width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
+            static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
+            if (rgba) {
+                if (from_webp) WebPFree(rgba);
+                else stbi_image_free(rgba);
+            }
+            return false;
+        }
+
+        // Exact Inkling2ImageProcessor alpha compositing onto 8x8 checkerboard (204 / 153):
+        // rgb = (rgba[:3] * alpha + bg * (255 - alpha) + 127) // 255
+        rgb = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(width) * height * 3));
+        if (!rgb) {
             if (from_webp) WebPFree(rgba);
             else stbi_image_free(rgba);
+            return false;
         }
-        return false;
-    }
-
-    // Exact Inkling2ImageProcessor alpha compositing onto 8x8 checkerboard (204 / 153):
-    // rgb = (rgba[:3] * alpha + bg * (255 - alpha) + 127) // 255
-    auto* rgb = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(width) * height * 3));
-    if (!rgb) {
-        if (from_webp) WebPFree(rgba);
-        else stbi_image_free(rgba);
-        return false;
-    }
-    for (int y = 0; y < height; ++y) {
-        const int yr = y / 8;
-        for (int x = 0; x < width; ++x) {
-            const size_t si = (static_cast<size_t>(y) * width + x) * 4;
-            const size_t di = (static_cast<size_t>(y) * width + x) * 3;
-            const int a = rgba[si + 3];
-            if (a == 255) {
-                rgb[di + 0] = rgba[si + 0];
-                rgb[di + 1] = rgba[si + 1];
-                rgb[di + 2] = rgba[si + 2];
-            } else {
-                const int bg = (((yr + x / 8) & 1) == 0) ? 204 : 153;
-                const int inv_a = 255 - a;
-                rgb[di + 0] = static_cast<uint8_t>((rgba[si + 0] * a + bg * inv_a + 127) / 255);
-                rgb[di + 1] = static_cast<uint8_t>((rgba[si + 1] * a + bg * inv_a + 127) / 255);
-                rgb[di + 2] = static_cast<uint8_t>((rgba[si + 2] * a + bg * inv_a + 127) / 255);
+        for (int y = 0; y < height; ++y) {
+            const int yr = y / 8;
+            for (int x = 0; x < width; ++x) {
+                const size_t si = (static_cast<size_t>(y) * width + x) * 4;
+                const size_t di = (static_cast<size_t>(y) * width + x) * 3;
+                const int a = rgba[si + 3];
+                if (a == 255) {
+                    rgb[di + 0] = rgba[si + 0];
+                    rgb[di + 1] = rgba[si + 1];
+                    rgb[di + 2] = rgba[si + 2];
+                } else {
+                    const int bg = (((yr + x / 8) & 1) == 0) ? 204 : 153;
+                    const int inv_a = 255 - a;
+                    rgb[di + 0] = static_cast<uint8_t>((rgba[si + 0] * a + bg * inv_a + 127) / 255);
+                    rgb[di + 1] = static_cast<uint8_t>((rgba[si + 1] * a + bg * inv_a + 127) / 255);
+                    rgb[di + 2] = static_cast<uint8_t>((rgba[si + 2] * a + bg * inv_a + 127) / 255);
+                }
             }
         }
+
+        if (from_webp) WebPFree(rgba);
+        else stbi_image_free(rgba);
     }
 
-    if (from_webp) WebPFree(rgba);
-    else stbi_image_free(rgba);
-
-    if (const int orientation = from_webp ? 1 : jpeg_orientation(data, len); orientation != 1) {
-        uint8_t* upright = orient_rgb(rgb, &width, &height, orientation);
-        free_host(rgb);
-        if (!upright) return false;
-        rgb = upright;
-    }
-
-    // Cap grid tokens to VIS_MAX_TOKENS_PER_IMG if an ultra-high-res image is submitted.
+    // Cap grid tokens to VIS_MAX_TOKENS_PER_IMG before orienting (rows*cols is symmetric in w/h).
     int rows = (height + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
     int cols = (width + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
     if (rows * cols > VIS_MAX_TOKENS_PER_IMG) {
@@ -575,20 +607,30 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
             }
         }
         uint8_t* scaled = downscale_rgb(rgb, width, height, nw, nh);
-        free_host(rgb);
+        free_rgb(rgb, rgb_owner);
         if (!scaled) return false;
         rgb = scaled;
+        rgb_owner = RgbOwner::Heap;
         width = nw;
         height = nh;
-        rows = (height + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
-        cols = (width + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
     }
+
+    if (const int orientation = from_webp ? 1 : jpeg_orientation(data, len); orientation != 1) {
+        uint8_t* upright = orient_rgb(rgb, &width, &height, orientation);
+        free_rgb(rgb, rgb_owner);
+        if (!upright) return false;
+        rgb = upright;
+        rgb_owner = RgbOwner::Heap;
+    }
+
+    rows = (height + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
+    cols = (width + VIS_TILE_SIZE - 1) / VIS_TILE_SIZE;
 
     const int n_tok = rows * cols;
     const int n_patch = n_tok * VIS_MERGE_SIZE * VIS_MERGE_SIZE;
-    auto* patches = static_cast<__nv_bfloat16*>(std::calloc(static_cast<size_t>(n_patch) * VIS_PATCH_DIM, sizeof(__nv_bfloat16)));
+    auto* patches = static_cast<__nv_bfloat16*>(std::malloc(static_cast<size_t>(n_patch) * VIS_PATCH_DIM * sizeof(__nv_bfloat16)));
     if (!patches) {
-        free_host(rgb);
+        free_rgb(rgb, rgb_owner);
         return false;
     }
     auto* patches_u16 = reinterpret_cast<uint16_t*>(patches);
@@ -637,7 +679,7 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
         }
     }
 
-    free_host(rgb);
+    free_rgb(rgb, rgb_owner);
     out.grid_rows = rows;
     out.grid_cols = cols;
     out.num_tokens = n_tok;

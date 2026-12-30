@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
@@ -74,7 +75,11 @@ bool st_skip_value(std::string_view data, size_t& pos) {
         return st_parse_raw_string(data, pos, &dummy);
     }
     if (first == '{' || first == '[') {
-        int depth = 0;
+        constexpr uint32_t kMaxNest = 64;
+        char stack[kMaxNest];
+        uint32_t sp = 0;
+        stack[sp++] = (first == '{') ? '}' : ']';
+        ++pos;
         while (pos < data.size()) {
             const char c = data[pos];
             if (c == '"') {
@@ -83,11 +88,13 @@ bool st_skip_value(std::string_view data, size_t& pos) {
                 continue;
             }
             if (c == '{' || c == '[') {
-                ++depth;
+                if (sp >= kMaxNest) return false;
+                stack[sp++] = (c == '{') ? '}' : ']';
             } else if (c == '}' || c == ']') {
-                --depth;
+                if (sp == 0 || stack[sp - 1] != c) return false;
+                --sp;
                 ++pos;
-                if (depth == 0) return true;
+                if (sp == 0) return true;
                 continue;
             }
             ++pos;
@@ -109,20 +116,21 @@ bool SafetensorsFile::open_file(const char* path_z) {
     SQUID_ASSERT(mapped_ptr == nullptr);
     SQUID_ASSERT(file_descriptor < 0);
 
-    int fd = ::open(path_z, O_RDONLY);
+    int fd = ::open(path_z, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
-    off_t sz = ::lseek(fd, 0, SEEK_END);
-    if (sz <= 8) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 8) {
         ::close(fd);
         return false;
     }
-    const uint64_t fbytes = static_cast<uint64_t>(sz);
+    const uint64_t fbytes = static_cast<uint64_t>(st.st_size);
     void* raw = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE, fd, 0);
     if (raw == MAP_FAILED) {
         ::close(fd);
         return false;
     }
+    (void)::madvise(raw, static_cast<size_t>(fbytes), MADV_SEQUENTIAL);
 
     const auto* base = static_cast<const uint8_t*>(raw);
     uint64_t hlen = 0;
@@ -196,17 +204,22 @@ const TensorInfo* SafetensorsFile::lookup(std::string_view name) const {
 
 bool SafetensorsFile::insert_tensor(std::string_view header, const TensorInfo& info) {
     if (tensor_count >= SAFETENSORS_MAX_TENSORS || info.name_length == 0) return false;
-    const uint16_t idx = static_cast<uint16_t>(tensor_count);
-    tensors[idx] = info;
-    tensor_count += 1;
 
     const std::string_view name = header.substr(info.name_offset, info.name_length);
     const uint32_t mask = SAFETENSORS_HASH_SLOTS - 1;
     uint32_t slot = static_cast<uint32_t>(hash_bytes_u64(name) & mask);
     for (uint32_t probe = 0; probe < SAFETENSORS_HASH_SLOTS; ++probe) {
-        if (hash_table[slot] == kEmptySlot) {
+        const uint16_t existing = hash_table[slot];
+        if (existing == kEmptySlot) {
+            const uint16_t idx = static_cast<uint16_t>(tensor_count);
+            tensors[idx] = info;
+            tensor_count += 1;
             hash_table[slot] = idx;
             return true;
+        }
+        const TensorInfo& prev = tensors[existing];
+        if (header.substr(prev.name_offset, prev.name_length) == name) {
+            return false;
         }
         slot = (slot + 1) & mask;
     }
@@ -221,15 +234,14 @@ bool SafetensorsFile::parse_header(std::string_view header) {
     ++pos;
 
     bool closed = false;
-    const uint32_t max_entries = SAFETENSORS_MAX_TENSORS + 16;
-    for (uint32_t entry_iter = 0; pos < header.size() && entry_iter < max_entries; ++entry_iter) {
-        st_skip_ws(header, pos);
-        if (pos < header.size() && header[pos] == '}') {
-            closed = true;
-            ++pos;
-            break;
-        }
+    st_skip_ws(header, pos);
+    if (pos < header.size() && header[pos] == '}') {
+        closed = true;
+        ++pos;
+    }
 
+    const uint32_t max_entries = SAFETENSORS_MAX_TENSORS + 16;
+    for (uint32_t entry_iter = 0; !closed && pos < header.size() && entry_iter < max_entries; ++entry_iter) {
         Span key_span{};
         if (!st_parse_raw_string(header, pos, &key_span)) return false;
         st_skip_ws(header, pos);
@@ -252,13 +264,13 @@ bool SafetensorsFile::parse_header(std::string_view header) {
             TensorDtype dtype = TensorDtype::Other;
             bool obj_closed = false;
 
-            for (uint32_t field_iter = 0; pos < header.size() && field_iter < 32; ++field_iter) {
-                st_skip_ws(header, pos);
-                if (pos < header.size() && header[pos] == '}') {
-                    obj_closed = true;
-                    ++pos;
-                    break;
-                }
+            st_skip_ws(header, pos);
+            if (pos < header.size() && header[pos] == '}') {
+                obj_closed = true;
+                ++pos;
+            }
+
+            for (uint32_t field_iter = 0; !obj_closed && pos < header.size() && field_iter < 32; ++field_iter) {
                 Span fk_span{};
                 if (!st_parse_raw_string(header, pos, &fk_span)) return false;
                 const std::string_view fk_name = header.substr(fk_span.start, fk_span.length);
@@ -292,7 +304,14 @@ bool SafetensorsFile::parse_header(std::string_view header) {
                     if (!st_skip_value(header, pos)) return false;
                 }
                 st_skip_ws(header, pos);
-                if (pos < header.size() && header[pos] == ',') ++pos;
+                if (pos < header.size() && header[pos] == ',') {
+                    ++pos;
+                } else if (pos < header.size() && header[pos] == '}') {
+                    obj_closed = true;
+                    ++pos;
+                } else {
+                    return false;
+                }
             }
 
             if (!obj_closed || !saw_offsets || end_off < start_off) return false;
@@ -308,9 +327,18 @@ bool SafetensorsFile::parse_header(std::string_view header) {
         }
 
         st_skip_ws(header, pos);
-        if (pos < header.size() && header[pos] == ',') ++pos;
+        if (pos < header.size() && header[pos] == ',') {
+            ++pos;
+        } else if (pos < header.size() && header[pos] == '}') {
+            closed = true;
+            ++pos;
+        } else {
+            return false;
+        }
     }
-    return closed;
+    if (!closed) return false;
+    st_skip_ws(header, pos);
+    return pos == header.size();
 }
 
 } // namespace squid

@@ -80,6 +80,8 @@ struct Tokenizer {
     int32_t byte_to_id[256]{};
     SpecialTokenEntry special_tokens[SPECIAL_TOKENS_MAX]{};
     uint32_t special_count = 0;
+    bool specials_all_angle_pipe = true;
+    uint8_t special_first_byte[256]{};
     uint32_t vocab_count = 0;
     uint32_t merge_count = 0;
     uint32_t max_token_id = 0;

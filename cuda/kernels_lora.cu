@@ -84,18 +84,39 @@ __global__ void __launch_bounds__(256) lora_shrink_kernel(LoraRowMap rm, LoraJob
         for (int m = 0; m < TM; ++m) acc[i][m] = 0.0f;
 
     const int K = job.K;
+    constexpr int KV = KC >> 2; // power of 2 (64 or 256): compile-time shift, zero runtime div
+    const bool x_aligned = ((reinterpret_cast<uintptr_t>(job.x) & 15u) == 0u) && ((job.x_stride & 3) == 0);
+    auto xs_swz = [](int k4) -> int { return (k4 ^ ((k4 >> 3) & 1)) << 2; };
     for (int kc = 0; kc < K; kc += KC) {
         const int kn = min(KC, K - kc);
         __syncthreads();
-        for (int idx = threadIdx.x; idx < mt * kn; idx += 256) {
-            const int m = idx / kn;
-            const int k = idx - m * kn;
-            float v = 0.0f;
-            if (s_a[m] >= 0) {
+        for (int idx = threadIdx.x; idx < mt * KV; idx += 256) {
+            const int m = idx / KV;
+            const int k4 = idx & (KV - 1);
+            const int k = k4 << 2;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (k < kn && s_a[m] >= 0) {
                 const size_t off = (size_t)(m0 + m) * job.x_stride + kc + k;
-                v = XH ? __half2float(static_cast<const __half*>(job.x)[off]) : static_cast<const float*>(job.x)[off];
+                if (x_aligned && k + 3 < kn) {
+                    if constexpr (XH) {
+                        const uint2 h4 = *reinterpret_cast<const uint2*>(static_cast<const __half*>(job.x) + off);
+                        const __half2* hp = reinterpret_cast<const __half2*>(&h4);
+                        const float2 f0 = __half22float2(hp[0]);
+                        const float2 f1 = __half22float2(hp[1]);
+                        v = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    } else {
+                        v = *reinterpret_cast<const float4*>(static_cast<const float*>(job.x) + off);
+                    }
+                } else {
+                    float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (int j = 0; j < 4 && k + j < kn; ++j) {
+                        tmp[j] = XH ? __half2float(static_cast<const __half*>(job.x)[off + j])
+                                    : static_cast<const float*>(job.x)[off + j];
+                    }
+                    v = make_float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+                }
             }
-            xs[m][k] = v;
+            *reinterpret_cast<float4*>(&xs[m][xs_swz(k4)]) = v;
         }
         __syncthreads();
         #pragma unroll
@@ -116,6 +137,9 @@ __global__ void __launch_bounds__(256) lora_shrink_kernel(LoraRowMap rm, LoraJob
                 for (int q = 0; q < KQ; ++q) {
                     const int k = lane * 8 + q * 256;
                     if (k >= kn) continue;
+                    const int k4 = k >> 2;
+                    const int off0 = xs_swz(k4);
+                    const int off1 = xs_swz(k4 + 1);
                     float w[8];
                     const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8[q]);
                     #pragma unroll
@@ -127,8 +151,8 @@ __global__ void __launch_bounds__(256) lora_shrink_kernel(LoraRowMap rm, LoraJob
                     #pragma unroll
                     for (int m = 0; m < TM; ++m) {
                         if (s_first[m] != u) continue;
-                        const float4 x0 = *reinterpret_cast<const float4*>(&xs[m][k]);
-                        const float4 x1 = *reinterpret_cast<const float4*>(&xs[m][k + 4]);
+                        const float4 x0 = *reinterpret_cast<const float4*>(&xs[m][off0]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&xs[m][off1]);
                         float d = acc[i][m];
                         d = fmaf(w[0], x0.x, d); d = fmaf(w[1], x0.y, d); d = fmaf(w[2], x0.z, d); d = fmaf(w[3], x0.w, d);
                         d = fmaf(w[4], x1.x, d); d = fmaf(w[5], x1.y, d); d = fmaf(w[6], x1.z, d); d = fmaf(w[7], x1.w, d);
@@ -150,9 +174,8 @@ __global__ void __launch_bounds__(256) lora_shrink_kernel(LoraRowMap rm, LoraJob
     }
 }
 
-// Shrink for decode / verify (M <= 8): grid (ceil(nrows / 8), njobs), one A row per warp, no staging. Loads
-// are issued straight from global memory (x rows sit in L1/L2) with several iterations in flight, since at
-// this size the kernel is bound by latency, not bandwidth.
+// Shrink for decode / verify (M <= 8): grid (ceil(nrows / 8), njobs), one A row per warp, no staging.
+// Deduplicates adapters across 0..M-1 so each unique adapter's A row is loaded once instead of up to M times.
 template <bool XH>
 __global__ void __launch_bounds__(256) lora_shrink_small_kernel(LoraRowMap rm, LoraJobsDev jd, int M) {
     pdl_wait();
@@ -163,41 +186,70 @@ __global__ void __launch_bounds__(256) lora_shrink_small_kernel(LoraRowMap rm, L
     if (r >= nrows) return;
     const int lane = threadIdx.x & 31;
     const int K = job.K;
-    for (int m = 0; m < M; ++m) {
-        const int a = lora_row_adapter(rm, m);
-        if (a < 0) continue;
-        const __nv_bfloat16* ar = job.A + ((size_t)a * nrows + r) * K;
-        float acc = 0.0f;
-        #pragma unroll 6
+
+    int a[8];
+    int first[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        a[m] = (m < M) ? lora_row_adapter(rm, m) : -1;
+        int f = -1;
+        if (a[m] >= 0) {
+            f = m;
+            for (int v = 0; v < m; ++v) {
+                if (a[v] == a[m]) { f = v; break; }
+            }
+        }
+        first[m] = f;
+    }
+
+    for (int u = 0; u < M; ++u) {
+        if (first[u] != u) continue;
+        const int ad = a[u];
+        const __nv_bfloat16* ar = job.A + ((size_t)ad * nrows + r) * K;
+        float acc[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+        #pragma unroll 4
         for (int k = lane * 8; k < K; k += 256) {
             const uint4 w8 = *reinterpret_cast<const uint4*>(ar + k);
-            float xv[8];
-            if constexpr (XH) {
-                const uint4 h8 = *reinterpret_cast<const uint4*>(static_cast<const __half*>(job.x) + (size_t)m * job.x_stride + k);
-                const __half2* hp = reinterpret_cast<const __half2*>(&h8);
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float2 f = __half22float2(hp[j]);
-                    xv[2 * j] = f.x;
-                    xv[2 * j + 1] = f.y;
-                }
-            } else {
-                const float* xr = static_cast<const float*>(job.x) + (size_t)m * job.x_stride + k;
-                const float4 x0 = *reinterpret_cast<const float4*>(xr);
-                const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
-                xv[0] = x0.x; xv[1] = x0.y; xv[2] = x0.z; xv[3] = x0.w;
-                xv[4] = x1.x; xv[5] = x1.y; xv[6] = x1.z; xv[7] = x1.w;
-            }
             const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&w8);
+            float w[8];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float2 f = __bfloat1622float2(wb[j]);
-                acc = fmaf(f.x, xv[2 * j], acc);
-                acc = fmaf(f.y, xv[2 * j + 1], acc);
+                w[2 * j] = f.x;
+                w[2 * j + 1] = f.y;
+            }
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (first[m] != u) continue;
+                float d = acc[m];
+                if constexpr (XH) {
+                    const uint4 h8 = *reinterpret_cast<const uint4*>(static_cast<const __half*>(job.x) + (size_t)m * job.x_stride + k);
+                    const __half2* hp = reinterpret_cast<const __half2*>(&h8);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 xf = __half22float2(hp[j]);
+                        d = fmaf(w[2 * j], xf.x, d);
+                        d = fmaf(w[2 * j + 1], xf.y, d);
+                    }
+                } else {
+                    const float* xr = static_cast<const float*>(job.x) + (size_t)m * job.x_stride + k;
+                    const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                    d = fmaf(w[0], x0.x, d); d = fmaf(w[1], x0.y, d); d = fmaf(w[2], x0.z, d); d = fmaf(w[3], x0.w, d);
+                    d = fmaf(w[4], x1.x, d); d = fmaf(w[5], x1.y, d); d = fmaf(w[6], x1.z, d); d = fmaf(w[7], x1.w, d);
+                }
+                acc[m] = d;
             }
         }
-        acc = warp_sum(acc);
-        if (lane == 0) rm.tmp[((size_t)blockIdx.y * M + m) * (LORA_MAX_SEGS * rm.R) + r] = acc;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (first[m] != u) continue;
+            const float v = warp_sum(acc[m]);
+            if (lane == 0) rm.tmp[((size_t)blockIdx.y * M + m) * (LORA_MAX_SEGS * rm.R) + r] = v;
+        }
     }
 }
 

@@ -593,7 +593,8 @@ void launch_prefill_dspark_commit(
     cudaStream_t stream,
     const int32_t* ds_page_table = nullptr,
     int tap_stride = -1,
-    int tap_offset = 0);
+    int tap_offset = 0,
+    bool preserve_global_kv = false);
 
 void launch_prefill_local_sconv_prep_store(
     float* qrgs,
@@ -641,7 +642,8 @@ void launch_prefill_global_sconv_prep_store(
     const LoraRowMap* lora_rm = nullptr,
     const LoraModule* lora_kw = nullptr,
     const LoraModule* lora_vw = nullptr,
-    KVPageBox* qbox_pages = nullptr);
+    KVPageBox* qbox_pages = nullptr,
+    bool preserve_global_kv = false);
 
 void launch_prefill_flash_attn_tc(
     const float* qrgs,
@@ -657,7 +659,8 @@ void launch_prefill_flash_attn_tc(
     int B,
     const int32_t* d_pos,
     cudaStream_t stream,
-    const int32_t* page_table = nullptr);
+    const int32_t* page_table = nullptr,
+    int min_k_pos = 0);
 
 void launch_prefill_controller_one(
     const float* x,

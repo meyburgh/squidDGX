@@ -7,6 +7,7 @@ across concurrency levels C = 1, 2, 4, 8 (and optional long-context prompts).
 import argparse
 import concurrent.futures
 import json
+import os
 import time
 import urllib.request
 
@@ -22,7 +23,7 @@ PROMPTS = [
 ]
 
 
-def run_one(url: str, prompt: str, max_tokens: int, temperature: float, seed: int, stream: bool, mtp: int | None):
+def run_one(url: str, prompt: str, max_tokens: int, temperature: float, seed: int, stream: bool, mtp: int | None, api_key: str = ""):
     payload = {
         "model": "inkling-2-mini",
         "messages": [{"role": "user", "content": prompt}],
@@ -37,10 +38,13 @@ def run_one(url: str, prompt: str, max_tokens: int, temperature: float, seed: in
         payload["mtp"] = mtp
 
     data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{url.rstrip('/')}/v1/chat/completions",
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     t0 = time.perf_counter()
@@ -121,14 +125,14 @@ def make_prompt(concurrency: int, i: int, pad_repeat: int) -> str:
     return base
 
 
-def bench_level(url: str, concurrency: int, max_tokens: int, temperature: float, stream: bool, mtp: int | None, pad_repeat: int):
+def bench_level(url: str, concurrency: int, max_tokens: int, temperature: float, stream: bool, mtp: int | None, pad_repeat: int, api_key: str = ""):
     prompts = [make_prompt(concurrency, i, pad_repeat) for i in range(concurrency)]
 
     t_start = time.perf_counter()
     results = [None] * concurrency
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
         futs = {
-            ex.submit(run_one, url, prompts[i], max_tokens, temperature, 1000 + i, stream, mtp): i
+            ex.submit(run_one, url, prompts[i], max_tokens, temperature, 1000 + i, stream, mtp, api_key): i
             for i in range(concurrency)
         }
         for f in concurrent.futures.as_completed(futs):
@@ -169,6 +173,7 @@ def bench_level(url: str, concurrency: int, max_tokens: int, temperature: float,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000")
+    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--levels", default="1,2,4,8")
     ap.add_argument("--max-tokens", type=int, default=192)
     ap.add_argument("--temp", type=float, default=0.0)
@@ -184,12 +189,12 @@ def main():
     print(f"# health: {json.dumps(health)}", flush=True)
 
     if args.warmup:
-        run_one(args.url, "Say hello in one sentence.", 16, 0.0, 42, True, args.mtp)
+        run_one(args.url, "Say hello in one sentence.", 16, 0.0, 42, True, args.mtp, args.api_key)
 
     levels = [int(x) for x in args.levels.split(",") if x.strip()]
     rows = []
     for c in levels:
-        res = bench_level(args.url, c, args.max_tokens, args.temp, args.stream, args.mtp, args.pad_repeat)
+        res = bench_level(args.url, c, args.max_tokens, args.temp, args.stream, args.mtp, args.pad_repeat, args.api_key)
         rows.append(res)
         print(
             f"C={res['C']} | agg={res['agg_tok_s']:6.2f} tok/s | user={res['avg_user_tok_s']:5.2f} tok/s | "
@@ -201,30 +206,30 @@ def main():
             flush=True,
         )
 
-    if args.check_parity and args.temp == 0.0:
-        # Run each prompt sequentially at C=1 and compare to C=4 (or max C <= 4)
-        ref_c = min(4, max(levels))
-        ref_row = next((r for r in rows if r["C"] == ref_c), None)
-        if ref_row is not None:
-            mismatches = 0
-            for i in range(ref_c):
-                base = make_prompt(ref_c, i, args.pad_repeat)
-                single = run_one(args.url, base, args.max_tokens, 0.0, 1000 + i, args.stream, args.mtp)
-                batched_txt = ref_row["texts"][i]
-                if single["text"] != batched_txt:
-                    # Check prefix match length
-                    common = 0
-                    for a, b in zip(single["text"], batched_txt):
-                        if a != b:
-                            break
-                        common += 1
-                    print(
-                        f"PARITY DIFF slot {i}: common={common}/{min(len(single['text']), len(batched_txt))} chars "
-                        f"(single_len={len(single['text'])}, batch_len={len(batched_txt)})",
-                        flush=True,
-                    )
-                    mismatches += 1
-            print(f"PARITY SUMMARY (C={ref_c} vs C=1): {ref_c - mismatches}/{ref_c} exact text matches", flush=True)
+    if args.check_parity and args.temp == 0.0 and rows:
+        # Run each prompt sequentially at C=1 and compare to the largest tested level <= 4 (or smallest tested)
+        eligible = [r for r in rows if r["C"] <= 4]
+        ref_row = max(eligible, key=lambda r: r["C"]) if eligible else min(rows, key=lambda r: r["C"])
+        ref_c = ref_row["C"]
+        mismatches = 0
+        for i in range(ref_c):
+            base = make_prompt(ref_c, i, args.pad_repeat)
+            single = run_one(args.url, base, args.max_tokens, 0.0, 1000 + i, args.stream, args.mtp, args.api_key)
+            batched_txt = ref_row["texts"][i]
+            if single["text"] != batched_txt:
+                # Check prefix match length
+                common = 0
+                for a, b in zip(single["text"], batched_txt):
+                    if a != b:
+                        break
+                    common += 1
+                print(
+                    f"PARITY DIFF slot {i}: common={common}/{min(len(single['text']), len(batched_txt))} chars "
+                    f"(single_len={len(single['text'])}, batch_len={len(batched_txt)})",
+                    flush=True,
+                )
+                mismatches += 1
+        print(f"PARITY SUMMARY (C={ref_c} vs C=1): {ref_c - mismatches}/{ref_c} exact text matches", flush=True)
 
 
 if __name__ == "__main__":

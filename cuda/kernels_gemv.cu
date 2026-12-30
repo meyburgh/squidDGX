@@ -250,7 +250,7 @@ linear_nvfp4_mma_kernel(
     constexpr int NB = TOTAL_U / U;
     constexpr int CB = K_DIM >> 1;
     constexpr int SB = K_DIM >> 4;
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -358,7 +358,7 @@ linear_nvfp4_mma_multi8_kernel(
     constexpr int NB = TOTAL_U / U;
     constexpr int CB = K_DIM >> 1;
     constexpr int SB = K_DIM >> 4;
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -548,7 +548,7 @@ qkvrg_fused_nvfp4_mma_kernel(
     constexpr int U = 3;                                   // 6 * 3 * 128 = 2304 EXACT!
     constexpr int CB = HIDDEN >> 1;
     constexpr int SB = HIDDEN >> 4;
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     int blk = blockIdx.x;
     const uint8_t* w_data;
@@ -796,7 +796,7 @@ linear_fp8_mma_kernel(
     int N, uint32_t zero) {
     constexpr int TOTAL_U = K_DIM / (128 * SPLITK);
     static_assert(TOTAL_U * 128 * SPLITK == K_DIM);
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -895,7 +895,7 @@ qkvrg_fused_fp8_mma_kernel(
     constexpr int T_K = KV_DIM / 16;                       // 64
     constexpr int SPLITK = 6;
     constexpr int TOTAL_U = 3;                             // 6 * 3 * 128 = 2304 EXACT!
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     int blk = blockIdx.x;
     const uint8_t* w_data;
@@ -1343,6 +1343,10 @@ static void dispatch_linear_h_b(
             static_cast<const uint8_t*>(w.data), w.row_scales, x_h, y, w.rows, w.cols);
         else linear_fp8_h_kernel<B_CONST, false><<<grid, 128, 0, stream>>>(
             static_cast<const uint8_t*>(w.data), w.row_scales, x_h, y, w.rows, w.cols);
+    } else {
+        fprintf(stderr, "dispatch_linear_h_b: unsupported WeightKind %d (rows=%d cols=%d B=%d)\n",
+                static_cast<int>(w.kind), w.rows, w.cols, B_CONST);
+        std::abort();
     }
 }
 
@@ -1378,7 +1382,7 @@ lm_head_stage1_kernel(
     int32_t* __restrict__ blk_max_idx,
     const SampleConfig* __restrict__ sample_cfg,
     int V) {
-    const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp != 0.0f || (sample_cfg->pad & 1u) != 0u);
+    const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp < 0.0f || (sample_cfg->inv_temp > 0.0f && sample_cfg->top_k != 1) || (sample_cfg->pad & 1u) != 0u);
     __shared__ uint16_t s_x16[B_CONST * HIDDEN];
     int tid = threadIdx.x;
     int total_x = B_CONST * HIDDEN;
@@ -1543,12 +1547,12 @@ lm_head_nvfp4_mma_stage1_kernel(
     int32_t* __restrict__ blk_max_idx,
     const SampleConfig* __restrict__ sample_cfg,
     int V, uint32_t zero) {
-    const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp != 0.0f || (sample_cfg->pad & 1u) != 0u);
+    const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp < 0.0f || (sample_cfg->inv_temp > 0.0f && sample_cfg->top_k != 1) || (sample_cfg->pad & 1u) != 0u);
     constexpr int SPLITK = 6;
     constexpr int U = 3; // 6 * 3 * 128 = 2304
     constexpr int CB = HIDDEN >> 1;
     constexpr int SB = HIDDEN >> 4;
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1678,10 +1682,10 @@ lm_head_fp8_mma_stage1_kernel(
     int32_t* __restrict__ blk_max_idx,
     const SampleConfig* __restrict__ sample_cfg,
     int V, uint32_t zero) {
-    const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp != 0.0f || (sample_cfg->pad & 1u) != 0u);
+    const bool write_logits = (out_logits != nullptr) && (sample_cfg == nullptr || sample_cfg->inv_temp < 0.0f || (sample_cfg->inv_temp > 0.0f && sample_cfg->top_k != 1) || (sample_cfg->pad & 1u) != 0u);
     constexpr int SPLITK = 6;
     constexpr int U = 3; // 6 * 3 * 128 = 2304
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1729,14 +1733,21 @@ lm_head_fp8_mma_stage1_kernel(
         bool la = (ra < V), lb = (rb < V);
 
         float d[4] = {0.f, 0.f, 0.f, 0.f};
+        Fp8Chunk32 Ac, Bc;
+        if (la) Ac = load_fp8_chunk32(w_data + (size_t)ra * HIDDEN, c_base);
+        else { Ac.q0 = make_uint4(0, 0, 0, 0); Ac.q1 = make_uint4(0, 0, 0, 0); }
+        if (lb) Bc = load_fp8_chunk32(w_data + (size_t)rb * HIDDEN, c_base);
+        else { Bc.q0 = make_uint4(0, 0, 0, 0); Bc.q1 = make_uint4(0, 0, 0, 0); }
         #pragma unroll
         for (int u = 0; u < U; ++u) {
-            int c = c_base + 4 * u;
-            Fp8Chunk32 Ac, Bc;
-            if (la) Ac = load_fp8_chunk32(w_data + (size_t)ra * HIDDEN, c);
-            else { Ac.q0 = make_uint4(0, 0, 0, 0); Ac.q1 = make_uint4(0, 0, 0, 0); }
-            if (lb) Bc = load_fp8_chunk32(w_data + (size_t)rb * HIDDEN, c);
-            else { Bc.q0 = make_uint4(0, 0, 0, 0); Bc.q1 = make_uint4(0, 0, 0, 0); }
+            Fp8Chunk32 Anxt, Bnxt;
+            if (u + 1 < U) {
+                int c_nxt = c_base + 4 * (u + 1);
+                if (la) Anxt = load_fp8_chunk32(w_data + (size_t)ra * HIDDEN, c_nxt);
+                else { Anxt.q0 = make_uint4(0, 0, 0, 0); Anxt.q1 = make_uint4(0, 0, 0, 0); }
+                if (lb) Bnxt = load_fp8_chunk32(w_data + (size_t)rb * HIDDEN, c_nxt);
+                else { Bnxt.q0 = make_uint4(0, 0, 0, 0); Bnxt.q1 = make_uint4(0, 0, 0, 0); }
+            }
             uint32_t dep = (Ac.q0.x ^ Ac.q1.w ^ Bc.q0.x ^ Bc.q1.w) & zero;
             uint32_t a[16], b[16];
             decode_fp8_chunk32_f16(Ac, a);
@@ -1748,6 +1759,7 @@ lm_head_fp8_mma_stage1_kernel(
                                      xw[u][2 * i] ^ dep, xw[u][2 * i + 1],
                                      d[0], d[1], d[2], d[3]);
             }
+            if (u + 1 < U) { Ac = Anxt; Bc = Bnxt; }
         }
         cs[warp][g][2 * t]     = d[0];
         cs[warp][g][2 * t + 1] = d[1];
@@ -1863,8 +1875,11 @@ __global__ void lm_head_sample_kernel(
     const int32_t* __restrict__ d_draft_is_delta,
     const int32_t* __restrict__ inv_draft_vocab,
     int draft_vocab_size, int V, int B,
-    const BatchTokenMeta* __restrict__ tok_meta) {
+    const BatchTokenMeta* __restrict__ tok_meta,
+    int pos_offset = 0,
+    int total_B = 0) {
     const int b = blockIdx.y;
+    const int eff_total_B = (total_B > 0) ? total_B : B;
     const SampleConfig* sc = (sample_cfg != nullptr && tok_meta) ? &sample_cfg[tok_meta[b].slot_id] : sample_cfg;
     if (!lm_head_samples(sc, out_logits)) return;
     SampleScratch* scratch = lm_head_scratch(blk_max_val, B) + b;
@@ -1872,10 +1887,10 @@ __global__ void lm_head_sample_kernel(
     const SampleCut cut = sample_cut(sc, scratch, s);
     const float max_logit = scratch->max_val, inv_temp = sc->inv_temp;
     const uint64_t seed = sc->seed;
-    const int32_t pos = tok_meta ? tok_meta[b].pos : (d_pos ? (*d_pos + b) : b);
+    const int32_t pos = tok_meta ? tok_meta[b].pos : (d_pos ? (*d_pos + pos_offset + b) : (pos_offset + b));
     const float* logits = out_logits + (size_t)b * V;
 
-    const bool is_draft_row = (d_draft_tokens != nullptr) && (tok_meta ? (d_draft_tokens[b] >= 0) : (b < B - 1));
+    const bool is_draft_row = (d_draft_tokens != nullptr) && (tok_meta ? (d_draft_tokens[b] >= 0) : (pos_offset + b < eff_total_B - 1));
     const int32_t x = is_draft_row ? d_draft_tokens[b] : -1;
     const bool is_delta = is_draft_row && d_draft_is_delta != nullptr && *d_draft_is_delta != 0;
     if (is_draft_row) {
@@ -2027,7 +2042,7 @@ moe_up_tc_kernel(
     constexpr int R = 2 * INTERMEDIATE;
     constexpr int CB = (FMT == 0) ? (K >> 1) : K;
     constexpr int SB = (FMT == 0) ? (K >> 4) : (K >> 5);
-    __shared__ float red[MOE_UP_WARPS][32][4];
+    __shared__ float red[MOE_UP_WARPS][4][32];
     __shared__ float tile_out[MOE_TILE][MOE_MAXM + 1];
 
     const int lane = threadIdx.x & 31;
@@ -2056,7 +2071,7 @@ moe_up_tc_kernel(
     moe_mma_frag<FMT>(f, d);
 
     #pragma unroll
-    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
+    for (int v = 0; v < 4; ++v) red[warp][v][lane] = d[v];
     __syncthreads();
 
     if (threadIdx.x < 32) {
@@ -2064,7 +2079,7 @@ moe_up_tc_kernel(
         #pragma unroll
         for (int ww = 0; ww < MOE_UP_WARPS; ++ww) {
             #pragma unroll
-            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+            for (int v = 0; v < 4; ++v) s[v] += red[ww][v][lane];
         }
         float es = (FMT == 0) ? wfactor[e] : 1.0f;
         tile_out[g][2 * t]         = s[0] * es;
@@ -2108,7 +2123,7 @@ moe_down_tc_kernel(
     constexpr int R = HIDDEN;
     constexpr int CB = (FMT == 0) ? (K >> 1) : K;
     constexpr int SB = (FMT == 0) ? (K >> 4) : (K >> 5);
-    __shared__ float part[2][MOE_DOWN_WARPS][32][4]; // 18.4 KB double-buffered -> 1 sync/round!
+    __shared__ float part[2][MOE_DOWN_WARPS][4][32]; // 18.4 KB double-buffered -> 1 sync/round, bank-conflict-free!
     __shared__ float uw[TOP_K * MOE_MAXM][MOE_MAXM]; // 2.0 KB (replaces 32 KB ybuf!)
     __shared__ int uexp[TOP_K * MOE_MAXM];
     __shared__ unsigned long long umask[TOP_K * MOE_MAXM];
@@ -2187,7 +2202,7 @@ moe_down_tc_kernel(
         float d[4] = {0.f, 0.f, 0.f, 0.f};
         if (u < U) moe_mma_frag<FMT>(cur, d);
         #pragma unroll
-        for (int v = 0; v < 4; ++v) part[buf][warp][lane][v] = d[v];
+        for (int v = 0; v < 4; ++v) part[buf][warp][v][lane] = d[v];
         __syncthreads();
 
         if (warp < MOE_DOWN_PAR && base + warp < U) {
@@ -2195,7 +2210,7 @@ moe_down_tc_kernel(
             #pragma unroll
             for (int j = 0; j < MOE_DOWN_GROUPS; ++j) {
                 #pragma unroll
-                for (int v = 0; v < 4; ++v) s[v] += part[buf][warp * MOE_DOWN_GROUPS + j][lane][v];
+                for (int v = 0; v < 4; ++v) s[v] += part[buf][warp * MOE_DOWN_GROUPS + j][v][lane];
             }
             const int u_idx = base + warp;
             const float w0 = uw[u_idx][2 * t];
@@ -2209,7 +2224,7 @@ moe_down_tc_kernel(
 
     if (warp == 1) {
         #pragma unroll
-        for (int v = 0; v < 4; ++v) part[buf][0][lane][v] = acc[v];
+        for (int v = 0; v < 4; ++v) part[buf][0][v][lane] = acc[v];
     }
     __syncthreads();
     pdl_trigger();
@@ -2218,12 +2233,12 @@ moe_down_tc_kernel(
         const int n0 = 2 * t;
         const int n1 = 2 * t + 1;
         if (n0 < M) {
-            out_down[(size_t)n0 * HIDDEN + tile * MOE_TILE + g]     = acc[0] + part[buf][0][lane][0];
-            out_down[(size_t)n0 * HIDDEN + tile * MOE_TILE + g + 8] = acc[2] + part[buf][0][lane][2];
+            out_down[(size_t)n0 * HIDDEN + tile * MOE_TILE + g]     = acc[0] + part[buf][0][0][lane];
+            out_down[(size_t)n0 * HIDDEN + tile * MOE_TILE + g + 8] = acc[2] + part[buf][0][2][lane];
         }
         if (n1 < M) {
-            out_down[(size_t)n1 * HIDDEN + tile * MOE_TILE + g]     = acc[1] + part[buf][0][lane][1];
-            out_down[(size_t)n1 * HIDDEN + tile * MOE_TILE + g + 8] = acc[3] + part[buf][0][lane][3];
+            out_down[(size_t)n1 * HIDDEN + tile * MOE_TILE + g]     = acc[1] + part[buf][0][1][lane];
+            out_down[(size_t)n1 * HIDDEN + tile * MOE_TILE + g + 8] = acc[3] + part[buf][0][3][lane];
         }
     }
 }
@@ -2304,6 +2319,11 @@ template <int B_CONST>
 static void dispatch_qkvrg_b(
     const LayerWeights& lw, const __half* xq, const __half* xk, const __half* xv,
     float* y_qrgs, float* y_k, float* y_v, cudaStream_t stream) {
+    if (lw.w_k.kind != lw.w_qrgs.kind || lw.w_v.kind != lw.w_qrgs.kind) {
+        fprintf(stderr, "dispatch_qkvrg_b: mismatched WeightKind (qrgs=%d k=%d v=%d)\n",
+                static_cast<int>(lw.w_qrgs.kind), static_cast<int>(lw.w_k.kind), static_cast<int>(lw.w_v.kind));
+        std::abort();
+    }
     if (lw.w_qrgs.kind == WeightKind::FP8) {
         if constexpr (B_CONST == 1) {
             constexpr int N_TOT = (Q_DIM + R_DIM + Q_DIM + NUM_HEADS) + 2 * KV_DIM; // 8600
@@ -2322,24 +2342,28 @@ static void dispatch_qkvrg_b(
                 static_cast<const uint8_t*>(lw.w_v.data), lw.w_v.row_scales,
                 xq, xk, xv, y_qrgs, y_k, y_v, 0u);
         }
-        return;
-    }
-    if constexpr (B_CONST == 1) {
-        constexpr int N_TOT = (Q_DIM + R_DIM + Q_DIM + NUM_HEADS) + 2 * KV_DIM; // 8600
-        int grid = (N_TOT + 7) / 8; // 1075 half-warp blocks!
-        launch_pdl(qkvrg_fused_nvfp4_b1_pdl_kernel, dim3(grid), 128, stream,
-            static_cast<const uint8_t*>(lw.w_qrgs.data), lw.w_qrgs.scales, lw.w_qrgs.global_scale,
-            static_cast<const uint8_t*>(lw.w_k.data), lw.w_k.scales, lw.w_k.global_scale,
-            static_cast<const uint8_t*>(lw.w_v.data), lw.w_v.scales, lw.w_v.global_scale,
-            xq, xk, xv, y_qrgs, y_k, y_v, 0u);
+    } else if (lw.w_qrgs.kind == WeightKind::NVFP4) {
+        if constexpr (B_CONST == 1) {
+            constexpr int N_TOT = (Q_DIM + R_DIM + Q_DIM + NUM_HEADS) + 2 * KV_DIM; // 8600
+            int grid = (N_TOT + 7) / 8; // 1075 half-warp blocks!
+            launch_pdl(qkvrg_fused_nvfp4_b1_pdl_kernel, dim3(grid), 128, stream,
+                static_cast<const uint8_t*>(lw.w_qrgs.data), lw.w_qrgs.scales, lw.w_qrgs.global_scale,
+                static_cast<const uint8_t*>(lw.w_k.data), lw.w_k.scales, lw.w_k.global_scale,
+                static_cast<const uint8_t*>(lw.w_v.data), lw.w_v.scales, lw.w_v.global_scale,
+                xq, xk, xv, y_qrgs, y_k, y_v, 0u);
+        } else {
+            constexpr int N_Q = Q_DIM + R_DIM + Q_DIM + NUM_HEADS; // 6552 -> 410 tiles
+            constexpr int GRID = ((N_Q + 15) / 16) + (KV_DIM / 16) + (KV_DIM / 16); // 538 CTAs
+            launch_pdl(qkvrg_fused_nvfp4_mma_kernel<B_CONST>, dim3(GRID), 192, stream,
+                static_cast<const uint8_t*>(lw.w_qrgs.data), lw.w_qrgs.scales, lw.w_qrgs.global_scale,
+                static_cast<const uint8_t*>(lw.w_k.data), lw.w_k.scales, lw.w_k.global_scale,
+                static_cast<const uint8_t*>(lw.w_v.data), lw.w_v.scales, lw.w_v.global_scale,
+                xq, xk, xv, y_qrgs, y_k, y_v, 0u);
+        }
     } else {
-        constexpr int N_Q = Q_DIM + R_DIM + Q_DIM + NUM_HEADS; // 6552 -> 410 tiles
-        constexpr int GRID = ((N_Q + 15) / 16) + (KV_DIM / 16) + (KV_DIM / 16); // 538 CTAs
-        launch_pdl(qkvrg_fused_nvfp4_mma_kernel<B_CONST>, dim3(GRID), 192, stream,
-            static_cast<const uint8_t*>(lw.w_qrgs.data), lw.w_qrgs.scales, lw.w_qrgs.global_scale,
-            static_cast<const uint8_t*>(lw.w_k.data), lw.w_k.scales, lw.w_k.global_scale,
-            static_cast<const uint8_t*>(lw.w_v.data), lw.w_v.scales, lw.w_v.global_scale,
-            xq, xk, xv, y_qrgs, y_k, y_v, 0u);
+        fprintf(stderr, "dispatch_qkvrg_b: unsupported WeightKind %d (B=%d)\n",
+                static_cast<int>(lw.w_qrgs.kind), B_CONST);
+        std::abort();
     }
 }
 
@@ -2374,7 +2398,7 @@ static void dispatch_lm_head(
     float* s_val, int32_t* s_idx, const SampleConfig* sample_cfg, const int32_t* d_pos,
     const int32_t* d_draft_tokens, const float* d_draft_probs, const float* d_draft_q_sel,
     const int32_t* d_draft_is_delta, const int32_t* inv_draft_vocab, int draft_vocab_size,
-    cudaStream_t stream, const BatchTokenMeta* tok_meta) {
+    cudaStream_t stream, const BatchTokenMeta* tok_meta, int pos_offset = 0, int total_B = B_CONST) {
     if (u.kind == WeightKind::NVFP4) {
         if constexpr (B_CONST >= 2) {
             launch_pdl(lm_head_nvfp4_mma_stage1_kernel<B_CONST>, dim3(LM_HEAD_BLOCKS), 192, stream,
@@ -2404,7 +2428,7 @@ static void dispatch_lm_head(
     lm_head_sample_kernel<<<dim3(SAMPLE_BLOCKS, B_CONST), 256, 0, stream>>>(
         s_val, out_logits, out_toks, sample_cfg, d_pos,
         d_draft_tokens, d_draft_probs, d_draft_q_sel, d_draft_is_delta,
-        inv_draft_vocab, draft_vocab_size, u.rows, B_CONST, tok_meta);
+        inv_draft_vocab, draft_vocab_size, u.rows, B_CONST, tok_meta, pos_offset, total_B);
 }
 
 void launch_lm_head_argmax(
@@ -2427,7 +2451,11 @@ void launch_lm_head_argmax(
                 dispatch_lm_head<1>(unembed, x + (size_t)i * HIDDEN, out_tokens + i,
                     out_logits ? out_logits + (size_t)i * unembed.rows : nullptr,
                     scratch_vals, scratch_idxs, sample_cfg, d_pos,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, stream, nullptr);
+                    d_draft_tokens ? d_draft_tokens + i : nullptr,
+                    d_draft_probs ? d_draft_probs + (size_t)i * draft_vocab_size : nullptr,
+                    d_draft_q_sel ? d_draft_q_sel + i : nullptr,
+                    d_draft_is_delta, inv_draft_vocab, draft_vocab_size, stream,
+                    tok_meta ? tok_meta + i : nullptr, i, B);
             }
             break;
     }

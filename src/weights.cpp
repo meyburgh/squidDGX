@@ -14,30 +14,128 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace squid {
 
 namespace {
 
-inline uint16_t bf16_amax_bits_aligned(const uint8_t* src_bf16, size_t bytes, uint16_t cur_max) {
+inline uint16_t bf16_amax_bits_simd(const uint8_t* src_bf16, size_t bytes, uint16_t cur_max) {
     const size_t n = bytes / 2;
-    const auto* p = reinterpret_cast<const uint16_t*>(src_bf16);
+    size_t i = 0;
     uint16_t m = cur_max;
-    for (size_t i = 0; i < n; ++i) {
-        const uint16_t a = static_cast<uint16_t>(p[i] & 0x7FFFu);
+#if defined(__aarch64__)
+    if (n >= 16) {
+        uint16x8_t vmax0 = vdupq_n_u16(m);
+        uint16x8_t vmax1 = vdupq_n_u16(m);
+        const uint16x8_t vmask = vdupq_n_u16(0x7FFFu);
+        const uint16x8_t vinf = vdupq_n_u16(0x7F80u);
+        for (; i + 16 <= n; i += 16) {
+            const uint16x8_t v0 = vreinterpretq_u16_u8(vld1q_u8(src_bf16 + i * 2));
+            const uint16x8_t v1 = vreinterpretq_u16_u8(vld1q_u8(src_bf16 + i * 2 + 16));
+            const uint16x8_t a0 = vandq_u16(v0, vmask);
+            const uint16x8_t a1 = vandq_u16(v1, vmask);
+            const uint16x8_t ok0 = vcleq_u16(a0, vinf);
+            const uint16x8_t ok1 = vcleq_u16(a1, vinf);
+            vmax0 = vmaxq_u16(vmax0, vandq_u16(a0, ok0));
+            vmax1 = vmaxq_u16(vmax1, vandq_u16(a1, ok1));
+        }
+        m = vmaxvq_u16(vmaxq_u16(vmax0, vmax1));
+    }
+#elif defined(__AVX2__)
+    if (n >= 32) {
+        __m256i vmax0 = _mm256_set1_epi16(static_cast<short>(m));
+        __m256i vmax1 = _mm256_set1_epi16(static_cast<short>(m));
+        const __m256i vmask = _mm256_set1_epi16(0x7FFF);
+        const __m256i vinf = _mm256_set1_epi16(0x7F80);
+        for (; i + 32 <= n; i += 32) {
+            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_bf16 + i * 2));
+            const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_bf16 + i * 2 + 32));
+            const __m256i a0 = _mm256_and_si256(v0, vmask);
+            const __m256i a1 = _mm256_and_si256(v1, vmask);
+            const __m256i nan0 = _mm256_cmpgt_epi16(a0, vinf);
+            const __m256i nan1 = _mm256_cmpgt_epi16(a1, vinf);
+            vmax0 = _mm256_max_epu16(vmax0, _mm256_andnot_si256(nan0, a0));
+            vmax1 = _mm256_max_epu16(vmax1, _mm256_andnot_si256(nan1, a1));
+        }
+        const __m256i vmax = _mm256_max_epu16(vmax0, vmax1);
+        __m128i m128 = _mm_max_epu16(_mm256_castsi256_si128(vmax), _mm256_extracti128_si256(vmax, 1));
+        m128 = _mm_max_epu16(m128, _mm_srli_si128(m128, 8));
+        m128 = _mm_max_epu16(m128, _mm_srli_si128(m128, 4));
+        m128 = _mm_max_epu16(m128, _mm_srli_si128(m128, 2));
+        m = static_cast<uint16_t>(_mm_extract_epi16(m128, 0));
+    }
+#endif
+    for (; i < n; ++i) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, src_bf16 + i * 2, 2);
+        const uint16_t a = static_cast<uint16_t>(bits & 0x7FFFu);
         if (a <= 0x7F80u && a > m) m = a;
     }
     return m;
 }
 
-inline uint16_t bf16_amax_bits_unaligned(const uint8_t* src_bf16, size_t bytes) {
-    const size_t n = bytes / 2;
+inline uint16_t bf16_amax_bits_unaligned(const uint8_t* src_bf16, size_t bytes, bool drop_pages = false) {
+    if (bytes < 16ULL * 1024 * 1024) {
+        return bf16_amax_bits_simd(src_bf16, bytes, 0);
+    }
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint32_t nthreads = std::min<uint32_t>(8u, std::max<uint32_t>(1u, hw));
+    if (nthreads <= 1) {
+        return bf16_amax_bits_simd(src_bf16, bytes, 0);
+    }
+
+    uint16_t partials[8]{};
+    std::thread threads[8];
+    const size_t total_elems = bytes / 2;
+    const size_t elems_per_thread = (total_elems + nthreads - 1) / nthreads;
+
+    auto scan_range = [src_bf16, drop_pages](size_t byte_start, size_t byte_end, uint16_t* out_max) {
+        constexpr size_t kSubChunk = 4ULL * 1024 * 1024;
+        static const uintptr_t kPage = []() -> uintptr_t {
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            return (ps > 0) ? static_cast<uintptr_t>(ps) : 4096u;
+        }();
+        uint16_t m = 0;
+        for (size_t off = byte_start; off < byte_end; ) {
+            const size_t n = std::min(kSubChunk, byte_end - off);
+            m = bf16_amax_bits_simd(src_bf16 + off, n, m);
+            if (drop_pages && n >= 2 * 1024 * 1024) {
+                const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(src_bf16) + off;
+                const uintptr_t s_addr = (cur_addr + kPage - 1) & ~(kPage - 1);
+                const uintptr_t e_addr = (cur_addr + n) & ~(kPage - 1);
+                if (e_addr > s_addr) {
+                    (void)::madvise(reinterpret_cast<void*>(s_addr), static_cast<size_t>(e_addr - s_addr), MADV_DONTNEED);
+                }
+            }
+            off += n;
+        }
+        *out_max = m;
+    };
+
+    uint32_t spawned = 0;
+    for (uint32_t t = 0; t < nthreads; ++t) {
+        const size_t e0 = std::min(total_elems, static_cast<size_t>(t) * elems_per_thread);
+        const size_t e1 = std::min(total_elems, e0 + elems_per_thread);
+        if (e0 >= e1) break;
+        const size_t b0 = e0 * 2;
+        const size_t b1 = e1 * 2;
+        if (t + 1 == nthreads || e1 == total_elems) {
+            scan_range(b0, b1, &partials[t]);
+        } else {
+            threads[spawned++] = std::thread(scan_range, b0, b1, &partials[t]);
+        }
+    }
+    for (uint32_t i = 0; i < spawned; ++i) threads[i].join();
     uint16_t m = 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint16_t bits = 0;
-        std::memcpy(&bits, src_bf16 + i * 2, 2);
-        const uint16_t a = static_cast<uint16_t>(bits & 0x7FFFu);
-        if (a <= 0x7F80u && a > m) m = a;
+    for (uint32_t t = 0; t < nthreads; ++t) {
+        if (partials[t] > m) m = partials[t];
     }
     return m;
 }
@@ -88,14 +186,25 @@ struct PinnedUploader {
                 CUDA_CHECK(cudaEventSynchronize(events[s]));
                 in_flight[s] = false;
             }
-            std::memcpy(bufs[s], src_host + off, n);
             if (accum_bf16_amax_bits) {
-                *accum_bf16_amax_bits = bf16_amax_bits_aligned(bufs[s], n, *accum_bf16_amax_bits);
+                constexpr size_t kTileBytes = 64 * 1024;
+                uint16_t m = *accum_bf16_amax_bits;
+                for (size_t t = 0; t < n; t += kTileBytes) {
+                    const size_t tn = std::min(kTileBytes, n - t);
+                    std::memcpy(bufs[s] + t, src_host + off + t, tn);
+                    m = bf16_amax_bits_simd(bufs[s] + t, tn, m);
+                }
+                *accum_bf16_amax_bits = m;
+            } else {
+                std::memcpy(bufs[s], src_host + off, n);
             }
             if (drop_sf && n >= 2 * 1024 * 1024) {
                 // Release private process PTEs to keep RSS low WITHOUT evicting OS page cache!
                 const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(src_host) + off;
-                constexpr uintptr_t kPage = 4096;
+                static const uintptr_t kPage = []() -> uintptr_t {
+                    const long ps = ::sysconf(_SC_PAGESIZE);
+                    return (ps > 0) ? static_cast<uintptr_t>(ps) : 4096u;
+                }();
                 const uintptr_t s_addr = (cur_addr + kPage - 1) & ~(kPage - 1);
                 const uintptr_t e_addr = (cur_addr + n) & ~(kPage - 1);
                 if (e_addr > s_addr) {
@@ -111,12 +220,23 @@ struct PinnedUploader {
     }
 };
 
+const char* dtype_name(TensorDtype dt) {
+    switch (dt) {
+        case TensorDtype::BF16:    return "BF16";
+        case TensorDtype::F32:     return "F32";
+        case TensorDtype::U8:      return "U8";
+        case TensorDtype::F8_E4M3: return "F8_E4M3";
+        case TensorDtype::F16:     return "F16";
+        default:                   return "Other";
+    }
+}
+
 // F16 tensors have the byte length of BF16 ones, so a size check alone would load them as garbage.
 const TensorInfo* lookup_typed(const SafetensorsFile& sf, std::string_view name, TensorDtype want = TensorDtype::Other) {
     const TensorInfo* info = sf.lookup(name);
     if (info->dtype == TensorDtype::F16 || (want != TensorDtype::Other && info->dtype != want)) {
-        fprintf(stderr, "[weights] tensor %.*s has an unsupported dtype (expected %s)\n", static_cast<int>(name.size()), name.data(),
-                want == TensorDtype::F32 ? "F32" : "BF16");
+        fprintf(stderr, "[weights] tensor %.*s has an unsupported dtype %s (expected %s)\n",
+                static_cast<int>(name.size()), name.data(), dtype_name(info->dtype), dtype_name(want));
         SQUID_ASSERT(!"unsupported tensor dtype");
     }
     return info;
@@ -135,16 +255,22 @@ size_t stage_layer_raw(PinnedUploader& up, const SafetensorsFile& sf, uint32_t l
     char name_buf[128];
     int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.%s", layer_idx, suffix);
     SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
-    upload_raw(up, sf, std::string_view(name_buf, static_cast<size_t>(n)), dst_dev, expected_bytes, accum_bf16_amax_bits);
+    upload_raw(up, sf, std::string_view(name_buf, static_cast<size_t>(n)), dst_dev, expected_bytes,
+               accum_bf16_amax_bits, TensorDtype::BF16);
     return static_cast<size_t>(expected_bytes);
 }
 
 void read_f32_or_bf16(const SafetensorsFile& sf, std::string_view name, float* dst, size_t count) {
     const TensorInfo* info = lookup_typed(sf, name);
+    if (info->dtype != TensorDtype::F32 && info->dtype != TensorDtype::BF16) {
+        fprintf(stderr, "[ablation] tensor %.*s has unsupported dtype %s (expected F32 or BF16)\n",
+                static_cast<int>(name.size()), name.data(), dtype_name(info->dtype));
+        std::abort();
+    }
     const uint8_t* raw = sf.data_ptr(info);
-    if (info->byte_length == count * 4) {
+    if (info->dtype == TensorDtype::F32 && info->byte_length == count * 4) {
         std::memcpy(dst, raw, count * 4);
-    } else if (info->byte_length == count * 2) {
+    } else if (info->dtype == TensorDtype::BF16 && info->byte_length == count * 2) {
         for (size_t i = 0; i < count; ++i) {
             uint16_t b16 = 0;
             std::memcpy(&b16, raw + i * 2, 2);
@@ -154,8 +280,8 @@ void read_f32_or_bf16(const SafetensorsFile& sf, std::string_view name, float* d
             dst[i] = val;
         }
     } else {
-        fprintf(stderr, "[ablation] Unexpected byte_length for %.*s: got %llu, expected %zu or %zu\n",
-                static_cast<int>(name.size()), name.data(),
+        fprintf(stderr, "[ablation] Unexpected dtype/byte_length for %.*s: dtype=%s got %llu, expected %zu (F32) or %zu (BF16)\n",
+                static_cast<int>(name.size()), name.data(), dtype_name(info->dtype),
                 static_cast<unsigned long long>(info->byte_length), count * 4, count * 2);
         std::abort();
     }
@@ -501,7 +627,7 @@ LinearWeight pack_linear_chunked(
             lw.data = dst_w;
             lw.scales = dst_s;
             // Compute amax on CPU to eliminate Pass 1 H2D upload, MADV_DONTNEED re-faults, and sync D2H stall.
-            const float h_amax = bf16_bits_to_f32(bf16_amax_bits_unaligned(src_host_bf16, src_bytes));
+            const float h_amax = bf16_bits_to_f32(bf16_amax_bits_unaligned(src_host_bf16, src_bytes, drop_sf != nullptr));
             const float gscale = std::max(h_amax / (448.0f * 6.0f), 1e-12f);
             lw.global_scale = gscale;
             for (uint32_t r0 = 0; r0 < rows; ) {
@@ -550,18 +676,18 @@ ExpertBank load_expert_bank(
 
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.data, w_bytes);
+        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.data, w_bytes, nullptr, TensorDtype::U8);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.scales, s_bytes);
+        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.scales, s_bytes, nullptr, TensorDtype::F8_E4M3);
 
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_amax", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* ainfo = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* ainfo = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)), TensorDtype::F32);
         const uint8_t* amax_raw = sf.data_ptr(ainfo);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_outer_scale_denominator", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* dinfo = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* dinfo = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)), TensorDtype::F32);
         const uint8_t* denom_raw = sf.data_ptr(dinfo);
         SQUID_ASSERT(ainfo->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * 4);
         SQUID_ASSERT(dinfo->byte_length >= 4);
@@ -586,10 +712,10 @@ ExpertBank load_expert_bank(
         eb.scales = arena.alloc_many<uint8_t>(s_bytes);
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.data, w_bytes);
+        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.data, w_bytes, nullptr, TensorDtype::F8_E4M3);
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.scales, s_bytes);
+        upload_raw(up, sf, std::string_view(nbuf, static_cast<size_t>(n)), eb.scales, s_bytes, nullptr, TensorDtype::U8);
     } else {
         eb.is_nvfp4 = true;
         const size_t per_exp_mx_w = static_cast<size_t>(rows) * cols;
@@ -599,13 +725,13 @@ ExpertBank load_expert_bank(
 
         int n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* w_info = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* w_info = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)), TensorDtype::F8_E4M3);
         SQUID_ASSERT(w_info->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * per_exp_mx_w);
         const uint8_t* w_ptr = sf.data_ptr(w_info);
 
         n = std::snprintf(nbuf, sizeof(nbuf), "model.llm.layers.%u.mlp.experts.%s_weight_scale", layer_idx, wname);
         SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(nbuf));
-        const TensorInfo* s_info = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)));
+        const TensorInfo* s_info = lookup_typed(sf, std::string_view(nbuf, static_cast<size_t>(n)), TensorDtype::U8);
         SQUID_ASSERT(s_info->byte_length == static_cast<uint64_t>(NUM_EXPERTS) * per_exp_mx_s);
         const uint8_t* s_ptr = sf.data_ptr(s_info);
 
@@ -644,7 +770,6 @@ bool LoadedModel::load(
     QuantMode quant_mode,
     bool load_mtp,
     std::string_view ablation_path) {
-    SQUID_ASSERT(!model_directory.empty());
     SQUID_ASSERT(arena.base_ptr == nullptr);
 
     const uint64_t start_ns = clock_monotonic_ns();
@@ -653,8 +778,13 @@ bool LoadedModel::load(
     mw.mode = quant_mode;
 
     char path_buf[1024];
+    constexpr std::string_view kMainSuffix = "/model-00001-of-00001.safetensors";
+    if (model_directory.empty() || model_directory.size() + kMainSuffix.size() + 1 >= sizeof(path_buf)) {
+        fprintf(stderr, "[weights] Model directory path is empty or too long (%zu bytes)\n", model_directory.size());
+        return false;
+    }
     SafetensorsFile sf_main{};
-    if (!sf_main.open_file(format_path_z(path_buf, sizeof(path_buf), model_directory, "/model-00001-of-00001.safetensors"))) {
+    if (!sf_main.open_file(format_path_z(path_buf, sizeof(path_buf), model_directory, kMainSuffix))) {
         fprintf(stderr, "[weights] Failed to open %.*s/model-00001-of-00001.safetensors\n",
                 static_cast<int>(model_directory.size()), model_directory.data());
         return false;
@@ -667,7 +797,12 @@ bool LoadedModel::load(
     bool has_ablation = false;
     bool has_ablation_detectors = false;
     if (!ablation_path.empty()) {
-        SQUID_ASSERT(ablation_path.size() < sizeof(path_buf));
+        if (ablation_path.size() >= sizeof(path_buf)) {
+            fprintf(stderr, "[weights] Ablation path is too long (%zu bytes)\n", ablation_path.size());
+            if (has_mtp) sf_mtp.close_file();
+            sf_main.close_file();
+            return false;
+        }
         std::memcpy(path_buf, ablation_path.data(), ablation_path.size());
         path_buf[ablation_path.size()] = '\0';
         if (!sf_abl.open_file(path_buf)) {
@@ -703,7 +838,14 @@ bool LoadedModel::load(
         has_pruned_draft_vocab, draft_vocab_count, has_ablation, has_ablation_detectors);
     constexpr uint64_t kStageBytes = 96ULL * 1024 * 1024;
     const uint64_t fold_temp_bytes = has_mtp ? (static_cast<uint64_t>(draft_vocab_count) * MTP_MARKOV_RANK * 2 + 2ULL * 1024 * 1024) : 0;
-    if (!check_device_memory(0, total_vram_bytes + kStageBytes + fold_temp_bytes)) {
+    uint64_t transient_host_bytes = 0;
+    if (device_is_integrated()) {
+        transient_host_bytes += 2ULL * PinnedUploader::kChunkBytes;
+        if (has_mtp && has_pruned_draft_vocab) {
+            transient_host_bytes += static_cast<uint64_t>(draft_vocab_count) * HIDDEN * 2;
+        }
+    }
+    if (!check_device_memory(0, total_vram_bytes + kStageBytes + fold_temp_bytes + transient_host_bytes)) {
         if (draft_vocab_host) free_host(draft_vocab_host);
         if (has_ablation) sf_abl.close_file();
         if (has_mtp) sf_mtp.close_file();
@@ -836,19 +978,19 @@ bool LoadedModel::load(
                     uint16_t amax_bits = 0;
                     int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.down_weight", l, kStems[s]);
                     SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
-                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(GATE_RANK) * 2 * HIDDEN * 2, &amax_bits);
+                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(GATE_RANK) * 2 * HIDDEN * 2, &amax_bits, TensorDtype::BF16);
                     lw.ctrl[s].down_nvfp4 = pack_linear(arena, d_stage, GATE_RANK, 2 * HIDDEN, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
 
                     amax_bits = 0;
                     n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.forget_weight", l, kStems[s]);
                     SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
-                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2, &amax_bits);
+                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2, &amax_bits, TensorDtype::BF16);
                     lw.ctrl[s].forget_nvfp4 = pack_linear(arena, d_stage, HIDDEN, GATE_RANK, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
 
                     amax_bits = 0;
                     n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.gain_weight", l, kStems[s]);
                     SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
-                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2, &amax_bits);
+                    upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), d_stage, static_cast<uint64_t>(HIDDEN) * GATE_RANK * 2, &amax_bits, TensorDtype::BF16);
                     lw.ctrl[s].gain_nvfp4 = pack_linear(arena, d_stage, HIDDEN, GATE_RANK, WeightKind::NVFP4, d_amax, bf16_bits_to_f32(amax_bits));
                 } else {
                     int n = std::snprintf(name_buf, sizeof(name_buf), "model.llm.layers.%u.controllers.%s.down_weight", l, kStems[s]);
@@ -919,7 +1061,7 @@ bool LoadedModel::load(
 
         {
             const uint64_t rnn_bytes = static_cast<uint64_t>(3 * MTP_MARKOV_RANK) * (2 * MTP_MARKOV_RANK + 2 * HIDDEN) * 2;
-            upload_raw(up, sf_mtp, "markov_head.rnn_proj.weight", d_stage, rnn_bytes);
+            upload_raw(up, sf_mtp, "markov_head.rnn_proj.weight", d_stage, rnn_bytes, nullptr, TensorDtype::BF16);
             mw.dspark.rnn_w_sp = static_cast<__nv_bfloat16*>(arena.alloc_raw(768ULL * 512 * 2));
             mw.dspark.rnn_w_h = static_cast<__nv_bfloat16*>(arena.alloc_raw(768ULL * HIDDEN * 2));
             mw.dspark.rnn_w_f = static_cast<__nv_bfloat16*>(arena.alloc_raw(768ULL * HIDDEN * 2));
@@ -938,11 +1080,13 @@ bool LoadedModel::load(
             void* d_ho_w = nullptr;
             CUDA_CHECK(cudaMalloc(&d_ho_w, hw_bytes + hb_bytes));
             void* d_ho_b = static_cast<uint8_t*>(d_ho_w) + hw_bytes;
-            upload_raw(up, sf_mtp, "markov_head.hidden_out.weight", d_ho_w, hw_bytes);
-            upload_raw(up, sf_mtp, "markov_head.hidden_out.bias", d_ho_b, hb_bytes);
+            upload_raw(up, sf_mtp, "markov_head.hidden_out.weight", d_ho_w, hw_bytes, nullptr, TensorDtype::BF16);
+            upload_raw(up, sf_mtp, "markov_head.hidden_out.bias", d_ho_b, hb_bytes, nullptr, TensorDtype::BF16);
 
             uint8_t* h_sub = nullptr;
             const uint8_t* fold_src_host = h_unembed;
+
+            const bool fuse_pruned_draft_with_dspark_fold = has_pruned_draft_vocab && (mtp_kind == WeightKind::NVFP4);
 
             if (has_pruned_draft_vocab) {
                 mw.dspark.draft_vocab_size = static_cast<int>(draft_vocab_count);
@@ -967,9 +1111,11 @@ bool LoadedModel::load(
                     const size_t src_off = static_cast<size_t>(draft_vocab_host[idx]) * row_bytes;
                     std::memcpy(h_sub + static_cast<size_t>(idx) * row_bytes, h_unembed + src_off, row_bytes);
                 }
-                mw.dspark.unembed_draft = pack_linear_chunked(
-                    arena, up, h_sub, static_cast<size_t>(draft_vocab_count) * row_bytes,
-                    draft_vocab_count, HIDDEN, mtp_kind, d_stage, d_amax, nullptr);
+                if (!fuse_pruned_draft_with_dspark_fold) {
+                    mw.dspark.unembed_draft = pack_linear_chunked(
+                        arena, up, h_sub, static_cast<size_t>(draft_vocab_count) * row_bytes,
+                        draft_vocab_count, HIDDEN, mtp_kind, d_stage, d_amax, nullptr);
+                }
                 fold_src_host = h_sub;
             } else {
                 mw.dspark.draft_vocab_size = VOCAB_UNPADDED;
@@ -985,27 +1131,31 @@ bool LoadedModel::load(
             auto* fold_out_u8 = static_cast<uint8_t*>(d_fold_bf16);
 
             constexpr uint32_t kFoldChunkRows = 16384;
-            if (fuse_unembed_with_dspark_fold) {
+            if (fuse_unembed_with_dspark_fold || fuse_pruned_draft_with_dspark_fold) {
                 // Fused unembed NVFP4 quantization + DSpark fold (single H2D upload pass via CPU amax!)
-                auto* dst_w = arena.alloc_many<uint8_t>(static_cast<uint64_t>(VOCAB_UNPADDED) * (HIDDEN / 2));
-                auto* dst_s = arena.alloc_many<uint8_t>(static_cast<uint64_t>(VOCAB_UNPADDED) * (HIDDEN / 16));
-                mw.unembed.kind = WeightKind::NVFP4;
-                mw.unembed.rows = VOCAB_UNPADDED;
-                mw.unembed.cols = HIDDEN;
-                mw.unembed.data = dst_w;
-                mw.unembed.scales = dst_s;
-                mw.unembed.row_scales = nullptr;
+                auto* dst_w = arena.alloc_many<uint8_t>(static_cast<uint64_t>(draft_vocab_count) * (HIDDEN / 2));
+                auto* dst_s = arena.alloc_many<uint8_t>(static_cast<uint64_t>(draft_vocab_count) * (HIDDEN / 16));
+                LinearWeight packed{};
+                packed.kind = WeightKind::NVFP4;
+                packed.rows = static_cast<int>(draft_vocab_count);
+                packed.cols = HIDDEN;
+                packed.data = dst_w;
+                packed.scales = dst_s;
+                packed.row_scales = nullptr;
 
                 const float h_amax = bf16_bits_to_f32(
-                    bf16_amax_bits_unaligned(fold_src_host, static_cast<size_t>(draft_vocab_count) * row_bytes));
+                    bf16_amax_bits_unaligned(fold_src_host, static_cast<size_t>(draft_vocab_count) * row_bytes,
+                                             fuse_unembed_with_dspark_fold));
                 const float gscale = std::max(h_amax / (448.0f * 6.0f), 1e-12f);
-                mw.unembed.global_scale = gscale;
-                mw.dspark.unembed_draft = mw.unembed;
+                packed.global_scale = gscale;
+                if (fuse_unembed_with_dspark_fold) mw.unembed = packed;
+                mw.dspark.unembed_draft = packed;
 
+                const SafetensorsFile* drop_sf = fuse_unembed_with_dspark_fold ? &sf_main : nullptr;
                 for (uint32_t r0 = 0; r0 < draft_vocab_count; ) {
                     const uint32_t rc = std::min(kFoldChunkRows, draft_vocab_count - r0);
                     up.upload(d_stage, fold_src_host + static_cast<size_t>(r0) * row_bytes,
-                              static_cast<size_t>(rc) * row_bytes, &sf_main);
+                              static_cast<size_t>(rc) * row_bytes, drop_sf);
                     launch_pack_bf16_to_nvfp4_with_scale(
                         d_stage,
                         dst_w + static_cast<size_t>(r0) * (HIDDEN / 2),
@@ -1032,7 +1182,7 @@ bool LoadedModel::load(
                 }
             }
             mw.dspark.fold_w = pack_linear(arena, d_fold_bf16, draft_vocab_count, MTP_MARKOV_RANK, mtp_kind, d_amax);
-            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
             CUDA_CHECK(cudaFree(d_fold_bf16));
             CUDA_CHECK(cudaFree(d_ho_w));
             if (h_sub) free_host(h_sub);
@@ -1053,7 +1203,7 @@ bool LoadedModel::load(
             auto stage_mtp = [&](const char* fmt, void* dst, uint64_t bytes, uint16_t* amax_bits = nullptr) {
                 int len = std::snprintf(name_buf, sizeof(name_buf), fmt, ml);
                 SQUID_ASSERT(len > 0 && static_cast<size_t>(len) < sizeof(name_buf));
-                upload_raw(up, sf_mtp, std::string_view(name_buf, static_cast<size_t>(len)), dst, bytes, amax_bits);
+                upload_raw(up, sf_mtp, std::string_view(name_buf, static_cast<size_t>(len)), dst, bytes, amax_bits, TensorDtype::BF16);
             };
 
             dl.input_norm = upload_mtp("layers.%d.input_layernorm.weight", HIDDEN);
@@ -1129,7 +1279,7 @@ bool LoadedModel::load(
         auto upload_vis_raw = [&](int vl, const char* suffix, void* dst, uint64_t bytes) {
             int n = std::snprintf(name_buf, sizeof(name_buf), "model.visual.backbone.layers.%d.%s", vl, suffix);
             SQUID_ASSERT(n > 0 && static_cast<size_t>(n) < sizeof(name_buf));
-            upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), dst, bytes);
+            upload_raw(up, sf_main, std::string_view(name_buf, static_cast<size_t>(n)), dst, bytes, nullptr, TensorDtype::BF16);
         };
 
         for (int vl = 0; vl < VIS_LAYERS; ++vl) {

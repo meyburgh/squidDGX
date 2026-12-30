@@ -102,13 +102,21 @@ bool pwrite_buffered_exact(int fd, const uint8_t* src, size_t len, uint64_t offs
     return true;
 }
 
+bool fsync_fd(int fd) {
+    int rc = 0;
+    do {
+        rc = ::fsync(fd);
+    } while (rc != 0 && errno == EINTR);
+    return rc == 0;
+}
+
 bool fsync_directory(const char* dir) {
     if (!dir || !*dir) return false;
     const int dfd = ::open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return false;
-    const int rc = ::fsync(dfd);
+    const bool ok = fsync_fd(dfd);
     ::close(dfd);
-    return rc == 0;
+    return ok;
 }
 
 bool ensure_directory(const char* dir) {
@@ -473,7 +481,11 @@ bool DirectIoFile::sync_logical_size() {
 bool DirectIoFile::fdatasync() {
     if (fd_ < 0) return false;
     if (!sync_logical_size()) return false;
-    return ::fdatasync(fd_) == 0;
+    int rc = 0;
+    do {
+        rc = ::fdatasync(fd_);
+    } while (rc != 0 && errno == EINTR);
+    return rc == 0;
 }
 
 void DirectIoFile::drop_cache() const {
@@ -546,7 +558,9 @@ DirectIoRing::DirectIoRing(DirectIoRing&& other) noexcept
       total_writes_(other.total_writes_),
       fixed_ops_(other.fixed_ops_),
       enter_calls_(other.enter_calls_),
-      test_short_write_cap_(other.test_short_write_cap_) {
+      test_short_write_cap_(other.test_short_write_cap_),
+      test_enter_err_(other.test_enter_err_),
+      test_enter_err_count_(other.test_enter_err_count_) {
     for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
         fixed_slab_[i] = other.fixed_slab_[i];
         slot_completed_[i] = other.slot_completed_[i];
@@ -565,6 +579,8 @@ DirectIoRing::DirectIoRing(DirectIoRing&& other) noexcept
     other.sq_head_ = other.sq_tail_ = other.sq_ring_mask_ = other.sq_array_ = nullptr;
     other.cq_head_ = other.cq_tail_ = other.cq_ring_mask_ = nullptr;
     other.inflight_ = 0;
+    other.test_enter_err_ = 0;
+    other.test_enter_err_count_ = 0;
 }
 
 DirectIoRing& DirectIoRing::operator=(DirectIoRing&& other) noexcept {
@@ -596,6 +612,8 @@ DirectIoRing& DirectIoRing::operator=(DirectIoRing&& other) noexcept {
         fixed_ops_ = other.fixed_ops_;
         enter_calls_ = other.enter_calls_;
         test_short_write_cap_ = other.test_short_write_cap_;
+        test_enter_err_ = other.test_enter_err_;
+        test_enter_err_count_ = other.test_enter_err_count_;
         for (uint32_t i = 0; i < kDirectIoFixedSlots; ++i) {
             fixed_slab_[i] = other.fixed_slab_[i];
             slot_completed_[i] = other.slot_completed_[i];
@@ -614,6 +632,8 @@ DirectIoRing& DirectIoRing::operator=(DirectIoRing&& other) noexcept {
         other.sq_head_ = other.sq_tail_ = other.sq_ring_mask_ = other.sq_array_ = nullptr;
         other.cq_head_ = other.cq_tail_ = other.cq_ring_mask_ = nullptr;
         other.inflight_ = 0;
+        other.test_enter_err_ = 0;
+        other.test_enter_err_count_ = 0;
     }
     return *this;
 }
@@ -922,7 +942,7 @@ bool DirectIoRing::begin_read(DirectIoFile& file, uint32_t slot, uint64_t offset
         out_op->active = true;
         return true;
     }
-    if (offset + len > file.logical_size()) return false;
+    if (offset > file.logical_size() || len > file.logical_size() - offset) return false;
 
     uint64_t req_off = offset;
     uint32_t lead = 0;
@@ -1025,7 +1045,7 @@ bool DirectIoRing::finish_read(DirectIoFile& file, DirectIoAsyncRead& op, void* 
 bool DirectIoRing::pread_exact(DirectIoFile& file, void* dst, size_t len, uint64_t offset) {
     if (!initialized_ || !file.is_open()) return false;
     if (len == 0) return true;
-    if (!dst || offset + len > file.logical_size()) return false;
+    if (!dst || offset > file.logical_size() || len > file.logical_size() - offset) return false;
 
     auto* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
@@ -1053,8 +1073,7 @@ bool DirectIoRing::pread_exact(DirectIoFile& file, void* dst, size_t len, uint64
             const uint32_t cn = next_chunk(offset + done, len - done);
             if (!begin_read(file, static_cast<uint32_t>(nxt), offset + done, cn, &ops[nxt])) {
                 // Drain in-flight cur before returning error
-                std::vector<uint8_t> discard(ops[cur].len);
-                (void)finish_read(file, ops[cur], discard.data());
+                (void)finish_read(file, ops[cur], fixed_slab_[ops[cur].slot]);
                 return false;
             }
             dsts[nxt] = out + done;
@@ -1062,8 +1081,7 @@ bool DirectIoRing::pread_exact(DirectIoFile& file, void* dst, size_t len, uint64
         }
         if (!finish_read(file, ops[cur], dsts[cur])) {
             if (ops[nxt].active) {
-                std::vector<uint8_t> discard(ops[nxt].len);
-                (void)finish_read(file, ops[nxt], discard.data());
+                (void)finish_read(file, ops[nxt], fixed_slab_[ops[nxt].slot]);
             }
             return false;
         }
@@ -1438,17 +1456,17 @@ namespace {
 
 constexpr char kSessionMagic[8] = {'S', 'Q', 'D', 'S', 'E', 'S', 'S', '1'};
 
-void format_session_manifest_path(const char* dir, uint32_t slot, char* manifest_path, size_t manifest_cap) {
-    std::snprintf(manifest_path, manifest_cap, "%s/session_%u.manifest", dir, slot);
+bool format_session_manifest_path(const char* dir, uint32_t slot, char* manifest_path, size_t manifest_cap) {
+    const int n = std::snprintf(manifest_path, manifest_cap, "%s/session_%u.manifest", dir, slot);
+    return n > 0 && static_cast<size_t>(n) < manifest_cap;
 }
 
-void format_session_data_path(const char* dir, uint32_t slot, uint64_t generation, char* data_path, size_t data_cap) {
-    if (generation == 0) {
-        std::snprintf(data_path, data_cap, "%s/session_%u.data", dir, slot);
-    } else {
-        std::snprintf(data_path, data_cap, "%s/session_%u_%llu.data",
-                      dir, slot, static_cast<unsigned long long>(generation));
-    }
+bool format_session_data_path(const char* dir, uint32_t slot, uint64_t generation, char* data_path, size_t data_cap) {
+    const int n = (generation == 0)
+        ? std::snprintf(data_path, data_cap, "%s/session_%u.data", dir, slot)
+        : std::snprintf(data_path, data_cap, "%s/session_%u_%llu.data",
+                        dir, slot, static_cast<unsigned long long>(generation));
+    return n > 0 && static_cast<size_t>(n) < data_cap;
 }
 
 bool read_existing_manifest_generation(const char* manifest_path, uint64_t* out_gen) {
@@ -1591,19 +1609,23 @@ bool save_session_atomic(
 
     char manifest_path[1024], new_data_path[1024];
     char tmp_data[1088], tmp_manifest[1088];
-    format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));
+    if (!format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path))) return false;
 
     uint64_t prev_gen = 0;
     const bool has_prev = read_existing_manifest_generation(manifest_path, &prev_gen);
     const uint64_t new_gen = std::max<uint64_t>(has_prev ? (prev_gen + 1ULL) : 1ULL,
                                                 meta_in.data_generation > prev_gen ? meta_in.data_generation : 1ULL);
-    format_session_data_path(session_dir, slot, new_gen, new_data_path, sizeof(new_data_path));
+    if (!format_session_data_path(session_dir, slot, new_gen, new_data_path, sizeof(new_data_path))) return false;
 
     const unsigned long pid = static_cast<unsigned long>(::getpid());
-    std::snprintf(tmp_data, sizeof(tmp_data), "%s/.session_%u_%llu.data.tmp.%lu",
-                  session_dir, slot, static_cast<unsigned long long>(new_gen), pid);
-    std::snprintf(tmp_manifest, sizeof(tmp_manifest), "%s/.session_%u_%llu.manifest.tmp.%lu",
-                  session_dir, slot, static_cast<unsigned long long>(new_gen), pid);
+    const int td_n = std::snprintf(tmp_data, sizeof(tmp_data), "%s/.session_%u_%llu.data.tmp.%lu",
+                                   session_dir, slot, static_cast<unsigned long long>(new_gen), pid);
+    const int tm_n = std::snprintf(tmp_manifest, sizeof(tmp_manifest), "%s/.session_%u_%llu.manifest.tmp.%lu",
+                                   session_dir, slot, static_cast<unsigned long long>(new_gen), pid);
+    if (td_n <= 0 || static_cast<size_t>(td_n) >= sizeof(tmp_data) ||
+        tm_n <= 0 || static_cast<size_t>(tm_n) >= sizeof(tmp_manifest)) {
+        return false;
+    }
 
     // 1. Write data payload (global_kv + valid checkpoints) to a generation-tagged temp file via
     //    DirectIoFile + DirectIoRing, hashing chunks inline during pwrite_exact (single DRAM pass).
@@ -1669,7 +1691,7 @@ bool save_session_atomic(
     const bool m_ok =
         pwrite_buffered_exact(mfd, reinterpret_cast<const uint8_t*>(&m), sizeof(m), 0, false) &&
         pwrite_buffered_exact(mfd, reinterpret_cast<const uint8_t*>(tokens), tok_bytes, sizeof(m), false) &&
-        (::fsync(mfd) == 0);
+        fsync_fd(mfd);
     if (!m_ok) {
         (void)::unlink(tmp_manifest);
         (void)::unlink(tmp_data);
@@ -1677,10 +1699,16 @@ bool save_session_atomic(
     }
 
     // 4. Move new data file into its generation-tagged name (never overwrites live data file),
+    //    fsync the directory so the data entry is durable before the manifest points to it,
     //    then atomically rename tmp_manifest -> manifest_path as the sole commit point.
     if (::rename(tmp_data, new_data_path) != 0) {
         (void)::unlink(tmp_manifest);
         (void)::unlink(tmp_data);
+        return false;
+    }
+    if (!fsync_directory(session_dir)) {
+        (void)::unlink(tmp_manifest);
+        (void)::unlink(new_data_path);
         return false;
     }
     if (::rename(tmp_manifest, manifest_path) != 0) {
@@ -1695,8 +1723,9 @@ bool save_session_atomic(
     // 5. Unlink superseded data file now that the new manifest is durably committed.
     if (has_prev && prev_gen != new_gen) {
         char old_data_path[1024];
-        format_session_data_path(session_dir, slot, prev_gen, old_data_path, sizeof(old_data_path));
-        (void)::unlink(old_data_path);
+        if (format_session_data_path(session_dir, slot, prev_gen, old_data_path, sizeof(old_data_path))) {
+            (void)::unlink(old_data_path);
+        }
     }
     if (out_data_path) *out_data_path = new_data_path;
     return true;
@@ -1723,7 +1752,9 @@ bool load_and_verify_session(
     sweep_session_dir_once(session_dir);
 
     char manifest_path[1024];
-    format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));
+    if (!format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path))) {
+        return fail("manifest path too long");
+    }
 
     const int mfd = ::open(manifest_path, O_RDONLY | O_CLOEXEC);
     if (mfd < 0) return fail("manifest not found");
@@ -1854,7 +1885,9 @@ bool load_and_verify_session(
 
     // Open and verify generation-tagged data file SHA-256
     char data_path[1024];
-    format_session_data_path(session_dir, slot, m.data_generation, data_path, sizeof(data_path));
+    if (!format_session_data_path(session_dir, slot, m.data_generation, data_path, sizeof(data_path))) {
+        return fail("data path too long");
+    }
     DirectIoFile df;
     if (!df.open(data_path, true, false, true, 0600)) {
         return fail("data file missing or unreadable");
@@ -1879,7 +1912,7 @@ bool load_and_verify_session(
 bool remove_session_files(const char* session_dir, uint32_t slot) {
     if (!session_dir || !*session_dir) return false;
     char manifest_path[1024];
-    format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path));
+    if (!format_session_manifest_path(session_dir, slot, manifest_path, sizeof(manifest_path))) return false;
 
     uint64_t gen = 0;
     const bool has_gen = read_existing_manifest_generation(manifest_path, &gen);
@@ -1888,16 +1921,22 @@ bool remove_session_files(const char* session_dir, uint32_t slot) {
 
     if (has_gen) {
         char data_path[1024];
-        format_session_data_path(session_dir, slot, gen, data_path, sizeof(data_path));
-        const int r2 = ::unlink(data_path);
-        ok = ok && (r2 == 0 || errno == ENOENT);
+        if (!format_session_data_path(session_dir, slot, gen, data_path, sizeof(data_path))) {
+            ok = false;
+        } else {
+            const int r2 = ::unlink(data_path);
+            ok = ok && (r2 == 0 || errno == ENOENT);
+        }
     }
 
     // Also unlink any legacy or orphan generation-tagged data files for this slot
     char legacy_data[1024];
-    format_session_data_path(session_dir, slot, 0, legacy_data, sizeof(legacy_data));
-    const int r_leg = ::unlink(legacy_data);
-    ok = ok && (r_leg == 0 || errno == ENOENT);
+    if (!format_session_data_path(session_dir, slot, 0, legacy_data, sizeof(legacy_data))) {
+        ok = false;
+    } else {
+        const int r_leg = ::unlink(legacy_data);
+        ok = ok && (r_leg == 0 || errno == ENOENT);
+    }
 
     char prefix[64];
     const int plen = std::snprintf(prefix, sizeof(prefix), "session_%u_", slot);

@@ -251,6 +251,80 @@ def test_fairness_and_buffer_race(base_url: str, api_key: str, model: str) -> No
     )
 
 
+def test_replay_boundary_lookup(base_url: str, api_key: str, model: str) -> None:
+    """Lookup-and-arithmetic boundary regression test (modeled on vLLM PR #77604).
+
+    Places a target ID:value pair near the 1024-token SWA / checkpoint boundary and checks
+    exact arithmetic accuracy across:
+      1. Initial request (cache miss)
+      2. First prefix-cache hit (different addend, same lookup table prefix)
+      3. Repeated prefix-cache hit
+      4. Post-reset request (different system header to bust prefix cache)
+    """
+    print(f"[test] 3. Replay / checkpoint boundary lookup-and-arithmetic ({model})")
+    rows = []
+    target_id = 9700
+    target_val = 503
+    # ~10 tokens per row -> 220 rows ~ 2,200 tokens; row 102 straddles ~1024-token boundary.
+    for i in range(220):
+        rid = target_id if i == 102 else (1000 + i * 37)
+        val = target_val if i == 102 else (100 + (i * 19) % 800)
+        rows.append(f"{rid}: {val}")
+    table_text = "\n".join(rows)
+
+    def ask(sys_hdr: str, addend: int) -> tuple[dict, str]:
+        r, _ = post_chat(
+            base_url,
+            api_key,
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": f"{sys_hdr}\n\n{table_text}"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Look up the integer value for ID {target_id} in the table above, "
+                            f"add {addend} to it, and reply with ONLY the resulting integer."
+                        ),
+                    },
+                ],
+                "temperature": 0.0,
+                "max_tokens": 16,
+                "enable_thinking": False,
+            },
+        )
+        return r, (r["choices"][0]["message"].get("content") or "").strip()
+
+    hdr_a = "You are a precise calculator. Return only the integer answer."
+    hdr_b = "You are an exact lookup calculator. Return only the final integer."
+
+    r1, ans1 = ask(hdr_a, 82)
+    p1 = r1["usage"]["prompt_tokens"]
+    exp1 = str(target_val + 82)
+    print(f"       initial:    prompt={p1} cached={r1['usage']['prompt_tokens_details']['cached_tokens']} ans={ans1!r} (expected {exp1!r})")
+    assert p1 >= 2000, f"Expected prompt >= 2000 tokens to span boundary, got {p1}"
+    assert exp1 in ans1, f"Initial lookup failed: expected {exp1!r}, got {ans1!r}"
+
+    r2, ans2 = ask(hdr_a, 41)
+    c2 = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
+    exp2 = str(target_val + 41)
+    print(f"       hit1:       prompt={r2['usage']['prompt_tokens']} cached={c2} ans={ans2!r} (expected {exp2!r})")
+    assert c2 >= 1024, f"Expected prefix-cache hit >= 1024 tokens on hit1, got {c2}"
+    assert exp2 in ans2, f"First prefix-cache hit failed (boundary corruption?): expected {exp2!r}, got {ans2!r}"
+
+    r3, ans3 = ask(hdr_a, 41)
+    c3 = r3["usage"]["prompt_tokens_details"]["cached_tokens"]
+    print(f"       hit2:       prompt={r3['usage']['prompt_tokens']} cached={c3} ans={ans3!r} (expected {exp2!r})")
+    assert c3 >= 1024, f"Expected prefix-cache hit >= 1024 tokens on hit2, got {c3}"
+    assert exp2 in ans3, f"Repeated prefix-cache hit failed: expected {exp2!r}, got {ans3!r}"
+
+    r4, ans4 = ask(hdr_b, 41)
+    c4 = r4["usage"]["prompt_tokens_details"]["cached_tokens"]
+    print(f"       post-reset: prompt={r4['usage']['prompt_tokens']} cached={c4} ans={ans4!r} (expected {exp2!r})")
+    assert c4 == 0, f"Expected cache miss (0 cached tokens) after header change, got {c4}"
+    assert exp2 in ans4, f"Post-reset lookup failed: expected {exp2!r}, got {ans4!r}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8001")
@@ -269,7 +343,8 @@ def main() -> int:
     if args.lora:
         test_prefix_isolation(args.url, api_key, args.lora, "CANARY-LORA-8426")
     test_fairness_and_buffer_race(args.url, api_key, args.model)
-    print("[test] ALL LIVE ISOLATION, BUFFER, AND FAIRNESS TESTS PASSED!")
+    test_replay_boundary_lookup(args.url, api_key, args.model)
+    print("[test] ALL LIVE ISOLATION, BUFFER, FAIRNESS, AND BOUNDARY TESTS PASSED!")
     return 0
 
 

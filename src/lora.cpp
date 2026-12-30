@@ -101,8 +101,9 @@ bool parse_int_list(std::string_view v, std::vector<long long>* out) {
         if (p < v.size() && v[p] == ']') return true;
         char* end = nullptr;
         const std::string num(v.substr(p, std::min<size_t>(32, v.size() - p)));
+        errno = 0;
         const long long x = std::strtoll(num.c_str(), &end, 10);
-        if (end == num.c_str()) return false;
+        if (errno == ERANGE || end == num.c_str()) return false;
         out->push_back(x);
         p += static_cast<size_t>(end - num.c_str());
         skip_ws(v, p);
@@ -191,6 +192,13 @@ struct RawTensor {
 } // namespace
 
 bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string* err) {
+    out->rank = 0;
+    out->alpha = 0.0f;
+    out->scale = 0.0f;
+    out->file.clear();
+    out->converted.clear();
+    out->pairs.clear();
+
     const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) {
         *err = "cannot open adapter directory " + dir;
@@ -218,15 +226,30 @@ bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string
     if (!is_empty_json(val("modules_to_save"))) { *err = "modules_to_save is not supported"; return false; }
     if (!is_empty_json(val("target_parameters"))) { *err = "target_parameters (expert LoRA) is not supported"; return false; }
     if (val("fan_in_fan_out") == "true") { *err = "fan_in_fan_out adapters are not supported"; return false; }
-    const int rank = std::atoi(std::string(val("r")).c_str());
-    const float alpha = static_cast<float>(std::atof(std::string(val("lora_alpha")).c_str()));
-    if (rank <= 0 || !(alpha > 0.0f)) { *err = "adapter_config.json needs positive r and lora_alpha"; return false; }
+    const std::string r_str(val("r"));
+    char* r_end = nullptr;
+    errno = 0;
+    const long rank_l = std::strtol(r_str.c_str(), &r_end, 10);
+    if (r_str.empty() || errno != 0 || r_end != r_str.c_str() + r_str.size() || rank_l < 1 || rank_l > 64) {
+        *err = "adapter_config.json needs integer r in 1..64";
+        return false;
+    }
+    const int rank = static_cast<int>(rank_l);
+
+    const std::string a_str(val("lora_alpha"));
+    char* a_end = nullptr;
+    errno = 0;
+    const float alpha = std::strtof(a_str.c_str(), &a_end);
+    if (a_str.empty() || errno != 0 || a_end != a_str.c_str() + a_str.size() || !std::isfinite(alpha) || !(alpha > 0.0f)) {
+        *err = "adapter_config.json needs finite positive lora_alpha";
+        return false;
+    }
     const bool rslora = (val("use_rslora") == "true");
     out->rank = rank;
     out->alpha = alpha;
     out->scale = rslora ? alpha / std::sqrt(static_cast<float>(rank)) : alpha / static_cast<float>(rank);
 
-    if (!read_file_at(dir_fd, "adapter_model.safetensors", &out->file, size_t(4) << 30)) {
+    if (!read_file_at(dir_fd, "adapter_model.safetensors", &out->file, size_t(512) << 20)) {
         *err = "cannot read " + dir + "/adapter_model.safetensors";
         return false;
     }
@@ -267,14 +290,13 @@ bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string
         const uint64_t bytes = elems * elem_bytes;
         const uint64_t off0 = static_cast<uint64_t>(offs[0]);
         const uint64_t off1 = static_cast<uint64_t>(offs[1]);
-        if (off1 - off0 != bytes || off1 > static_cast<uint64_t>(f.size() - data_base) ||
-            ((data_base + static_cast<size_t>(off0)) & 1u)) {
+        if (off1 - off0 != bytes || off1 > static_cast<uint64_t>(f.size() - data_base)) {
             *err = name + ": data out of range"; return false;
         }
+        const uint8_t* src = f.data() + data_base + static_cast<size_t>(off0);
         if (is_f32) {
             // Round-to-nearest-even F32 -> BF16 (preserving NaNs without wrapping 0x7fffffff -> -0.0).
             std::vector<uint16_t> bf(static_cast<size_t>(elems));
-            const uint8_t* src = f.data() + data_base + static_cast<size_t>(off0);
             for (uint64_t i = 0; i < elems; ++i) {
                 uint32_t u;
                 std::memcpy(&u, src + 4 * i, 4);
@@ -287,8 +309,13 @@ bool lora_read_adapter(const std::string& dir, LoraAdapterData* out, std::string
             }
             out->converted.push_back(std::move(bf));
             rt.data = out->converted.back().data();
+        } else if ((reinterpret_cast<uintptr_t>(src) & 1u) != 0u) {
+            std::vector<uint16_t> bf(static_cast<size_t>(elems));
+            std::memcpy(bf.data(), src, static_cast<size_t>(bytes));
+            out->converted.push_back(std::move(bf));
+            rt.data = out->converted.back().data();
         } else {
-            rt.data = reinterpret_cast<const uint16_t*>(f.data() + data_base + static_cast<size_t>(off0));
+            rt.data = reinterpret_cast<const uint16_t*>(src);
         }
         std::string key = name;
         bool is_a = false;

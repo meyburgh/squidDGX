@@ -8,7 +8,8 @@ namespace {
 // Mix 4 target taps [4, B, HIDDEN] using fuse_alpha[m, 0..3], RMSNorm + dflare_norm -> out_mix[m, b, HIDDEN]
 // m = 0,1,2 -> draft layers 0..2 (writes __half when out_mix_h != nullptr for fast linear_h TC!);
 // m = 3 -> markov f stored into f_ring[(pos+b) & 15]
-__global__ void dspark_mix_kernel(
+// Zero-SMEM float4 vectorized: Grid = dim3(B, 4), Block = 576 (HIDDEN / 4).
+__global__ void __launch_bounds__(576) dspark_mix_kernel(
     const float* __restrict__ taps,       // [4, B, HIDDEN]
     int B,
     const float* __restrict__ fuse_alpha, // [4, 4]
@@ -22,53 +23,62 @@ __global__ void dspark_mix_kernel(
     const int32_t* __restrict__ d_pos,
     const BatchTokenMeta* __restrict__ tok_meta,
     int max_dspark_slots) {
-    int b = blockIdx.x;
-    int m = blockIdx.y; // 0..3
-    int tid = threadIdx.x;
+    const int b = blockIdx.x;
+    const int m = blockIdx.y; // 0..3
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int c4 = tid << 2;
+
     const float a0 = fuse_alpha[m * 4 + 0];
     const float a1 = fuse_alpha[m * 4 + 1];
     const float a2 = fuse_alpha[m * 4 + 2];
     const float a3 = fuse_alpha[m * 4 + 3];
 
-    const float* t0 = taps + ((size_t)0 * B + b) * HIDDEN;
-    const float* t1 = taps + ((size_t)1 * B + b) * HIDDEN;
-    const float* t2 = taps + ((size_t)2 * B + b) * HIDDEN;
-    const float* t3 = taps + ((size_t)3 * B + b) * HIDDEN;
+    const float4 v0 = *reinterpret_cast<const float4*>(taps + ((size_t)0 * B + b) * HIDDEN + c4);
+    const float4 v1 = *reinterpret_cast<const float4*>(taps + ((size_t)1 * B + b) * HIDDEN + c4);
+    const float4 v2 = *reinterpret_cast<const float4*>(taps + ((size_t)2 * B + b) * HIDDEN + c4);
+    const float4 v3 = *reinterpret_cast<const float4*>(taps + ((size_t)3 * B + b) * HIDDEN + c4);
 
-    __shared__ float buf[HIDDEN];
-    float sum_sq = 0.0f;
-    for (int d = tid; d < HIDDEN; d += 256) {
-        float v = a0 * t0[d] + a1 * t1[d] + a2 * t2[d] + a3 * t3[d];
-        buf[d] = v;
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    sum_sq = warp_sum(sum_sq);
-    __shared__ float sm[8];
-    if ((tid & 31) == 0) sm[tid >> 5] = sum_sq;
+    const float4 v = make_float4(
+        a0 * v0.x + a1 * v1.x + a2 * v2.x + a3 * v3.x,
+        a0 * v0.y + a1 * v1.y + a2 * v2.y + a3 * v3.y,
+        a0 * v0.z + a1 * v1.z + a2 * v2.z + a3 * v3.z,
+        a0 * v0.w + a1 * v1.w + a2 * v2.w + a3 * v3.w);
+
+    const float sq = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+    __shared__ float sm[18];
+    if (lane == 0) sm[warp] = sq;
     __syncthreads();
     __shared__ float inv_rms;
-    if (tid == 0) {
-        float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += sm[i];
-        inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+    if (warp == 0) {
+        const float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
+        if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
     }
     __syncthreads();
 
     const __nv_bfloat16* nw = (m == 0) ? n0 : (m == 1 ? n1 : (m == 2 ? n2 : n3));
-    float s = inv_rms;
+    const uint2 nw4 = *reinterpret_cast<const uint2*>(nw + c4);
+    const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
+    const float2 nf0 = __bfloat1622float2(nb[0]);
+    const float2 nf1 = __bfloat1622float2(nb[1]);
+    const float ir = inv_rms;
+    const float4 o = make_float4(v.x * ir * nf0.x, v.y * ir * nf0.y, v.z * ir * nf1.x, v.w * ir * nf1.y);
+
     if (m == 3) {
-        int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
-        int pos = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
+        const int slot_id = tok_meta ? tok_meta[b].slot_id : 0;
+        const int pos = tok_meta ? tok_meta[b].pos : ((*d_pos) + b);
         if (slot_id >= 0 && slot_id < max_dspark_slots) {
-            float* dst = f_ring + ((size_t)slot_id * SCONV_RING_SLOTS + (size_t)(pos & 15)) * HIDDEN;
-            for (int d = tid; d < HIDDEN; d += 256) dst[d] = buf[d] * s * __bfloat162float(nw[d]);
+            float* dst = f_ring + ((size_t)slot_id * SCONV_RING_SLOTS + (size_t)(pos & 15)) * HIDDEN + c4;
+            *reinterpret_cast<float4*>(dst) = o;
         }
     } else if (out_mix_h != nullptr) {
-        __half* dst_h = out_mix_h + ((size_t)m * B + b) * HIDDEN;
-        for (int d = tid; d < HIDDEN; d += 256) dst_h[d] = __float2half(buf[d] * s * __bfloat162float(nw[d]));
+        __half* dst_h = out_mix_h + ((size_t)m * B + b) * HIDDEN + c4;
+        *reinterpret_cast<__half2*>(dst_h)     = __floats2half2_rn(o.x, o.y);
+        *reinterpret_cast<__half2*>(dst_h + 2) = __floats2half2_rn(o.z, o.w);
     } else {
-        float* dst = out_mix + ((size_t)m * B + b) * HIDDEN;
-        for (int d = tid; d < HIDDEN; d += 256) dst[d] = buf[d] * s * __bfloat162float(nw[d]);
+        float* dst = out_mix + ((size_t)m * B + b) * HIDDEN + c4;
+        *reinterpret_cast<float4*>(dst) = o;
     }
 }
 
@@ -145,42 +155,48 @@ __global__ void dspark_store_ctx_kv_kernel(
 }
 
 // Initialize DSpark 8-row block: row 0 = embed_norm(anchor), rows 1..7 = mask_embed
-__global__ void dspark_init_block_kernel(
+// Vectorized: Grid = MTP_BLOCK_SIZE, Block = 576 (HIDDEN / 4).
+__global__ void __launch_bounds__(576) dspark_init_block_kernel(
     const __nv_bfloat16* __restrict__ embed,
     const __nv_bfloat16* __restrict__ embed_norm,
     const __nv_bfloat16* __restrict__ mask_embed,
     const int32_t* __restrict__ d_anchor,
     float* __restrict__ block_x) { // [8, HIDDEN]
-    int r = blockIdx.x; // 0..7
-    int tid = threadIdx.x; // 256
-    float* dst = block_x + (size_t)r * HIDDEN;
+    const int r = blockIdx.x; // 0..7
+    const int tid = threadIdx.x; // 0..575
+    const int c4 = tid << 2;
+    float* dst = block_x + (size_t)r * HIDDEN + c4;
     if (r == 0) {
-        int tok = *d_anchor;
-        const __nv_bfloat16* row = embed + (size_t)tok * HIDDEN;
-        float sum_sq = 0.0f;
-        for (int d = tid; d < HIDDEN; d += 256) {
-            float v = __bfloat162float(row[d]);
-            sum_sq = fmaf(v, v, sum_sq);
-        }
-        sum_sq = warp_sum(sum_sq);
-        __shared__ float sm[8];
-        if ((tid & 31) == 0) sm[tid >> 5] = sum_sq;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int tok = *d_anchor;
+        const uint2 raw = *reinterpret_cast<const uint2*>(embed + (size_t)tok * HIDDEN + c4);
+        const __nv_bfloat162* rb = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(rb[0]);
+        const float2 f1 = __bfloat1622float2(rb[1]);
+        const float sq = warp_sum(fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, f1.y * f1.y))));
+        __shared__ float sm[18];
+        if (lane == 0) sm[warp] = sq;
         __syncthreads();
         __shared__ float inv_rms;
-        if (tid == 0) {
-            float tot = 0.0f;
-            for (int i = 0; i < 8; ++i) tot += sm[i];
-            inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+        if (warp == 0) {
+            const float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
+            if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
         }
         __syncthreads();
-        float s = inv_rms;
-        for (int d = tid; d < HIDDEN; d += 256) {
-            dst[d] = __bfloat162float(row[d]) * s * __bfloat162float(embed_norm[d]);
-        }
+        const float s = inv_rms;
+        const uint2 nw = *reinterpret_cast<const uint2*>(embed_norm + c4);
+        const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw);
+        const float2 n0 = __bfloat1622float2(nb[0]);
+        const float2 n1 = __bfloat1622float2(nb[1]);
+        *reinterpret_cast<float4*>(dst) = make_float4(
+            f0.x * s * n0.x, f0.y * s * n0.y, f1.x * s * n1.x, f1.y * s * n1.y);
     } else {
-        for (int d = tid; d < HIDDEN; d += 256) {
-            dst[d] = __bfloat162float(mask_embed[d]);
-        }
+        const uint2 mw = *reinterpret_cast<const uint2*>(mask_embed + c4);
+        const __nv_bfloat162* mb = reinterpret_cast<const __nv_bfloat162*>(&mw);
+        const float2 m0 = __bfloat1622float2(mb[0]);
+        const float2 m1 = __bfloat1622float2(mb[1]);
+        *reinterpret_cast<float4*>(dst) = make_float4(m0.x, m0.y, m1.x, m1.y);
     }
 }
 
@@ -231,35 +247,40 @@ __global__ void dspark_block_qk_rope_kernel(
     }
 }
 
-// Fast RMSNorm producing __half directly for DSpark's NVFP4 linear_h layers!
-__global__ void dspark_rmsnorm_h_kernel(
+// Fast vectorized RMSNorm producing __half directly for DSpark's NVFP4 linear_h layers!
+// Block = 576 (HIDDEN / 4, float4 loads, single-pass register reuse).
+__global__ void __launch_bounds__(576) dspark_rmsnorm_h_kernel(
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     float* __restrict__ out_f,
     __half* __restrict__ out_h) {
-    int r = blockIdx.x;
-    int tid = threadIdx.x;
-    const float* xb = x + (size_t)r * HIDDEN;
-    float sq = 0.0f;
-    for (int d = tid; d < HIDDEN; d += 256) { float v = xb[d]; sq = fmaf(v, v, sq); }
-    sq = warp_sum(sq);
-    __shared__ float sm[8];
-    if ((tid & 31) == 0) sm[tid >> 5] = sq;
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int c4 = tid << 2;
+    const float4 v = *reinterpret_cast<const float4*>(x + (size_t)r * HIDDEN + c4);
+    const float sq = warp_sum(fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w))));
+    __shared__ float sm[18];
+    if (lane == 0) sm[warp] = sq;
     __syncthreads();
     __shared__ float inv_rms;
-    if (tid == 0) {
-        float tot = 0;
-        for (int i = 0; i < 8; ++i) tot += sm[i];
-        inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+    if (warp == 0) {
+        const float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
+        if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
     }
     __syncthreads();
-    float ir = inv_rms;
-    float* of = out_f ? (out_f + (size_t)r * HIDDEN) : nullptr;
-    __half* oh = out_h + (size_t)r * HIDDEN;
-    for (int d = tid; d < HIDDEN; d += 256) {
-        float v = xb[d] * ir * __bfloat162float(w[d]);
-        oh[d] = __float2half(v);
-        if (of) of[d] = v;
+    const float ir = inv_rms;
+    const uint2 ww = *reinterpret_cast<const uint2*>(w + c4);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&ww);
+    const float2 w0 = __bfloat1622float2(wb[0]);
+    const float2 w1 = __bfloat1622float2(wb[1]);
+    const float4 o = make_float4(v.x * ir * w0.x, v.y * ir * w0.y, v.z * ir * w1.x, v.w * ir * w1.y);
+    __half* oh = out_h + (size_t)r * HIDDEN + c4;
+    *reinterpret_cast<__half2*>(oh)     = __floats2half2_rn(o.x, o.y);
+    *reinterpret_cast<__half2*>(oh + 2) = __floats2half2_rn(o.z, o.w);
+    if (out_f) {
+        *reinterpret_cast<float4*>(out_f + (size_t)r * HIDDEN + c4) = o;
     }
 }
 
@@ -346,7 +367,7 @@ dspark_block_attn_kernel(
     float dot = fmaf(qv.x, bkv.x, fmaf(qv.y, bkv.y, fmaf(qv.z, bkv.z, qv.w * bkv.w)));
     float m_val = warp_sum(dot) * INV_SQRT_HEAD_DIM;
 
-    __shared__ float sm_m[8], sm_acc[8][HEAD_DIM];
+    __shared__ float sm_m[8], sm_acc[8][HEAD_DIM + 4];
     if (lane == 0) sm_m[warp] = m_val;
     sm_acc[warp][d_off + 0] = bvv.x;
     sm_acc[warp][d_off + 1] = bvv.y;
@@ -390,25 +411,35 @@ dspark_block_attn_kernel(
 }
 
 // Standard SwiGLU for DSpark MLP writing __half directly for w_down linear_h!
-__global__ void dspark_swiglu_kernel(const float* __restrict__ gu, float* __restrict__ out, __half* __restrict__ out_h, int B) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = B * MTP_INTERMEDIATE;
-    if (idx >= total) return;
-    int b = idx / MTP_INTERMEDIATE;
-    int j = idx % MTP_INTERMEDIATE;
-    float g = gu[(size_t)b * (2 * MTP_INTERMEDIATE) + j];
-    float u = gu[(size_t)b * (2 * MTP_INTERMEDIATE) + MTP_INTERMEDIATE + j];
-    float v = (g * fast_sigmoid(g)) * u;
-    if (out) out[idx] = v;
-    if (out_h) out_h[idx] = __float2half(v);
+// Vectorized 2D grid: Grid = dim3((MTP_INTERMEDIATE / 4 + 255) / 256, B), Block = 256 (no div/mod).
+__global__ void dspark_swiglu_kernel(const float* __restrict__ gu, float* __restrict__ out, __half* __restrict__ out_h) {
+    const int j4 = (blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    if (j4 >= MTP_INTERMEDIATE) return;
+    const int b = blockIdx.y;
+    const float4 g = *reinterpret_cast<const float4*>(gu + (size_t)b * (2 * MTP_INTERMEDIATE) + j4);
+    const float4 u = *reinterpret_cast<const float4*>(gu + (size_t)b * (2 * MTP_INTERMEDIATE) + MTP_INTERMEDIATE + j4);
+    const float4 v = make_float4(
+        (g.x * fast_sigmoid(g.x)) * u.x,
+        (g.y * fast_sigmoid(g.y)) * u.y,
+        (g.z * fast_sigmoid(g.z)) * u.z,
+        (g.w * fast_sigmoid(g.w)) * u.w);
+    const size_t off = (size_t)b * MTP_INTERMEDIATE + j4;
+    if (out) *reinterpret_cast<float4*>(out + off) = v;
+    if (out_h) {
+        __half* dst_h = out_h + off;
+        *reinterpret_cast<__half2*>(dst_h)     = __floats2half2_rn(v.x, v.y);
+        *reinterpret_cast<__half2*>(dst_h + 2) = __floats2half2_rn(v.z, v.w);
+    }
 }
 
 // Coalesced 24-block Markov RNN projection:
 // raw[768] = rnn_bias + c_h[i] + c_f + rnn_w_sp @ [state; w1[prev_tok]]
 // Grid: 24 blocks, Block: 128 threads (4 warps/block -> 8 rows/warp = 768 rows, 100% coalesced uint4!)
-// Adaptive verification picks {1, 2, 3, 4, 5, 8} target positions using cumulative acceptance
-// probability P_cum = prod conf[i]. Stop scoring later Markov steps as soon as P_cum drops
-// below the next branch's break-even cutoff (saving up to 6 Markov passes on uncertain tokens!).
+// Adaptive verification picks {1, 2, 3, 4, 5, 8} target positions in adaptive_select_width_kernel
+// using per-step confidence thresholds (conf[0] >= 0.85 * threshold for width 2, then
+// conf[0..k] >= threshold for widths 3, 4, 5, 8). Gate step s >= 1 on every prior step
+// 0..min(s-1, 4) meeting confidence[i] >= threshold (skipping up to 6 Markov passes when an
+// earlier draft falls below threshold).
 __device__ __forceinline__ bool need_markov_step(
     const float* confidence, float threshold, int step) {
     if (!confidence || step == 0) return true;
@@ -550,7 +581,7 @@ dspark_base_logits_nvfp4_mma_kernel(
     constexpr int U = 3;
     constexpr int CB = HIDDEN >> 1;
     constexpr int SB = HIDDEN >> 4;
-    __shared__ float cs[SPLITK][16][8];
+    __shared__ float cs[SPLITK][16][9];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -682,7 +713,8 @@ markov_fold_argmax_stage1_kernel(
     const SampleConfig* __restrict__ sample_cfg,
     int V, const float* confidence, float threshold, int step) {
     if (!need_markov_step(confidence, threshold, step)) return;
-    const bool write_logits = (out_step_probs != nullptr) && (sample_cfg != nullptr && sample_cfg->inv_temp > 0.0f);
+    const bool need_conf = (confidence != nullptr);
+    const bool write_logits = (out_step_probs != nullptr) && (sample_cfg != nullptr && sample_cfg->inv_temp > 0.0f && sample_cfg->top_k != 1);
     __shared__ __half s_lh[256];
     __shared__ float s_lf[256];
     int tid = threadIdx.x;
@@ -744,35 +776,47 @@ markov_fold_argmax_stage1_kernel(
                 : static_cast<const float*>(base_logits)[row];
             float total = bl + (fold_b ? fold_b[row] : 0.0f) + acc;
             if (total > bv) { bv = total; bi = row; }
-            float cap = fast_tanh(total * (1.0f / FINAL_SOFTCAP)) * FINAL_SOFTCAP;
-            if (write_logits) out_step_probs[row] = cap;
-            if (cap > cm) {
-                csum = (csum > 0.0f) ? (csum * __expf(cm - cap) + 1.0f) : 1.0f;
-                cm = cap;
-            } else {
-                csum += __expf(cap - cm);
+            if (need_conf || write_logits) {
+                float cap = fast_tanh(total * (1.0f / FINAL_SOFTCAP)) * FINAL_SOFTCAP;
+                if (write_logits) out_step_probs[row] = cap;
+                if (need_conf) {
+                    if (cap > cm) {
+                        csum = (csum > 0.0f) ? (csum * __expf(cm - cap) + 1.0f) : 1.0f;
+                        cm = cap;
+                    } else {
+                        csum += __expf(cap - cm);
+                    }
+                }
             }
         }
     }
 
     __shared__ float sv[RPB], scm[RPB], scs[RPB];
     __shared__ int32_t si[RPB];
-    if (lane == 0) { sv[r_in_blk] = bv; si[r_in_blk] = bi; scm[r_in_blk] = cm; scs[r_in_blk] = csum; }
+    if (lane == 0) {
+        sv[r_in_blk] = bv; si[r_in_blk] = bi;
+        if (need_conf) { scm[r_in_blk] = cm; scs[r_in_blk] = csum; }
+    }
     __syncthreads();
     if (tid == 0) {
-        bv = sv[0]; bi = si[0]; cm = scm[0]; csum = scs[0];
+        bv = sv[0]; bi = si[0];
         for (int w = 1; w < RPB; ++w) {
             if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
-            if (scs[w] > 0.0f) {
-                float nm = fmaxf(cm, scm[w]);
-                csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + scs[w] * __expf(scm[w] - nm);
-                cm = nm;
-            }
         }
         blk_val[blockIdx.x] = bv;
         blk_idx[blockIdx.x] = bi;
-        blk_cm[blockIdx.x] = cm;
-        blk_csum[blockIdx.x] = csum;
+        if (need_conf) {
+            cm = scm[0]; csum = scs[0];
+            for (int w = 1; w < RPB; ++w) {
+                if (scs[w] > 0.0f) {
+                    float nm = fmaxf(cm, scm[w]);
+                    csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + scs[w] * __expf(scm[w] - nm);
+                    cm = nm;
+                }
+            }
+            blk_cm[blockIdx.x] = cm;
+            blk_csum[blockIdx.x] = csum;
+        }
     }
 }
 
@@ -795,7 +839,8 @@ __global__ void markov_fold_argmax_stage2_kernel(
     // Greedy and top_k == 1 need one block. The target is greedy then too and never reads q.
     const bool do_sample = (sample_cfg != nullptr && sample_cfg->inv_temp > 0.0f && sample_cfg->top_k != 1 && step_logits != nullptr);
     if (!do_sample && blockIdx.x != 0) return;
-    float* out_conf = confidence ? confidence + step_idx : nullptr;
+    const bool need_conf = (confidence != nullptr);
+    float* out_conf = need_conf ? confidence + step_idx : nullptr;
     int tid = threadIdx.x;
     float bv = -1e30f;
     int32_t bi = 0;
@@ -805,11 +850,13 @@ __global__ void markov_fold_argmax_stage2_kernel(
         float v = blk_val[i];
         int32_t idx = blk_idx[i];
         if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
-        float bcm = blk_cm[i], bcs = blk_csum[i];
-        if (bcs > 0.0f) {
-            float nm = fmaxf(cm, bcm);
-            csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + bcs * __expf(bcm - nm);
-            cm = nm;
+        if (need_conf) {
+            float bcm = blk_cm[i], bcs = blk_csum[i];
+            if (bcs > 0.0f) {
+                float nm = fmaxf(cm, bcm);
+                csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + bcs * __expf(bcm - nm);
+                cm = nm;
+            }
         }
     }
     #pragma unroll
@@ -817,39 +864,51 @@ __global__ void markov_fold_argmax_stage2_kernel(
         float ov = __shfl_xor_sync(0xffffffffu, bv, off);
         int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        float om = __shfl_xor_sync(0xffffffffu, cm, off);
-        float os = __shfl_xor_sync(0xffffffffu, csum, off);
-        if (os > 0.0f) {
-            float nm = fmaxf(cm, om);
-            csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + os * __expf(om - nm);
-            cm = nm;
+        if (need_conf) {
+            float om = __shfl_xor_sync(0xffffffffu, cm, off);
+            float os = __shfl_xor_sync(0xffffffffu, csum, off);
+            if (os > 0.0f) {
+                float nm = fmaxf(cm, om);
+                csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + os * __expf(om - nm);
+                cm = nm;
+            }
         }
     }
     __shared__ float sv[8], scm[8], scs[8];
     __shared__ int32_t si[8];
-    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; scm[tid >> 5] = cm; scs[tid >> 5] = csum; }
+    if ((tid & 31) == 0) {
+        sv[tid >> 5] = bv; si[tid >> 5] = bi;
+        if (need_conf) { scm[tid >> 5] = cm; scs[tid >> 5] = csum; }
+    }
     __syncthreads();
 
     __shared__ unsigned long long histogram[256];
     __shared__ float s_max_cap;
     if (tid == 0) {
-        bv = sv[0]; bi = si[0]; cm = scm[0]; csum = scs[0];
+        bv = sv[0]; bi = si[0];
         for (int w = 1; w < 8; ++w) {
             if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
-            if (scs[w] > 0.0f) {
-                float nm = fmaxf(cm, scm[w]);
-                csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + scs[w] * __expf(scm[w] - nm);
-                cm = nm;
-            }
         }
-        s_max_cap = cm;
+        if (need_conf) {
+            cm = scm[0]; csum = scs[0];
+            for (int w = 1; w < 8; ++w) {
+                if (scs[w] > 0.0f) {
+                    float nm = fmaxf(cm, scm[w]);
+                    csum = (csum > 0.0f ? csum * __expf(cm - nm) : 0.0f) + scs[w] * __expf(scm[w] - nm);
+                    cm = nm;
+                }
+            }
+            s_max_cap = cm;
+        } else {
+            s_max_cap = do_sample ? (fast_tanh(bv * (1.0f / FINAL_SOFTCAP)) * FINAL_SOFTCAP) : 0.0f;
+        }
         if (blockIdx.x == 0) {
             if (out_conf) *out_conf = (csum > 0.0f) ? (1.0f / csum) : 0.0f;
             if (step_idx == 0 && d_draft_is_delta) *d_draft_is_delta = 0;
             if (do_sample) {
                 scratch->best = 0ull;
                 scratch->done = 0u;
-                scratch->max_val = cm;
+                scratch->max_val = s_max_cap;
                 scratch->greedy = bi;
             } else {
                 *out_tok = draft_vocab_ids ? draft_vocab_ids[bi] : bi;
@@ -952,7 +1011,7 @@ void launch_dspark_commit(
     if (eff_max_slots <= 0) return;
     const bool use_half = (dw.layers[0].w_kv_ctx.kind != WeightKind::BF16);
     __half* mix_h_base = use_half ? reinterpret_cast<__half*>(scratch_mix) : nullptr;
-    dspark_mix_kernel<<<dim3(B, 4), 256, 0, stream>>>(
+    dspark_mix_kernel<<<dim3(B, 4), 576, 0, stream>>>(
         taps, B, dw.fuse_alpha,
         dw.layers[0].dflare_norm, dw.layers[1].dflare_norm, dw.layers[2].dflare_norm,
         dw.markov_dflare_norm, scratch_mix, mix_h_base, f_ring, d_pos, tok_meta, eff_max_slots);
@@ -1019,14 +1078,14 @@ void launch_dspark_draft(
     bool use_half = (dw.layers[0].w_qkv.kind != WeightKind::BF16);
 
     // 1. Build 8-row block [anchor, mask x7]
-    dspark_init_block_kernel<<<MTP_BLOCK_SIZE, 256, 0, stream>>>(
+    dspark_init_block_kernel<<<MTP_BLOCK_SIZE, 576, 0, stream>>>(
         mw.embed, mw.embed_norm, dw.mask_embed, d_anchor_token, block_x);
 
     // 2. Run 3 dense DSpark layers over all 8 rows (ZERO inner-loop F32->F16 conversions!)
     for (int l = 0; l < MTP_LAYERS; ++l) {
         const DsparkLayerWeights& dl = dw.layers[l];
         if (use_half) {
-            dspark_rmsnorm_h_kernel<<<MTP_BLOCK_SIZE, 256, 0, stream>>>(block_x, dl.input_norm, nullptr, normed_h);
+            dspark_rmsnorm_h_kernel<<<MTP_BLOCK_SIZE, 576, 0, stream>>>(block_x, dl.input_norm, nullptr, normed_h);
             launch_linear_h(dl.w_qkv, normed_h, qkv, MTP_BLOCK_SIZE, false, stream);
         } else {
             launch_rmsnorm(block_x, dl.input_norm, normed, MTP_BLOCK_SIZE, HIDDEN, HIDDEN, RMS_EPS, stream);
@@ -1061,22 +1120,22 @@ void launch_dspark_draft(
         else          launch_linear(dl.w_o, attn_out, block_x, MTP_BLOCK_SIZE, true, stream);
 
         if (use_half) {
-            dspark_rmsnorm_h_kernel<<<MTP_BLOCK_SIZE, 256, 0, stream>>>(block_x, dl.post_norm, nullptr, normed_h);
+            dspark_rmsnorm_h_kernel<<<MTP_BLOCK_SIZE, 576, 0, stream>>>(block_x, dl.post_norm, nullptr, normed_h);
             launch_linear_h(dl.w_gu, normed_h, gu, MTP_BLOCK_SIZE, false, stream);
-            dspark_swiglu_kernel<<<(MTP_BLOCK_SIZE * MTP_INTERMEDIATE + 255) / 256, 256, 0, stream>>>(
-                gu, nullptr, swiglu_h, MTP_BLOCK_SIZE);
+            dspark_swiglu_kernel<<<dim3(((MTP_INTERMEDIATE >> 2) + 255) / 256, MTP_BLOCK_SIZE), 256, 0, stream>>>(
+                gu, nullptr, swiglu_h);
             launch_linear_h(dl.w_down, swiglu_h, block_x, MTP_BLOCK_SIZE, true, stream);
         } else {
             launch_rmsnorm(block_x, dl.post_norm, normed, MTP_BLOCK_SIZE, HIDDEN, HIDDEN, RMS_EPS, stream);
             launch_linear(dl.w_gu, normed, gu, MTP_BLOCK_SIZE, false, stream);
-            dspark_swiglu_kernel<<<(MTP_BLOCK_SIZE * MTP_INTERMEDIATE + 255) / 256, 256, 0, stream>>>(
-                gu, swiglu, nullptr, MTP_BLOCK_SIZE);
+            dspark_swiglu_kernel<<<dim3(((MTP_INTERMEDIATE >> 2) + 255) / 256, MTP_BLOCK_SIZE), 256, 0, stream>>>(
+                gu, swiglu, nullptr);
             launch_linear(dl.w_down, swiglu, block_x, MTP_BLOCK_SIZE, true, stream);
         }
     }
 
     // 3. Final norm on rows 1..num_drafts -> normed (F32 for rnn_w_h) + normed_h (F16 for unembed_draft!)
-    dspark_rmsnorm_h_kernel<<<num_drafts, 256, 0, stream>>>(block_x + HIDDEN, dw.norm_w, normed, normed_h);
+    dspark_rmsnorm_h_kernel<<<num_drafts, 576, 0, stream>>>(block_x + HIDDEN, dw.norm_w, normed, normed_h);
 
     // 4. Precompute Markov inputs + zero RNN state in ONE kernel (no cudaMemsetAsync!)
     copy_f_prev_zero_state_kernel<<<(HIDDEN + 255) / 256, 256, 0, stream>>>(f_ring, d_pos, f_prev, state);
@@ -1210,7 +1269,7 @@ void launch_dspark_draft_batched(
 
     // 1. Build 8-row block [anchor, mask x7] for each slot
     for (int di = 0; di < n_slots; ++di) {
-        dspark_init_block_kernel<<<MTP_BLOCK_SIZE, 256, 0, stream>>>(
+        dspark_init_block_kernel<<<MTP_BLOCK_SIZE, 576, 0, stream>>>(
             mw.embed, mw.embed_norm, dw.mask_embed, slots[di].d_anchor_token,
             block_x + (size_t)di * MTP_BLOCK_SIZE * HIDDEN);
     }
@@ -1218,7 +1277,7 @@ void launch_dspark_draft_batched(
     // 2. Run 3 DSpark layers loading EVERY NVFP4 layer weight ONCE across all n_slots!
     for (int l = 0; l < MTP_LAYERS; ++l) {
         const DsparkLayerWeights& dl = dw.layers[l];
-        dspark_rmsnorm_h_kernel<<<tot_rows, 256, 0, stream>>>(block_x, dl.input_norm, nullptr, normed_h);
+        dspark_rmsnorm_h_kernel<<<tot_rows, 576, 0, stream>>>(block_x, dl.input_norm, nullptr, normed_h);
         launch_linear_h(dl.w_qkv, normed_h, qkv, tot_rows, false, stream);
 
         for (int di = 0; di < n_slots; ++di) {
@@ -1257,16 +1316,16 @@ void launch_dspark_draft_batched(
         }
 
         launch_linear_h(dl.w_o, attn_out_h, block_x, tot_rows, true, stream);
-        dspark_rmsnorm_h_kernel<<<tot_rows, 256, 0, stream>>>(block_x, dl.post_norm, nullptr, normed_h);
+        dspark_rmsnorm_h_kernel<<<tot_rows, 576, 0, stream>>>(block_x, dl.post_norm, nullptr, normed_h);
         launch_linear_h(dl.w_gu, normed_h, gu, tot_rows, false, stream);
-        dspark_swiglu_kernel<<<(tot_rows * MTP_INTERMEDIATE + 255) / 256, 256, 0, stream>>>(
-            gu, nullptr, swiglu_h, tot_rows);
+        dspark_swiglu_kernel<<<dim3(((MTP_INTERMEDIATE >> 2) + 255) / 256, tot_rows), 256, 0, stream>>>(
+            gu, nullptr, swiglu_h);
         launch_linear_h(dl.w_down, swiglu_h, block_x, tot_rows, true, stream);
     }
 
     // 3. Final norm for all drafting rows packed contiguously [0..total_drafts-1]
     for (int di = 0; di < n_slots; ++di) {
-        dspark_rmsnorm_h_kernel<<<slots[di].num_drafts, 256, 0, stream>>>(
+        dspark_rmsnorm_h_kernel<<<slots[di].num_drafts, 576, 0, stream>>>(
             block_x + ((size_t)di * MTP_BLOCK_SIZE + 1) * HIDDEN,
             dw.norm_w,
             final_norm + (size_t)draft_off[di] * HIDDEN,

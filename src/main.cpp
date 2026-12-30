@@ -12,6 +12,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +22,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -56,37 +60,78 @@ bool is_valid_kv(std::string_view kv) {
     return kv == "bf16" || kv == "auto" || kv == "fp8" || kv == "q4" || kv == "q4d4";
 }
 
-bool parse_port_arg(const char* s, bool allow_zero, uint16_t* out) {
-    if (!s || *s == '\0') return false;
+bool parse_u32_arg(const char* s, uint32_t min_val, uint32_t max_val, uint32_t* out) {
+    if (!s || *s == '\0' || *s == '-' || *s == '+' || *s == ' ' || *s == '\t') return false;
     char* endp = nullptr;
     errno = 0;
-    const long v = std::strtol(s, &endp, 10);
-    if (errno == ERANGE || endp == s || *endp != '\0') return false;
-    const long min_port = allow_zero ? 0 : 1;
-    if (v < min_port || v > 65535) return false;
+    const unsigned long long v = std::strtoull(s, &endp, 10);
+    if (errno != 0 || endp == s || *endp != '\0') return false;
+    if (v < static_cast<unsigned long long>(min_val) || v > static_cast<unsigned long long>(max_val)) return false;
+    *out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool parse_u64_arg(const char* s, uint64_t* out) {
+    if (!s || *s == '\0' || *s == '-' || *s == '+' || *s == ' ' || *s == '\t') return false;
+    char* endp = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s, &endp, 10);
+    if (errno != 0 || endp == s || *endp != '\0') return false;
+    *out = static_cast<uint64_t>(v);
+    return true;
+}
+
+bool parse_i32_arg(const char* s, int32_t min_val, int32_t max_val, int32_t* out) {
+    if (!s || *s == '\0' || *s == ' ' || *s == '\t') return false;
+    char* endp = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s, &endp, 10);
+    if (errno != 0 || endp == s || *endp != '\0') return false;
+    if (v < static_cast<long long>(min_val) || v > static_cast<long long>(max_val)) return false;
+    *out = static_cast<int32_t>(v);
+    return true;
+}
+
+bool parse_f32_arg(const char* s, float min_val, float max_val, bool min_exclusive, float* out) {
+    if (!s || *s == '\0' || *s == ' ' || *s == '\t') return false;
+    char* endp = nullptr;
+    errno = 0;
+    const float v = std::strtof(s, &endp);
+    if (errno != 0 || endp == s || *endp != '\0' || !std::isfinite(v)) return false;
+    if (min_exclusive ? !(v > min_val) : !(v >= min_val)) return false;
+    if (!(v <= max_val)) return false;
+    *out = v;
+    return true;
+}
+
+bool parse_port_arg(const char* s, bool allow_zero, uint16_t* out) {
+    uint32_t v = 0;
+    if (!parse_u32_arg(s, allow_zero ? 0u : 1u, 65535u, &v)) return false;
     *out = static_cast<uint16_t>(v);
     return true;
 }
 
-size_t parse_csv_tokens(std::string_view csv, int32_t* out, size_t cap) {
+bool parse_csv_tokens(std::string_view csv, int32_t* out, size_t cap, size_t* out_count) {
     size_t count = 0;
     size_t pos = 0;
-    while (pos < csv.size() && count < cap) {
+    while (pos < csv.size()) {
         while (pos < csv.size() && (csv[pos] == ',' || csv[pos] == ' ' || csv[pos] == '\n' || csv[pos] == '\r' || csv[pos] == '\t')) ++pos;
         if (pos >= csv.size()) break;
         const size_t start = pos;
         while (pos < csv.size() && csv[pos] != ',' && csv[pos] != ' ' && csv[pos] != '\n' && csv[pos] != '\r' && csv[pos] != '\t') ++pos;
         const size_t len = pos - start;
-        if (len > 0 && len < 32) {
-            char tmp[32];
-            std::memcpy(tmp, csv.data() + start, len);
-            tmp[len] = '\0';
-            char* endp = nullptr;
-            long v = std::strtol(tmp, &endp, 10);
-            if (endp == tmp + len) out[count++] = static_cast<int32_t>(v);
-        }
+        if (len == 0 || len >= 32 || count >= cap) return false;
+        char tmp[32];
+        std::memcpy(tmp, csv.data() + start, len);
+        tmp[len] = '\0';
+        char* endp = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(tmp, &endp, 10);
+        if (errno != 0 || endp != tmp + len || v < INT32_MIN || v > INT32_MAX) return false;
+        out[count++] = static_cast<int32_t>(v);
     }
-    return count;
+    *out_count = count;
+    return true;
 }
 
 bool read_file_into(std::string_view path, char* buf, size_t cap, std::string_view* out) {
@@ -94,18 +139,32 @@ bool read_file_into(std::string_view path, char* buf, size_t cap, std::string_vi
     if (path.size() >= sizeof(pz)) return false;
     std::memcpy(pz, path.data(), path.size());
     pz[path.size()] = '\0';
-    int fd = ::open(pz, O_RDONLY);
+    int fd = ::open(pz, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     size_t total = 0;
-    for (uint32_t iter = 0; total < cap && iter < 65536; ++iter) {
+    while (total < cap) {
         ssize_t n = ::read(fd, buf + total, cap - total);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            ::close(fd);
+            *out = std::string_view(buf, total);
+            return true;
+        }
         total += static_cast<size_t>(n);
     }
-    ::close(fd);
-    *out = std::string_view(buf, total);
-    return true;
+    char extra = 0;
+    for (;;) {
+        ssize_t n = ::read(fd, &extra, 1);
+        if (n < 0 && errno == EINTR) continue;
+        ::close(fd);
+        if (n != 0) return false;
+        *out = std::string_view(buf, total);
+        return true;
+    }
 }
 
 void print_token_csv(std::string_view prefix, const int32_t* tokens, size_t count) {
@@ -139,11 +198,17 @@ static bool read_api_key_file(const char* path, std::string* out) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     char buf[1024];
-    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    const size_t n = std::fread(buf, 1, sizeof(buf), f);
+    const bool read_err = (std::ferror(f) != 0);
     std::fclose(f);
+    if (read_err) return false;
     std::string s(buf, n);
     const size_t nl = s.find_first_of("\r\n");
-    if (nl != std::string::npos) s.resize(nl);
+    if (nl != std::string::npos) {
+        s.resize(nl);
+    } else if (n == sizeof(buf)) {
+        return false;
+    }
     const size_t b = s.find_first_not_of(" \t");
     const size_t e = s.find_last_not_of(" \t");
     *out = (b == std::string::npos) ? std::string() : s.substr(b, e - b + 1);
@@ -203,6 +268,7 @@ int main(int argc, char** argv) {
     uint32_t runs = 6;
     uint32_t ctx = 262144u;
     uint32_t qbox_topk = 0;
+    uint32_t swa_replay = 0;
     bool ctx_explicit = false;
     bool use_graphs = true;
     bool use_prompt_lookup = true;
@@ -243,7 +309,11 @@ int main(int argc, char** argv) {
             prompt_file = val;
         } else if (arg == "--image") {
             const char* val = need_val(); if (!val) return 1;
-            if (image_count < 16) image_paths[image_count++] = val;
+            if (image_count >= 16) {
+                fprintf(stderr, "At most 16 --image arguments are supported\n");
+                return 1;
+            }
+            image_paths[image_count++] = val;
         } else if (arg == "--mode") {
             const char* val = need_val(); if (!val) return 1;
             mode_str = val;
@@ -269,17 +339,30 @@ int main(int argc, char** argv) {
         else if (arg == "--no-loop-guard") { loop_guard = false; }
         else if (arg == "--max-reasoning-tokens") {
             const char* val = need_val(); if (!val) return 1;
-            max_reasoning_tokens = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 0u, UINT32_MAX, &max_reasoning_tokens)) {
+                fprintf(stderr, "Invalid --max-reasoning-tokens '%s'\n", val);
+                return 1;
+            }
         } else if (arg == "--lora") {
             const char* val = need_val(); if (!val) return 1;
             if (lora_spec_count < squid::LORA_MAX_ADAPTERS) lora_specs[lora_spec_count++] = val;
             else { fprintf(stderr, "At most %d --lora adapters\n", squid::LORA_MAX_ADAPTERS); return 1; }
         } else if (arg == "--max-loras") {
             const char* val = need_val(); if (!val) return 1;
-            max_loras = static_cast<int>(std::strtol(val, nullptr, 10));
+            int32_t v = 0;
+            if (!parse_i32_arg(val, 0, squid::LORA_MAX_ADAPTERS, &v)) {
+                fprintf(stderr, "Invalid --max-loras '%s' (expected 0..%d)\n", val, squid::LORA_MAX_ADAPTERS);
+                return 1;
+            }
+            max_loras = v;
         } else if (arg == "--max-lora-rank") {
             const char* val = need_val(); if (!val) return 1;
-            max_lora_rank = static_cast<int>(std::strtol(val, nullptr, 10));
+            int32_t v = 0;
+            if (!parse_i32_arg(val, 1, 64, &v)) {
+                fprintf(stderr, "Invalid --max-lora-rank '%s' (expected 1..64)\n", val);
+                return 1;
+            }
+            max_lora_rank = v;
         } else if (arg == "--lora-root") {
             const char* val = need_val(); if (!val) return 1;
             lora_root = val;
@@ -288,24 +371,46 @@ int main(int argc, char** argv) {
             use_lora = val;
         } else if (arg == "--prefix-sessions") {
             const char* val = need_val(); if (!val) return 1;
-            prefix_sessions = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 0u, UINT32_MAX, &prefix_sessions)) {
+                fprintf(stderr, "Invalid --prefix-sessions '%s'\n", val);
+                return 1;
+            }
+        } else if (arg == "--swa-replay") {
+            const char* val = need_val(); if (!val) return 1;
+            constexpr uint32_t kMaxSwaReplay = static_cast<uint32_t>(squid::MAX_KV_PAGES) * static_cast<uint32_t>(squid::KV_PAGE_SIZE);
+            if (!parse_u32_arg(val, 0u, kMaxSwaReplay, &swa_replay) ||
+                (swa_replay > 0 && swa_replay < static_cast<uint32_t>(squid::SWA_WINDOW))) {
+                fprintf(stderr, "Invalid --swa-replay '%s' (expected 0 or %d..%u)\n", val, squid::SWA_WINDOW, kMaxSwaReplay);
+                return 1;
+            }
+            if (swa_replay > 0) swa_replay = (swa_replay + 7u) & ~7u;
         } else if (arg == "--session-dir") {
             const char* val = need_val(); if (!val) return 1;
             session_dir = val;
         } else if (arg == "--max-batch") {
             const char* val = need_val(); if (!val) return 1;
-            max_batch_slots = std::clamp<uint32_t>(
-                static_cast<uint32_t>(std::strtoul(val, nullptr, 10)),
-                1u, static_cast<uint32_t>(squid::MAX_BATCH_SLOTS));
+            if (!parse_u32_arg(val, 1u, static_cast<uint32_t>(squid::MAX_BATCH_SLOTS), &max_batch_slots)) {
+                fprintf(stderr, "Invalid --max-batch '%s' (expected 1..%d)\n", val, squid::MAX_BATCH_SLOTS);
+                return 1;
+            }
         } else if (arg == "--prefill-chunk") {
             const char* val = need_val(); if (!val) return 1;
-            uint32_t pc = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
-            mtp_ramp.prefill_chunk_tokens = std::clamp<uint32_t>((pc + 7u) & ~7u, 32u, squid::PREFILL_BATCH_MAX);
+            uint32_t pc = 0;
+            if (!parse_u32_arg(val, 1u, UINT32_MAX, &pc)) {
+                fprintf(stderr, "Invalid --prefill-chunk '%s'\n", val);
+                return 1;
+            }
+            const uint32_t capped = std::min<uint32_t>(pc, static_cast<uint32_t>(squid::PREFILL_BATCH_MAX));
+            mtp_ramp.prefill_chunk_tokens = std::clamp<uint32_t>((capped + 7u) & ~7u, 32u, static_cast<uint32_t>(squid::PREFILL_BATCH_MAX));
         } else if (arg == "--no-batch-dspark-commit") { mtp_ramp.commit_dspark_in_batch = false; }
         else if (arg == "--mtp-ramp") {
             const char* val = need_val(); if (!val) return 1;
             int32_t vals[squid::MAX_BATCH_SLOTS]{};
-            const size_t n = parse_csv_tokens(val, vals, squid::MAX_BATCH_SLOTS);
+            size_t n = 0;
+            if (!parse_csv_tokens(val, vals, squid::MAX_BATCH_SLOTS, &n) || n == 0) {
+                fprintf(stderr, "Invalid --mtp-ramp '%s'\n", val);
+                return 1;
+            }
             for (size_t ri = 0; ri < n && ri < squid::MAX_BATCH_SLOTS; ++ri) {
                 mtp_ramp.drafts_by_c[ri + 1] = static_cast<uint32_t>(std::clamp(vals[ri], 0, squid::MTP_MAX_DRAFTS));
             }
@@ -314,7 +419,10 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--semif-max-tokens") {
             const char* val = need_val(); if (!val) return 1;
-            semif_max_tokens = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 1u, UINT32_MAX, &semif_max_tokens)) {
+                fprintf(stderr, "Invalid --semif-max-tokens '%s'\n", val);
+                return 1;
+            }
         } else if (arg == "--model-name") {
             const char* val = need_val(); if (!val) return 1;
             model_name = val; model_name_explicit = true;
@@ -340,46 +448,78 @@ int main(int argc, char** argv) {
             if (!api_key_file_flag) api_key_file = nullptr;
         } else if (arg == "--api-key-file") {
             const char* val = need_val(); if (!val) return 1;
+            if (*val == '\0') {
+                fprintf(stderr, "error: --api-key-file is empty\n");
+                return 2;
+            }
             api_key_file = val;
             api_key_file_flag = true;
         } else if (arg == "--mtp") {
             const char* val = need_val(); if (!val) return 1;
-            mtp = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 0u, static_cast<uint32_t>(squid::MTP_MAX_DRAFTS), &mtp)) {
+                fprintf(stderr, "Invalid --mtp '%s' (expected 0..%d)\n", val, squid::MTP_MAX_DRAFTS);
+                return 1;
+            }
         } else if (arg == "--spec-threshold") {
             const char* val = need_val(); if (!val) return 1;
-            float v = std::strtof(val, nullptr);
-            spec_threshold = std::isfinite(v) ? v : 0.75f;
+            if (!parse_f32_arg(val, 0.0f, 1.0f, false, &spec_threshold)) {
+                fprintf(stderr, "Invalid --spec-threshold '%s' (expected 0..1)\n", val);
+                return 1;
+            }
         } else if (arg == "--temp") {
             const char* val = need_val(); if (!val) return 1;
-            float v = std::strtof(val, nullptr);
-            temperature = (std::isfinite(v) && v >= 0.0f) ? v : 0.0f;
+            if (!parse_f32_arg(val, 0.0f, FLT_MAX, false, &temperature)) {
+                fprintf(stderr, "Invalid --temp '%s' (expected >= 0)\n", val);
+                return 1;
+            }
         } else if (arg == "--top-p") {
             const char* val = need_val(); if (!val) return 1;
-            float v = std::strtof(val, nullptr);
-            top_p = (std::isfinite(v) && v > 0.0f && v <= 1.0f) ? v : 0.95f;
+            if (!parse_f32_arg(val, 0.0f, 1.0f, true, &top_p)) {
+                fprintf(stderr, "Invalid --top-p '%s' (expected in (0, 1])\n", val);
+                return 1;
+            }
         } else if (arg == "--top-k") {
             const char* val = need_val(); if (!val) return 1;
-            top_k = static_cast<int32_t>(std::strtol(val, nullptr, 10));
+            if (!parse_i32_arg(val, 0, INT32_MAX, &top_k)) {
+                fprintf(stderr, "Invalid --top-k '%s' (expected >= 0)\n", val);
+                return 1;
+            }
         } else if (arg == "--seed") {
             const char* val = need_val(); if (!val) return 1;
-            seed = std::strtoull(val, nullptr, 10);
+            if (!parse_u64_arg(val, &seed)) {
+                fprintf(stderr, "Invalid --seed '%s'\n", val);
+                return 1;
+            }
         } else if (arg == "--max-tokens") {
             const char* val = need_val(); if (!val) return 1;
-            max_tokens = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 1u, UINT32_MAX, &max_tokens)) {
+                fprintf(stderr, "Invalid --max-tokens '%s'\n", val);
+                return 1;
+            }
         } else if (arg == "--runs") {
             const char* val = need_val(); if (!val) return 1;
-            runs = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 1u, UINT32_MAX, &runs)) {
+                fprintf(stderr, "Invalid --runs '%s'\n", val);
+                return 1;
+            }
         } else if (arg == "--ctx") {
             const char* val = need_val(); if (!val) return 1;
-            ctx = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+            if (!parse_u32_arg(val, 1u, UINT32_MAX, &ctx)) {
+                fprintf(stderr, "Invalid --ctx '%s'\n", val);
+                return 1;
+            }
             ctx_explicit = true;
         } else if (arg == "--qbox-topk") {
             const char* val = need_val(); if (!val) return 1;
-            const unsigned long raw = std::strtoul(val, nullptr, 10);
+            uint32_t raw = 0;
+            if (!parse_u32_arg(val, 0u, UINT32_MAX, &raw)) {
+                fprintf(stderr, "Invalid --qbox-topk '%s'\n", val);
+                return 1;
+            }
             qbox_topk = squid::qbox_clamp_topk(
-                raw > static_cast<unsigned long>(squid::MAX_KV_PAGES)
+                raw > static_cast<uint32_t>(squid::MAX_KV_PAGES)
                     ? static_cast<uint32_t>(squid::MAX_KV_PAGES)
-                    : static_cast<uint32_t>(raw));
+                    : raw);
         } else if (arg == "--no-graph") { use_graphs = false; }
         else if (arg == "--no-prompt-lookup") { use_prompt_lookup = false; }
         else if (arg == "--raw") { raw_prompt = true; }
@@ -410,8 +550,42 @@ int main(int argc, char** argv) {
             ctx = rounded;
         }
     }
+    if (command == "serve" && !use_lora.empty()) {
+        fprintf(stderr, "--use-lora cannot be used with 'serve' (select the adapter per request via the \"model\" field)\n");
+        return 1;
+    }
+    if (image_count > 0 && (raw_prompt || has_tokens_arg || !tokens_file.empty())) {
+        fprintf(stderr, "--image cannot be combined with --raw, --tokens, or --tokens-file\n");
+        return 1;
+    }
     if (max_loras == 0 && (lora_spec_count > 0 || !use_lora.empty())) {
         fprintf(stderr, "--max-loras 0 disables LoRA; remove it or --lora/--use-lora\n");
+        return 1;
+    }
+    if (max_loras < 0) max_loras = (lora_spec_count > 0) ? std::max<int>(4, static_cast<int>(lora_spec_count)) : 0;
+    if (max_loras > 0) {
+        if (max_loras > squid::LORA_MAX_ADAPTERS) {
+            fprintf(stderr, "--max-loras is at most %d\n", squid::LORA_MAX_ADAPTERS);
+            return 1;
+        }
+        if (max_lora_rank < 1 || max_lora_rank > 64 || (max_lora_rank % 8) != 0) {
+            fprintf(stderr, "--max-lora-rank must be 8..64 and a multiple of 8\n");
+            return 1;
+        }
+        if (quant_mode != squid::QuantMode::NVFP4) {
+            fprintf(stderr, "LoRA adapters need --mode nvfp4\n");
+            return 1;
+        }
+        for (size_t i = 0; i < lora_spec_count; ++i) {
+            const std::string_view spec = lora_specs[i];
+            const size_t eq = spec.find('=');
+            if (eq == std::string_view::npos || eq == 0 || eq + 1 >= spec.size()) {
+                fprintf(stderr, "--lora expects NAME=PATH\n");
+                return 1;
+            }
+        }
+    } else if (!use_lora.empty()) {
+        fprintf(stderr, "--use-lora needs --lora NAME=PATH\n");
         return 1;
     }
     if (api_key_file && *api_key_file) {
@@ -541,10 +715,25 @@ int main(int argc, char** argv) {
             squid::free_host(prompt_file_buf);
             return 1;
         }
-        prompt_len = parse_csv_tokens(loaded, prompt_ids_buf, prompt_ids_cap);
+        if (!parse_csv_tokens(loaded, prompt_ids_buf, prompt_ids_cap, &prompt_len)) {
+            fprintf(stderr, "Invalid token list in --tokens-file '%.*s'\n", static_cast<int>(tokens_file.size()), tokens_file.data());
+            squid::free_host(file_buf);
+            for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
+            squid::free_host(prompt_ids_buf);
+            if (need_tokenizer) tokenizer.deinit();
+            squid::free_host(prompt_file_buf);
+            return 1;
+        }
         squid::free_host(file_buf);
     } else {
-        prompt_len = parse_csv_tokens(tokens_csv, prompt_ids_buf, prompt_ids_cap);
+        if (!parse_csv_tokens(tokens_csv, prompt_ids_buf, prompt_ids_cap, &prompt_len)) {
+            fprintf(stderr, "Invalid token list in --tokens\n");
+            for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
+            squid::free_host(prompt_ids_buf);
+            if (need_tokenizer) tokenizer.deinit();
+            squid::free_host(prompt_file_buf);
+            return 1;
+        }
     }
 
     for (size_t i = 0; i < prompt_len; ++i) {
@@ -577,6 +766,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    char weights_id_buf[256]{};
+    bool weights_id_ok = false;
+    double weights_id_elapsed_s = 0.0;
+    std::thread weights_id_thread;
+    struct ThreadJoinGuard {
+        std::thread* t = nullptr;
+        ~ThreadJoinGuard() { if (t && t->joinable()) t->join(); }
+    } weights_id_guard{&weights_id_thread};
+    if (command == "serve") {
+        const std::string_view canon_mode = (quant_mode == squid::QuantMode::NVFP4) ? "nvfp4"
+                                          : (quant_mode == squid::QuantMode::FP8)   ? "fp8" : "exact";
+        weights_id_thread = std::thread([model_directory, ablation_path, canon_mode, &weights_id_buf, &weights_id_ok, &weights_id_elapsed_s]() {
+            const uint64_t t0 = squid::clock_monotonic_ns();
+            weights_id_ok = squid::compute_weights_id(model_directory, ablation_path, canon_mode, weights_id_buf, sizeof(weights_id_buf));
+            weights_id_elapsed_s = static_cast<double>(squid::clock_monotonic_ns() - t0) / 1e9;
+        });
+    }
+
     squid::LoadedModel model{};
     const bool load_mtp = (mtp > 0 || command == "longctx" || command == "serve");
     if (!model.load(model_directory, quant_mode, load_mtp, ablation_path)) {
@@ -587,7 +794,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (max_loras < 0) max_loras = (lora_spec_count > 0) ? std::max<int>(4, static_cast<int>(lora_spec_count)) : 0;
     const uint64_t lora_reserve_bytes = (max_loras > 0) ? squid::Engine::lora_vram_bytes_for(max_loras, max_lora_rank) : 0ULL;
 
     if (!ctx_explicit) {
@@ -596,6 +802,12 @@ int main(int argc, char** argv) {
         if (fitted == 0) {
             fprintf(stderr, "[memory] Not enough GPU memory for the runtime buffers even at a 4096-token context "
                             "(try --kv q4, --kv q4d4, --max-batch 1 or --mode nvfp4)\n");
+            model.deinit();
+            for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
+            squid::free_host(prompt_ids_buf);
+            if (need_tokenizer) tokenizer.deinit();
+            squid::free_host(prompt_file_buf);
+            return 1;
         } else if (fitted < ctx) {
             printf("[memory] Context reduced from %u to %u tokens to fit GPU memory (pass --ctx to override, "
                    "or --kv fp8 / --kv q4 / --kv q4d4 for more)\n", ctx, fitted);
@@ -624,6 +836,7 @@ int main(int argc, char** argv) {
     }
     engine.spec_threshold = spec_threshold;
     engine.use_prompt_lookup = use_prompt_lookup;
+    engine.swa_replay_tokens = swa_replay;
 
     if (max_loras > 0) {
         std::string err;
@@ -692,18 +905,13 @@ int main(int argc, char** argv) {
         scfg.keep_history_thinking = keep_history_thinking;
         scfg.lora_root = lora_root;
         scfg.session_dir = session_dir;
-        static char weights_id_buf[256];
-        {
-            const uint64_t t0 = squid::clock_monotonic_ns();
-            const std::string_view canon_mode = (quant_mode == squid::QuantMode::NVFP4) ? "nvfp4"
-                                              : (quant_mode == squid::QuantMode::FP8)   ? "fp8" : "exact";
-            if (squid::compute_weights_id(model_directory, ablation_path, canon_mode, weights_id_buf, sizeof(weights_id_buf))) {
-                scfg.weights_id = weights_id_buf;
-                printf("[server] weights_id=%s (%.1fs)\n", weights_id_buf, (squid::clock_monotonic_ns() - t0) / 1e9);
-            } else {
-                fprintf(stderr, "[server] WARNING: failed to fingerprint weights; persistent session reload will fail closed (weights_id=%.*s)\n",
-                        static_cast<int>(scfg.weights_id.size()), scfg.weights_id.data());
-            }
+        if (weights_id_thread.joinable()) weights_id_thread.join();
+        if (weights_id_ok) {
+            scfg.weights_id = weights_id_buf;
+            printf("[server] weights_id=%s (%.1fs)\n", weights_id_buf, weights_id_elapsed_s);
+        } else {
+            fprintf(stderr, "[server] WARNING: failed to fingerprint weights; persistent session reload will fail closed (weights_id=%.*s)\n",
+                    static_cast<int>(scfg.weights_id.size()), scfg.weights_id.data());
         }
         exit_code = squid::run_openai_server(engine, tokenizer, scfg);
     } else if (command == "logits") {

@@ -65,6 +65,7 @@ std::mutex& lora_slots_mutex() {
 
 void Engine::reset_slot(int s, int32_t) { kv_pool.release_slot(s); }
 void Engine::release_slot_kv(int s) { kv_pool.release_slot(s); }
+bool Engine::can_admit_slot_kv(int s, uint32_t tokens) const { return kv_pool.can_fit(s, tokens); }
 bool Engine::ensure_slot_kv(int s, uint32_t tokens) {
     const uint32_t need = kv_pool.needed_pages_for(tokens);
     while (kv_pool.slot_num_pages[s] < need) {

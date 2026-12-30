@@ -606,6 +606,7 @@ void Engine::deinit() {
     if (h_batch_d2h) CUDA_CHECK(cudaFreeHost(h_batch_d2h));
     deinit_prefix_cache();
     deinit_lora();
+    kv_pager.deinit();
     arena.deinit();
     if (done_event) CUDA_CHECK(cudaEventDestroy(done_event));
     if (fork_event) CUDA_CHECK(cudaEventDestroy(fork_event));
@@ -647,6 +648,10 @@ void Engine::reset() {
     ensure_identity_page_table_slot0();
     CUDA_CHECK(cudaMemsetAsync(d_pos, 0, sizeof(int32_t), stream));
     reset_local_rings();
+    if (kv_pager.is_active()) {
+        kv_pager.reset_all();
+        for (int s = 0; s < MAX_BATCH_SLOTS; ++s) kv_pool.slot_num_pages[s] = 0;
+    }
     if (qbox_pages_slab != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(qbox_pages_slab, 0, qbox_pages_slab_bytes, stream));
     }
@@ -683,7 +688,12 @@ void Engine::reset_slot(int slot_id, int32_t keep_parked_slot) {
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
     release_live_prefix_cache(true, keep_parked_slot);
     identity_page_table_ready = false;
-    kv_pool.release_slot(slot_id);
+    if (kv_pager.is_active()) {
+        kv_pager.release_slot(slot_id);
+        kv_pool.slot_num_pages[slot_id] = 0;
+    } else {
+        kv_pool.release_slot(slot_id);
+    }
     constexpr size_t kKvRingBytes = static_cast<size_t>(SCONV_RING_SLOTS) * KV_DIM * sizeof(float);
     constexpr size_t kHRingBytes = static_cast<size_t>(SCONV_RING_SLOTS) * HIDDEN * sizeof(float);
     if (max_batch_slots == 1) {
@@ -704,8 +714,107 @@ void Engine::reset_slot(int slot_id, int32_t keep_parked_slot) {
     }
 }
 
+bool Engine::init_kv_pager(const KvPagerConfig& cfg) {
+    if (cfg.ram_mb == 0 && cfg.nvme_dir.empty()) return true;
+    SQUID_ASSERT(stream != nullptr && kv_pool.total_pages > 0);
+
+    KvPagerOps ops{};
+    ops.memcpy_async = [](void* dst, const void* src, size_t bytes, int kind, void* st) -> int {
+        const cudaMemcpyKind ck = (kind == KvPagerOps::kMemcpyH2D) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
+        return static_cast<int>(cudaMemcpyAsync(dst, src, bytes, ck, static_cast<cudaStream_t>(st)));
+    };
+    ops.stream_create = [](void** out) -> int {
+        cudaStream_t s = nullptr;
+        const cudaError_t e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        if (e == cudaSuccess) *out = s;
+        return static_cast<int>(e);
+    };
+    ops.stream_destroy = [](void* st) -> int {
+        return static_cast<int>(cudaStreamDestroy(static_cast<cudaStream_t>(st)));
+    };
+    ops.stream_sync = [](void* st) -> int {
+        return static_cast<int>(cudaStreamSynchronize(static_cast<cudaStream_t>(st)));
+    };
+    ops.event_create = [](void** out) -> int {
+        cudaEvent_t ev = nullptr;
+        const cudaError_t e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+        if (e == cudaSuccess) *out = ev;
+        return static_cast<int>(e);
+    };
+    ops.event_destroy = [](void* ev) -> int {
+        return static_cast<int>(cudaEventDestroy(static_cast<cudaEvent_t>(ev)));
+    };
+    ops.event_record = [](void* ev, void* st) -> int {
+        return static_cast<int>(cudaEventRecord(static_cast<cudaEvent_t>(ev), static_cast<cudaStream_t>(st)));
+    };
+    ops.stream_wait_event = [](void* st, void* ev) -> int {
+        return static_cast<int>(cudaStreamWaitEvent(static_cast<cudaStream_t>(st), static_cast<cudaEvent_t>(ev), 0));
+    };
+    ops.host_register = [](void* ptr, size_t bytes) -> int {
+        return static_cast<int>(cudaHostRegister(ptr, bytes, cudaHostRegisterPortable));
+    };
+    ops.host_unregister = [](void* ptr) -> int {
+        return static_cast<int>(cudaHostUnregister(ptr));
+    };
+
+    const size_t data_per_page = (kv_format == KVFormat::BF16) ? (static_cast<size_t>(KV_PAGE_SIZE) * KV_DIM * 2)
+                               : (kv_format == KVFormat::FP8)  ? (static_cast<size_t>(KV_PAGE_SIZE) * KV_DIM)
+                                                               : (static_cast<size_t>(KV_PAGE_SIZE) * (KV_DIM / 2));
+    const size_t scale_per_page = (kv_format == KVFormat::BF16) ? 0
+                                : (kv_format == KVFormat::FP8)  ? (static_cast<size_t>(KV_PAGE_SIZE) * NUM_KV_HEADS * 2)
+                                                                : (static_cast<size_t>(KV_PAGE_SIZE) * KV_Q4_SCALES_PER_TOK * 2);
+
+    KvPageSlice slices[KvPager::kMaxSlices]{};
+    uint32_t ns = 0;
+    for (int vi = 0; vi < NUM_VISITS; ++vi) {
+        if (!schedule[vi].is_global) continue;
+        slices[ns++] = {k_cache[vi], data_per_page, 0};
+        slices[ns++] = {v_cache[vi], data_per_page, 0};
+        if (scale_per_page > 0) {
+            slices[ns++] = {k_scale[vi], scale_per_page, 0};
+            slices[ns++] = {v_scale[vi], scale_per_page, 0};
+        }
+    }
+    if (ds_k_cache[1] != nullptr && ds_kv_cap[1] == static_cast<int>(context_tokens_max)) {
+        slices[ns++] = {ds_k_cache[1], data_per_page, 0};
+        slices[ns++] = {ds_v_cache[1], data_per_page, 0};
+        if (scale_per_page > 0) {
+            slices[ns++] = {ds_k_scale[1], scale_per_page, 0};
+            slices[ns++] = {ds_v_scale[1], scale_per_page, 0};
+        }
+    }
+    return kv_pager.init(cfg, ops, kv_pool.total_pages, max_batch_slots, slices, ns);
+}
+
+bool Engine::can_admit_slot_kv(int slot_id, uint32_t needed_tokens) const {
+    if (kv_pager.is_active()) return kv_pager.can_fit_across_tiers(slot_id, needed_tokens);
+    return kv_pool.can_fit(slot_id, needed_tokens);
+}
+
 bool Engine::ensure_slot_kv(int slot_id, uint32_t needed_tokens) {
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
+    if (kv_pager.is_active()) {
+        release_live_prefix_cache(true);
+        identity_page_table_ready = false;
+        bool pt_dirty = false;
+        bool promoted = false;
+        const bool ok = kv_pager.ensure_slot_kv(slot_id, needed_tokens, stream,
+                                                kv_pool.slot_pages[slot_id], &kv_pool.slot_num_pages[slot_id],
+                                                &pt_dirty, &promoted);
+        if (pt_dirty) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_page_table + static_cast<size_t>(slot_id) * MAX_KV_PAGES,
+                kv_pool.slot_pages[slot_id],
+                static_cast<size_t>(kv_pool.slot_num_pages[slot_id]) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, stream));
+        }
+        if (ok && promoted && qbox_topk > 0u) {
+            const uint32_t qbox_toks = std::min<uint32_t>(
+                needed_tokens, kv_pool.slot_num_pages[slot_id] * static_cast<uint32_t>(KV_PAGE_SIZE));
+            rebuild_qbox_pages(qbox_toks, d_page_table + static_cast<size_t>(slot_id) * MAX_KV_PAGES);
+        }
+        return ok;
+    }
     const uint32_t old_n = kv_pool.slot_num_pages[slot_id];
     const uint32_t need_n = kv_pool.needed_pages_for(needed_tokens);
     if (need_n > static_cast<uint32_t>(MAX_KV_PAGES)) return false;
@@ -726,7 +835,12 @@ bool Engine::ensure_slot_kv(int slot_id, uint32_t needed_tokens) {
 
 void Engine::release_slot_kv(int slot_id) {
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
-    kv_pool.release_slot(slot_id);
+    if (kv_pager.is_active()) {
+        kv_pager.release_slot(slot_id);
+        kv_pool.slot_num_pages[slot_id] = 0;
+    } else {
+        kv_pool.release_slot(slot_id);
+    }
 }
 
 void Engine::alloc_kv_pair(uint32_t cap_tokens, KVFormat fmt, void** k_out, void** v_out, __half** ks_out, __half** vs_out) {
@@ -1791,6 +1905,7 @@ uint32_t Engine::restore_slot_prefix(int slot_id, const int32_t* prompt, uint32_
     const uint64_t t0 = clock_monotonic_ns();
     copy_local_state(slot_id, ck->data, false, use_mtp);
     copy_slot_global_kv(slot_id, ps.global_kv, ps.kv_cap_tokens, start, false, use_mtp);  // syncs both copies
+    if (kv_pager.is_active() && start > 0) kv_pager.mark_dirty_range(slot_id, 0, kv_pool.needed_pages_for(start));
     rebuild_qbox_pages(start, d_page_table + static_cast<size_t>(slot_id) * MAX_KV_PAGES);
     ps.last_used = ++pc.use_clock;
     ps.parked_ns = clock_monotonic_ns();
@@ -3702,8 +3817,18 @@ int32_t Engine::prefill_slot_chunk(
     select_graph_variant(slot_uses_lora(slot_id));
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
     SQUID_ASSERT(chunk_len > 0);
+    if (kv_pager.is_active()) kv_pager.pin_slots(1u << slot_id);
+    struct SinglePinGuard {
+        KvPager* p;
+        ~SinglePinGuard() { if (p && p->is_active()) p->unpin_all(); }
+    } pin_guard{&kv_pager};
     const bool ok_kv = ensure_slot_kv(slot_id, std::min<uint32_t>(start_pos + chunk_len + 16u, context_tokens_max));
     SQUID_ASSERT(ok_kv);
+    if (kv_pager.is_active()) {
+        const uint32_t sp = start_pos / static_cast<uint32_t>(KV_PAGE_SIZE);
+        const uint32_t ep = (start_pos + chunk_len + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
+        kv_pager.mark_dirty_range(slot_id, sp, ep);
+    }
 
     const bool commit_ds = use_mtp && model->mw.dspark.loaded && static_cast<uint32_t>(slot_id) < max_dspark_slots;
     uint32_t cur = 0;
@@ -3807,10 +3932,25 @@ void Engine::prefill_multi_slot_chunk(
     bool any_ds = false;
     bool chunk_ds[MAX_BATCH_SLOTS]{};
 
+    struct PagerPinGuard {
+        KvPager* p;
+        ~PagerPinGuard() { if (p && p->is_active()) p->unpin_all(); }
+    } pin_guard{&kv_pager};
+    if (kv_pager.is_active()) {
+        uint32_t mask = 0;
+        for (int ci = 0; ci < num_chunks; ++ci) mask |= (1u << chunks[ci].slot_id);
+        kv_pager.pin_slots(mask);
+    }
+
     for (int ci = 0; ci < num_chunks; ++ci) {
         const auto& c = chunks[ci];
         const bool ok_kv = ensure_slot_kv(c.slot_id, std::min<uint32_t>(c.start_pos + c.chunk_len + 16u, context_tokens_max));
         SQUID_ASSERT(ok_kv);
+        if (kv_pager.is_active()) {
+            const uint32_t sp = c.start_pos / static_cast<uint32_t>(KV_PAGE_SIZE);
+            const uint32_t ep = (c.start_pos + c.chunk_len + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
+            kv_pager.mark_dirty_range(c.slot_id, sp, ep);
+        }
         std::memcpy(h_tokens + offsets[ci], c.prompt_tokens, static_cast<size_t>(c.chunk_len) * sizeof(int32_t));
         pos_base[ci] = pos_cnt;
         for (uint32_t sub = 0; sub < c.chunk_len; sub += PREFILL_LOCAL_ATTN_SUB) {
@@ -4146,8 +4286,18 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
     bool* draft_in_flight, bool* sample_cfg_uploaded) {
     select_graph_variant(slot_uses_lora(0));
     SingleAdaptiveStepOut out{};
+    if (kv_pager.is_active()) kv_pager.pin_slots(1u);
+    struct Slot0PinGuard {
+        KvPager* p;
+        ~Slot0PinGuard() { if (p && p->is_active()) p->unpin_all(); }
+    } pin_guard{&kv_pager};
     const bool ok_kv = ensure_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(pos) + MTP_BLOCK_SIZE + 8u, context_tokens_max));
     SQUID_ASSERT(ok_kv);
+    if (kv_pager.is_active()) {
+        const uint32_t sp = static_cast<uint32_t>(pos) / static_cast<uint32_t>(KV_PAGE_SIZE);
+        const uint32_t ep = (static_cast<uint32_t>(pos) + static_cast<uint32_t>(MTP_BLOCK_SIZE) + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
+        kv_pager.mark_dirty_range(0, sp, ep);
+    }
 
     if (!*sample_cfg_uploaded) {
         const float inv_t = (sp.temperature >= 1e-4f) ? (1.0f / sp.temperature) : 0.0f;
@@ -4176,6 +4326,11 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
         const bool next_draft = (max_rem > 1) && (static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE < context_tokens_max);
         // Ensure pages for the speculative next draft won't exceed allocated pages before launching it
         if (next_draft && ensure_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE + 8u, context_tokens_max))) {
+            if (kv_pager.is_active()) {
+                const uint32_t sp = static_cast<uint32_t>(pos) / static_cast<uint32_t>(KV_PAGE_SIZE);
+                const uint32_t ep = (static_cast<uint32_t>(pos) + 2u * static_cast<uint32_t>(MTP_BLOCK_SIZE) + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
+                kv_pager.mark_dirty_range(0, sp, ep);
+            }
             CUDA_CHECK(cudaGraphLaunch(draft_graph_exec, stream));
             *draft_in_flight = true;
         } else {
@@ -4219,12 +4374,27 @@ void Engine::step_batch_decode(
     BatchStepH2D& h2d = h_batch_h2d[0];
     std::memset(h2d.sample_cfgs, 0, sizeof(h2d.sample_cfgs));
 
+    struct PagerPinGuard {
+        KvPager* p;
+        ~PagerPinGuard() { if (p && p->is_active()) p->unpin_all(); }
+    } pin_guard{&kv_pager};
+    if (kv_pager.is_active()) {
+        uint32_t mask = 0;
+        for (int si = 0; si < num_seqs; ++si) mask |= (1u << slots[si].slot_id);
+        kv_pager.pin_slots(mask);
+    }
+
     for (int si = 0; si < num_seqs; ++si) {
         const auto& s = slots[si];
         const int32_t w = static_cast<int32_t>(1u + s.drafts_k);
         SQUID_ASSERT(total_B + w <= MTP_BLOCK_SIZE);
         const bool ok_kv = ensure_slot_kv(s.slot_id, std::min<uint32_t>(static_cast<uint32_t>(s.pos + w) + 8u, context_tokens_max));
         SQUID_ASSERT(ok_kv);
+        if (kv_pager.is_active()) {
+            const uint32_t sp = static_cast<uint32_t>(s.pos) / static_cast<uint32_t>(KV_PAGE_SIZE);
+            const uint32_t ep = (static_cast<uint32_t>(s.pos + w) + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
+            kv_pager.mark_dirty_range(s.slot_id, sp, ep);
+        }
 
         if (s.drafts_k > 0) any_spec = true;
         if (w > max_w) max_w = w;

@@ -33,13 +33,15 @@ void print_usage() {
     static constexpr std::string_view kUsage =
         "squidDGX — C++20 + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n"
         "Usage:\n"
-        "  squidDGX serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4|q4d4] [--ctx 262144] [--qbox-topk 0] [--max-tokens 65536] [--mtp 7] [--max-batch 8] [--mtp-ramp 7,1,1,1,0,0,0,0] [--prefill-chunk 1024] [--no-batch-dspark-commit] [--spec-threshold 0.75] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--prefix-sessions 3] [--session-dir DIR] [--no-tool-constraint] [--max-reasoning-tokens 8192] [--no-loop-guard] [--model-name inkling-2-mini] [--effort none] [--api-key KEY | --api-key-file PATH] [--lora NAME=DIR]... [--max-loras 4] [--max-lora-rank 32] [--lora-root DIR]\n"
+        "  squidDGX serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4|q4d4] [--ctx 262144] [--qbox-topk 0] [--max-tokens 65536] [--mtp 7] [--max-batch 8] [--mtp-ramp 7,1,1,1,0,0,0,0] [--prefill-chunk 1024] [--no-batch-dspark-commit] [--spec-threshold 0.75] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--keep-history-thinking] [--ablation PATH] [--prefix-sessions 3] [--session-dir DIR] [--kv-ram-mb <MiB>] [--kv-nvme-dir <dir>] [--kv-nvme-mb <MiB>] [--kv-quantum <steps>] [--no-tool-constraint] [--max-reasoning-tokens 8192] [--no-loop-guard] [--model-name inkling-2-mini] [--effort none] [--api-key KEY | --api-key-file PATH] [--lora NAME=DIR]... [--max-loras 4] [--max-lora-rank 32] [--lora-root DIR]\n"
         "  squidDGX generate <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV | --tokens-file PATH) [--image PATH]... [--mode nvfp4] [--kv bf16|auto|fp8|q4|q4d4] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--ablation PATH] [--max-tokens 65536] [--ctx 262144] [--qbox-topk 0] [--lora NAME=DIR --use-lora NAME]\n"
         "  squidDGX bench    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--mode nvfp4] [--kv bf16|auto|fp8|q4|q4d4] [--mtp 7] [--spec-threshold 0.75] [--temp 0.0] [--top-p 0.95] [--ablation PATH] [--max-tokens 128] [--runs 6] [--ctx 262144] [--qbox-topk 0]\n"
         "  squidDGX longctx  <model_dir> [--mode nvfp4|fp8|exact] [--kv bf16|fp8|q4|q4d4] [--ctx 262144] [--qbox-topk 0]\n"
         "  squidDGX logits   <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens-file PATH) --out FILE [--mode nvfp4] [--kv bf16|auto|fp8|q4|q4d4] [--ctx 262144]\n"
         "  squidDGX kld      <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens-file PATH) --ref FILE [--mode nvfp4|fp8|exact] [--kv bf16|auto|fp8|q4|q4d4] [--ctx 262144]\n"
-        "  squidDGX tokenize <model_dir> (--prompt TEXT | --prompt-file PATH) [--raw]\n";
+        "  squidDGX tokenize <model_dir> (--prompt TEXT | --prompt-file PATH) [--raw]\n"
+        "\nEnvironment variables:\n"
+        "  SQUID_KV_RAM_MB, SQUID_KV_NVME_DIR, SQUID_KV_NVME_MB  Configure 3-tier KV pager defaults (overridden by --kv-ram-mb, --kv-nvme-dir, --kv-nvme-mb).\n";
     squid::write_fd_all(2, kUsage);
 }
 
@@ -269,6 +271,18 @@ int main(int argc, char** argv) {
     uint32_t ctx = 262144u;
     uint32_t qbox_topk = 0;
     uint32_t swa_replay = 0;
+    squid::KvPagerConfig kv_pager_cfg{};
+    if (const char* env_ram = std::getenv("SQUID_KV_RAM_MB"); env_ram && *env_ram) {
+        uint64_t v = 0;
+        if (parse_u64_arg(env_ram, &v) && v <= (UINT64_MAX >> 20)) kv_pager_cfg.ram_mb = v;
+    }
+    if (const char* env_dir = std::getenv("SQUID_KV_NVME_DIR"); env_dir && *env_dir) {
+        kv_pager_cfg.nvme_dir = env_dir;
+    }
+    if (const char* env_nvme = std::getenv("SQUID_KV_NVME_MB"); env_nvme && *env_nvme) {
+        uint64_t v = 0;
+        if (parse_u64_arg(env_nvme, &v) && v <= (UINT64_MAX >> 20)) kv_pager_cfg.nvme_mb = v;
+    }
     bool ctx_explicit = false;
     bool use_graphs = true;
     bool use_prompt_lookup = true;
@@ -384,6 +398,27 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (swa_replay > 0) swa_replay = (swa_replay + 7u) & ~7u;
+        } else if (arg == "--kv-ram-mb") {
+            const char* val = need_val(); if (!val) return 1;
+            if (!parse_u64_arg(val, &kv_pager_cfg.ram_mb) || kv_pager_cfg.ram_mb > (UINT64_MAX >> 20)) {
+                fprintf(stderr, "Invalid --kv-ram-mb '%s'\n", val);
+                return 1;
+            }
+        } else if (arg == "--kv-nvme-dir") {
+            const char* val = need_val(); if (!val) return 1;
+            kv_pager_cfg.nvme_dir = val;
+        } else if (arg == "--kv-nvme-mb") {
+            const char* val = need_val(); if (!val) return 1;
+            if (!parse_u64_arg(val, &kv_pager_cfg.nvme_mb) || kv_pager_cfg.nvme_mb > (UINT64_MAX >> 20)) {
+                fprintf(stderr, "Invalid --kv-nvme-mb '%s'\n", val);
+                return 1;
+            }
+        } else if (arg == "--kv-quantum") {
+            const char* val = need_val(); if (!val) return 1;
+            if (!parse_u32_arg(val, 1u, 1024u, &kv_pager_cfg.quantum_steps)) {
+                fprintf(stderr, "Invalid --kv-quantum '%s' (expected 1..1024)\n", val);
+                return 1;
+            }
         } else if (arg == "--session-dir") {
             const char* val = need_val(); if (!val) return 1;
             session_dir = val;
@@ -837,6 +872,15 @@ int main(int argc, char** argv) {
     engine.spec_threshold = spec_threshold;
     engine.use_prompt_lookup = use_prompt_lookup;
     engine.swa_replay_tokens = swa_replay;
+    if (!engine.init_kv_pager(kv_pager_cfg)) {
+        engine.deinit();
+        model.deinit();
+        for (size_t jj = 0; jj < cli_image_count; ++jj) cli_images[jj].deinit();
+        squid::free_host(prompt_ids_buf);
+        if (need_tokenizer) tokenizer.deinit();
+        squid::free_host(prompt_file_buf);
+        return 1;
+    }
 
     if (max_loras > 0) {
         std::string err;

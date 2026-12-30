@@ -41,7 +41,7 @@ CUDA_OBJS := $(patsubst cuda/%.cu,$(BUILD_DIR)/cu_%.o,$(CUDA_SRCS))
 
 CPP_HDRS  := $(wildcard src/*.hpp src/*.inc third_party/*.h)
 CPP_SRCS  := src/safetensors.cpp src/weights.cpp src/tokenizer.cpp src/json_constraint.cpp \
-             src/vision.cpp src/lora.cpp src/direct_io_uring.cpp src/engine.cpp src/server.cpp src/main.cpp
+             src/vision.cpp src/lora.cpp src/direct_io_uring.cpp src/kv_pager.cpp src/engine.cpp src/server.cpp src/main.cpp
 CPP_OBJS  := $(patsubst src/%.cpp,$(BUILD_DIR)/cpp_%.o,$(CPP_SRCS))
 
 # test_vision needs the libcurl and libwebp headers, as the server does; without them it is skipped.
@@ -79,12 +79,12 @@ $(BUILD_DIR)/test_%.o: tests/test_%.cpp $(CPP_HDRS) $(CUDA_HDRS) $(BUILD_DIR)/cx
 
 $(BUILD_DIR)/test_unit.o: src/lora.cpp
 
-$(BUILD_DIR)/test_unit: $(BUILD_DIR)/cpp_safetensors.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o $(BUILD_DIR)/cpp_direct_io_uring.o
+$(BUILD_DIR)/test_unit: $(BUILD_DIR)/cpp_safetensors.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o $(BUILD_DIR)/cpp_direct_io_uring.o $(BUILD_DIR)/cpp_kv_pager.o
 $(BUILD_DIR)/test_json_schema: $(BUILD_DIR)/cpp_json_constraint.o
 $(BUILD_DIR)/test_tokenizer_unicode: $(BUILD_DIR)/cpp_tokenizer.o
 $(BUILD_DIR)/test_io: $(BUILD_DIR)/cpp_direct_io_uring.o
 $(BUILD_DIR)/test_vision: $(BUILD_DIR)/cpp_vision.o
-$(BUILD_DIR)/test_server: $(BUILD_DIR)/test_engine_stub.o $(BUILD_DIR)/cpp_server.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o
+$(BUILD_DIR)/test_server: $(BUILD_DIR)/test_engine_stub.o $(BUILD_DIR)/cpp_server.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o $(BUILD_DIR)/cpp_kv_pager.o
 $(BUILD_DIR)/test_vision: TEST_LIBS := -lwebp -lcurl
 
 $(BUILD_DIR)/test_server.o $(BUILD_DIR)/test_engine_stub.o: $(wildcard tests/server_stub/*.hpp)

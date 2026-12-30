@@ -3323,10 +3323,10 @@ struct ContinuousScheduler {
                         const uint32_t p_len = static_cast<uint32_t>(next_job->prompt_len);
                         const uint32_t desired_kv = std::min<uint32_t>(p_len + 256u, engine->context_tokens_max);
                         const uint32_t min_kv = std::min<uint32_t>(p_len + 16u, engine->context_tokens_max);
-                        if (!engine->kv_pool.can_fit(free_s, desired_kv)) {
+                        if (!engine->can_admit_slot_kv(free_s, desired_kv)) {
                             // Wait for active slots to free pages (unless no slots active -> admit anyway if fits ctx)
                             if (active_cnt > 0) break;
-                            if (!engine->kv_pool.can_fit(free_s, min_kv)) {
+                            if (!engine->can_admit_slot_kv(free_s, min_kv)) {
                                 pending.erase(pending.begin());
                                 g_sched_waiting.store(static_cast<int>(pending.size()), std::memory_order_relaxed);
                                 next_job->mark_done();
@@ -3347,6 +3347,7 @@ struct ContinuousScheduler {
                         engine->reset_slot(free_s, keep);
                         // Reserve KV pages immediately at admission so subsequent admissions see updated free_count.
                         if (!engine->ensure_slot_kv(free_s, min_kv)) {
+                            engine->release_slot_kv(free_s);
                             engine->set_slot_adapter(free_s, -1);
                             next_job->mark_done();
                             lk.lock();
@@ -3397,6 +3398,19 @@ struct ContinuousScheduler {
 
             // Step 1: Packed Multi-Sequence Prefill (batches multiple arriving prompts into ONE GPU pass!)
             if (num_prefill > 0) {
+                if (engine->kv_pager.is_active() && num_prefill > 1) {
+                    uint32_t need_pages[MAX_BATCH_SLOTS]{};
+                    for (int pi = 0; pi < num_prefill; ++pi) {
+                        const int s = prefill_slots[pi];
+                        const uint32_t p_len = static_cast<uint32_t>(slots[s].job->prompt_len);
+                        const uint32_t tok_end = std::min<uint32_t>(p_len + 16u, engine->context_tokens_max);
+                        need_pages[s] = std::max(engine->kv_pager.slot_num_pages(s),
+                                                 engine->kv_pool.needed_pages_for(tok_end));
+                    }
+                    int filtered[MAX_BATCH_SLOTS]{};
+                    num_prefill = engine->kv_pager.sched_filter_slots(prefill_slots, num_prefill, need_pages, filtered, false);
+                    for (int pi = 0; pi < num_prefill; ++pi) prefill_slots[pi] = filtered[pi];
+                }
                 drop_slot0_adaptive();
                 const uint32_t chunk_budget = (num_decode == 0)
                     ? PREFILL_BATCH_MAX
@@ -3496,7 +3510,7 @@ struct ContinuousScheduler {
                                           config->mtp_ramp.drafts_by_c[1] == static_cast<uint32_t>(MTP_MAX_DRAFTS) &&
                                           engine->use_graphs && engine->spec_threshold > 0.0f &&
                                           static_cast<uint32_t>(sl.pos) + MTP_BLOCK_SIZE <= engine->context_tokens_max &&
-                                          engine->kv_pool.can_fit(0, std::min<uint32_t>(static_cast<uint32_t>(sl.pos) + MTP_BLOCK_SIZE + 8u, engine->context_tokens_max));
+                                          engine->can_admit_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(sl.pos) + MTP_BLOCK_SIZE + 8u, engine->context_tokens_max));
                 if (can_adaptive) {
                     const SingleAdaptiveStepOut out = engine->step_single_adaptive_slot0(
                         sl.pos, sl.anchor, max_rem, job->sample,
@@ -3528,6 +3542,19 @@ struct ContinuousScheduler {
 
             // Step 2B: General Continuous Batching Step (C = 1..max_slots) with adaptive MTP ramp-down
             drop_slot0_adaptive();
+            const bool pager_on = engine->kv_pager.is_active();
+            if (pager_on && num_decode > 1) {
+                uint32_t need_pages[MAX_BATCH_SLOTS]{};
+                for (int si = 0; si < num_decode; ++si) {
+                    const int s = decode_slots[si];
+                    const uint32_t tok_end = std::min<uint32_t>(static_cast<uint32_t>(slots[s].pos) + MTP_BLOCK_SIZE + 8u, engine->context_tokens_max);
+                    need_pages[s] = std::max(engine->kv_pager.slot_num_pages(s),
+                                             engine->kv_pool.needed_pages_for(tok_end));
+                }
+                int filtered[MAX_BATCH_SLOTS]{};
+                num_decode = engine->kv_pager.sched_filter_slots(decode_slots, num_decode, need_pages, filtered, true);
+                for (int si = 0; si < num_decode; ++si) decode_slots[si] = filtered[si];
+            }
             const uint32_t target_k = config->mtp_ramp.drafts_by_c[num_decode];
             uint32_t draft_budget = static_cast<uint32_t>(MTP_BLOCK_SIZE - num_decode);
 
@@ -3535,10 +3562,17 @@ struct ContinuousScheduler {
             BatchSlotStepOut step_out[MAX_BATCH_SLOTS]{};
             bool any_k = false;
             uint32_t reserved_in_step = 0;
+            uint32_t total_pool_free = engine->kv_pool.free_count;
+            uint32_t max_slot_pages = static_cast<uint32_t>(MAX_KV_PAGES);
+            if (pager_on) {
+                const KvPagerStats ps = engine->kv_pager.get_stats();
+                total_pool_free = (ps.logical_free > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(ps.logical_free);
+                max_slot_pages = static_cast<uint32_t>(std::min<uint64_t>(ps.vram_pages, static_cast<uint64_t>(MAX_KV_PAGES)));
+            }
             auto slot_delta_pages = [&](int slot_id, uint32_t needed_tokens) -> uint32_t {
                 const uint32_t clamped = std::min<uint32_t>(needed_tokens, engine->context_tokens_max);
                 const uint32_t np = engine->kv_pool.needed_pages_for(clamped);
-                if (np > static_cast<uint32_t>(MAX_KV_PAGES)) return UINT32_MAX;
+                if (np > max_slot_pages) return UINT32_MAX;
                 const uint32_t cur = engine->kv_pool.slot_num_pages[slot_id];
                 return (np > cur) ? (np - cur) : 0u;
             };
@@ -3550,8 +3584,8 @@ struct ContinuousScheduler {
                 const uint32_t rem_ctx = (static_cast<uint32_t>(sl.pos) < engine->context_tokens_max)
                                              ? (engine->context_tokens_max - static_cast<uint32_t>(sl.pos))
                                              : 0u;
-                const uint32_t avail_free = (engine->kv_pool.free_count >= reserved_in_step)
-                                                ? (engine->kv_pool.free_count - reserved_in_step)
+                const uint32_t avail_free = (total_pool_free >= reserved_in_step)
+                                                ? (total_pool_free - reserved_in_step)
                                                 : 0u;
                 uint32_t k = 0;
                 if (target_k > 0 && sl.ds_valid && job->req_mtp > 0 && rem_gen > 1 && rem_ctx > 1 && draft_budget > 0) {
@@ -5206,6 +5240,25 @@ void handle_connection(
         // /health needs no key; adapter names are only shown to callers that could use them.
         if (request_authorized(req, config)) append_lora_list(bw, engine);
         else bw.append_slice("[]");
+        if (engine.kv_pager.is_active()) {
+            const KvPagerStats ps = engine.kv_pager.get_stats();
+            const unsigned long long vram_used = (ps.vram_pages > ps.vram_free) ? static_cast<unsigned long long>(ps.vram_pages - ps.vram_free) : 0ULL;
+            const unsigned long long ram_used = (ps.ram_pages > ps.ram_free) ? static_cast<unsigned long long>(ps.ram_pages - ps.ram_free) : 0ULL;
+            const unsigned long long nvme_used = (ps.nvme_pages > ps.nvme_free) ? static_cast<unsigned long long>(ps.nvme_pages - ps.nvme_free) : 0ULL;
+            bw.append_fmt(",\"kv_pager\":{\"vram_pages\":%llu,\"vram_used\":%llu,\"ram_pages\":%llu,\"ram_used\":%llu,\"ram_mb_alloc\":%.1f,\"nvme_pages\":%llu,\"nvme_used\":%llu,\"evict_v2r\":%llu,\"evict_r2n\":%llu,\"promo_r2v\":%llu,\"promo_n2r\":%llu,\"clean_drops\":%llu}",
+                          static_cast<unsigned long long>(ps.vram_pages),
+                          vram_used,
+                          static_cast<unsigned long long>(ps.ram_pages),
+                          ram_used,
+                          static_cast<double>(ps.ram_bytes_allocated) / 1048576.0,
+                          static_cast<unsigned long long>(ps.nvme_pages),
+                          nvme_used,
+                          static_cast<unsigned long long>(ps.evict_v2r),
+                          static_cast<unsigned long long>(ps.evict_r2n),
+                          static_cast<unsigned long long>(ps.promo_r2v),
+                          static_cast<unsigned long long>(ps.promo_n2r),
+                          static_cast<unsigned long long>(ps.clean_drops));
+        }
         bw.append_slice("}");
         send_json_response(fd, 200, bw.slice());
         return;

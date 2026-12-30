@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "json_constraint.hpp"
 #include "kv_d4_lattice.cuh"
+#include "kv_pager.hpp"
 #include "kv_qbox.cuh"
 #include "lora.cpp"
 #include "safetensors.hpp"
@@ -2275,6 +2276,349 @@ void test_utf8_stop_holdback_and_semif_special_isolation() {
     }
 }
 
+static void test_kv_pager_three_tier() {
+    // Mock GPU/DMA ops backed by plain host memory so all 3 tiers run deterministically under Valgrind.
+    struct MockGpu {
+        static int memcpy_async(void* dst, const void* src, size_t bytes, int /*kind*/, void* /*stream*/) {
+            std::memcpy(dst, src, bytes);
+            return 0;
+        }
+        static int stream_create(void** out) { *out = reinterpret_cast<void*>(0x1001); return 0; }
+        static int stream_destroy(void* /*s*/) { return 0; }
+        static int stream_sync(void* /*s*/) { return 0; }
+        static int event_create(void** out) { *out = reinterpret_cast<void*>(0x2002); return 0; }
+        static int event_destroy(void* /*e*/) { return 0; }
+        static int event_record(void* /*e*/, void* /*s*/) { return 0; }
+        static int stream_wait_event(void* /*s*/, void* /*e*/) { return 0; }
+        static int host_register(void* /*p*/, size_t /*b*/) { return 0; }
+        static int host_unregister(void* /*p*/) { return 0; }
+    };
+
+    squid::KvPagerOps ops{};
+    ops.memcpy_async = &MockGpu::memcpy_async;
+    ops.stream_create = &MockGpu::stream_create;
+    ops.stream_destroy = &MockGpu::stream_destroy;
+    ops.stream_sync = &MockGpu::stream_sync;
+    ops.event_create = &MockGpu::event_create;
+    ops.event_destroy = &MockGpu::event_destroy;
+    ops.event_record = &MockGpu::event_record;
+    ops.stream_wait_event = &MockGpu::stream_wait_event;
+    ops.host_register = &MockGpu::host_register;
+    ops.host_unregister = &MockGpu::host_unregister;
+
+    // 4 VRAM frames, 2 slices per page: 256 KiB + 256 KiB = 512 KiB/frame -> 1 MiB RAM = 2 RAM frames!
+    constexpr uint32_t kVramFrames = 4;
+    constexpr size_t kSlice0Bytes = 256u * 1024u;
+    constexpr size_t kSlice1Bytes = 256u * 1024u;
+    std::vector<uint8_t> vram_s0(kVramFrames * kSlice0Bytes, 0);
+    std::vector<uint8_t> vram_s1(kVramFrames * kSlice1Bytes, 0);
+
+    squid::KvPageSlice slices[2]{};
+    slices[0] = { vram_s0.data(), kSlice0Bytes, 0 };
+    slices[1] = { vram_s1.data(), kSlice1Bytes, 0 };
+
+    char tmp_dir[] = "/tmp/squid_kv_pager_test_XXXXXX";
+    SQUID_ASSERT(::mkdtemp(tmp_dir) != nullptr);
+
+    squid::KvPagerConfig cfg{};
+    cfg.ram_mb = 1;           // 1 MiB -> 2 RAM frames (frame_bytes = 512 KiB)
+    cfg.nvme_dir = tmp_dir;
+    cfg.nvme_mb = 4;          // 4 MiB -> 8 NVMe slots
+    cfg.quantum_steps = 2;
+
+    squid::KvPager pager;
+    SQUID_ASSERT(pager.init(cfg, ops, kVramFrames, 4, slices, 2));
+    SQUID_ASSERT(pager.is_active());
+    SQUID_ASSERT(pager.vram_cap_pages() == kVramFrames);
+    SQUID_ASSERT(pager.ram_cap_pages() == 2);
+    SQUID_ASSERT(pager.nvme_cap_pages() == 8);
+    SQUID_ASSERT(pager.frame_bytes() == kSlice0Bytes + kSlice1Bytes);
+
+    // Lazy RAM: 0 bytes allocated before first eviction (1 RAM + 1 NVMe staging reserved)
+    {
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.ram_bytes_allocated == 0);
+        SQUID_ASSERT(st.vram_free == kVramFrames);
+        SQUID_ASSERT(st.ram_free == 2);
+        SQUID_ASSERT(st.nvme_free == 8);
+        SQUID_ASSERT(st.logical_free == 12);
+    }
+
+    // (c) init() must reject ram_mb > 0 yielding < 2 RAM frames even when nvme_dir is set,
+    //     and must reject nvme_mb yielding < 2 NVMe slots.
+    {
+        std::vector<uint8_t> big_vram(kVramFrames * (1024u * 1024u), 0);
+        squid::KvPageSlice big_slice[1]{};
+        big_slice[0] = { big_vram.data(), 1024u * 1024u, 0 }; // 1 MiB per frame
+
+        squid::KvPagerConfig bad_ram1{};
+        bad_ram1.ram_mb = 1; // 1 MiB / 1 MiB = 1 RAM frame (< 2)
+        bad_ram1.nvme_dir = tmp_dir;
+        bad_ram1.nvme_mb = 4;
+        squid::KvPager bad_pager;
+        SQUID_ASSERT(!bad_pager.init(bad_ram1, ops, kVramFrames, 4, big_slice, 1));
+        SQUID_ASSERT(!bad_pager.is_active());
+
+        // 2 MiB per frame with ram_mb = 1 -> 0 RAM frames (< 2) with nvme_dir set
+        std::vector<uint8_t> huge_vram(kVramFrames * (2u * 1024u * 1024u), 0);
+        squid::KvPageSlice huge_slice[1]{};
+        huge_slice[0] = { huge_vram.data(), 2u * 1024u * 1024u, 0 };
+        SQUID_ASSERT(!bad_pager.init(bad_ram1, ops, kVramFrames, 4, huge_slice, 1));
+        SQUID_ASSERT(!bad_pager.is_active());
+
+        // Valid RAM (2 frames), but NVMe budget yields only 1 slot (< 2)
+        squid::KvPagerConfig bad_nvme1{};
+        bad_nvme1.ram_mb = 2;
+        bad_nvme1.nvme_dir = tmp_dir;
+        bad_nvme1.nvme_mb = 1; // 1 MiB / 1 MiB = 1 NVMe slot (< 2)
+        SQUID_ASSERT(!bad_pager.init(bad_nvme1, ops, kVramFrames, 4, big_slice, 1));
+        SQUID_ASSERT(!bad_pager.is_active());
+    }
+
+    // Helper to fill / verify deterministic byte patterns in mock VRAM for (slot, logical_page)
+    auto fill_frame = [&](int32_t vf, uint8_t tag) {
+        uint8_t* p0 = vram_s0.data() + static_cast<size_t>(vf) * kSlice0Bytes;
+        uint8_t* p1 = vram_s1.data() + static_cast<size_t>(vf) * kSlice1Bytes;
+        for (size_t i = 0; i < kSlice0Bytes; i += 4096) p0[i] = static_cast<uint8_t>(tag ^ (i >> 12));
+        for (size_t i = 0; i < kSlice1Bytes; i += 4096) p1[i] = static_cast<uint8_t>((tag + 0x55u) ^ (i >> 12));
+        p0[kSlice0Bytes - 1] = tag;
+        p1[kSlice1Bytes - 1] = static_cast<uint8_t>(tag + 0x55u);
+    };
+    auto check_frame = [&](int32_t vf, uint8_t tag) {
+        const uint8_t* p0 = vram_s0.data() + static_cast<size_t>(vf) * kSlice0Bytes;
+        const uint8_t* p1 = vram_s1.data() + static_cast<size_t>(vf) * kSlice1Bytes;
+        for (size_t i = 0; i < kSlice0Bytes; i += 4096) {
+            SQUID_ASSERT(p0[i] == static_cast<uint8_t>(tag ^ (i >> 12)));
+        }
+        for (size_t i = 0; i < kSlice1Bytes; i += 4096) {
+            SQUID_ASSERT(p1[i] == static_cast<uint8_t>((tag + 0x55u) ^ (i >> 12)));
+        }
+        SQUID_ASSERT(p0[kSlice0Bytes - 1] == tag);
+        SQUID_ASSERT(p1[kSlice1Bytes - 1] == static_cast<uint8_t>(tag + 0x55u));
+    };
+
+    // Single sequence exceeding vram_pages cannot fit, but <= vram_pages can fit across tiers
+    SQUID_ASSERT(!pager.can_fit_across_tiers(0, (kVramFrames + 1u) * static_cast<uint32_t>(squid::KV_PAGE_SIZE)));
+    SQUID_ASSERT(pager.can_fit_across_tiers(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE)));
+
+    int32_t pt[4][squid::MAX_KV_PAGES]{};
+    uint32_t np[4]{};
+    bool pt_dirty = false;
+    bool promoted = false;
+
+    // 1. Allocate 3 slots x 2 pages = 6 pages total (> 4 VRAM -> forces VRAM->RAM)
+    for (int s = 0; s < 3; ++s) {
+        pager.pin_slots(1u << s);
+        SQUID_ASSERT(pager.ensure_slot_kv(s, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+        SQUID_ASSERT(np[s] == 2);
+        SQUID_ASSERT(pt_dirty);
+        SQUID_ASSERT(!promoted);
+        pager.mark_dirty_range(s, 0, 2);
+        fill_frame(pt[s][0], static_cast<uint8_t>(0x10 + s * 2));
+        fill_frame(pt[s][1], static_cast<uint8_t>(0x11 + s * 2));
+        pager.unpin_all();
+    }
+    {
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.evict_v2r == 2);
+        SQUID_ASSERT(st.evict_r2n == 0);
+        SQUID_ASSERT(st.ram_bytes_allocated > 0 && st.ram_bytes_allocated <= (cfg.ram_mb << 20));
+    }
+
+    // 2. Allocate slot 3 (2 pages) -> total 8 pages (> 4 VRAM + 2 RAM -> forces RAM->NVMe!)
+    pager.pin_slots(1u << 3);
+    SQUID_ASSERT(pager.ensure_slot_kv(3, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[3], &np[3], &pt_dirty, &promoted));
+    SQUID_ASSERT(np[3] == 2);
+    pager.mark_dirty_range(3, 0, 2);
+    fill_frame(pt[3][0], 0x16);
+    fill_frame(pt[3][1], 0x17);
+    pager.unpin_all();
+    {
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.evict_v2r >= 4);
+        SQUID_ASSERT(st.evict_r2n >= 2);
+    }
+
+    // 3. Promote slot 0 back from NVMe -> RAM -> VRAM and verify bit-exact data across both slices
+    pager.pin_slots(1u << 0);
+    SQUID_ASSERT(pager.ensure_slot_kv(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+    SQUID_ASSERT(promoted);
+    SQUID_ASSERT(pt_dirty);
+    check_frame(pt[0][0], 0x10);
+    check_frame(pt[0][1], 0x11);
+    pager.unpin_all();
+    {
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.promo_n2r >= 2);
+        SQUID_ASSERT(st.promo_r2v >= 2);
+    }
+
+    // 4. Clean-drop check: slot 0 was NOT marked dirty after promotion; evicting it should clean-drop
+    //    (we promote slot 1 and slot 2 to force slot 0 out of VRAM)
+    const uint64_t clean_before = pager.get_stats().clean_drops;
+    for (int s = 1; s <= 2; ++s) {
+        pager.pin_slots(1u << s);
+        SQUID_ASSERT(pager.ensure_slot_kv(s, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+        check_frame(pt[s][0], static_cast<uint8_t>(0x10 + s * 2));
+        check_frame(pt[s][1], static_cast<uint8_t>(0x11 + s * 2));
+        pager.unpin_all();
+    }
+    SQUID_ASSERT(pager.get_stats().clean_drops > clean_before);
+
+    // 5. Verify slot 3 data also survived NVMe round-trip bit-exact
+    pager.pin_slots(1u << 3);
+    SQUID_ASSERT(pager.ensure_slot_kv(3, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[3], &np[3], &pt_dirty, &promoted));
+    check_frame(pt[3][0], 0x16);
+    check_frame(pt[3][1], 0x17);
+    pager.unpin_all();
+
+    // 5b. (d) Dirty-after-promote: promote slot 0, mark dirty & overwrite stale RAM+NVMe shadows,
+    //     push slot 0 all the way back to NVMe, then re-promote and verify newer bytes survive.
+    {
+        pager.pin_slots(1u << 0);
+        SQUID_ASSERT(pager.ensure_slot_kv(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+        check_frame(pt[0][0], 0x10);
+        check_frame(pt[0][1], 0x11);
+        pager.mark_dirty_range(0, 0, 2);
+        fill_frame(pt[0][0], 0xA0);
+        fill_frame(pt[0][1], 0xA1);
+        pager.unpin_all();
+
+        // Touch and mark slots 1, 2, 3 dirty (6 dirty pages > 4 VRAM + 2 RAM) so dirty slot 0
+        // cannot stay resident via clean-drop of other slots and is evicted VRAM -> RAM -> NVMe.
+        const uint64_t r2n_before = pager.get_stats().evict_r2n;
+        for (int s = 1; s <= 3; ++s) {
+            pager.pin_slots(1u << s);
+            SQUID_ASSERT(pager.ensure_slot_kv(s, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+            pager.mark_dirty_range(s, 0, 2);
+            pager.unpin_all();
+        }
+        SQUID_ASSERT(pager.get_stats().evict_r2n > r2n_before);
+
+        // Promote slot 0 back from NVMe -> RAM -> VRAM and verify updated bytes (not stale 0x10/0x11 shadows!)
+        const uint64_t n2r_before = pager.get_stats().promo_n2r;
+        pager.pin_slots(1u << 0);
+        SQUID_ASSERT(pager.ensure_slot_kv(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+        SQUID_ASSERT(promoted);
+        SQUID_ASSERT(pager.get_stats().promo_n2r >= n2r_before + 2);
+        check_frame(pt[0][0], 0xA0);
+        check_frame(pt[0][1], 0xA1);
+        pager.unpin_all();
+    }
+
+    // 6. Pinning protection: pin slots 2 & 3 (all 4 VRAM frames pinned) -> promoting slot 0 must fail safely
+    pager.pin_slots(1u << 2);
+    SQUID_ASSERT(pager.ensure_slot_kv(2, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[2], &np[2], &pt_dirty, &promoted));
+    pager.pin_slots((1u << 2) | (1u << 3));
+    SQUID_ASSERT(pager.ensure_slot_kv(3, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[3], &np[3], &pt_dirty, &promoted));
+    SQUID_ASSERT(!pager.ensure_slot_kv(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+    // Slot 3 VRAM contents remain untouched
+    check_frame(pt[3][0], 0x16);
+    check_frame(pt[3][1], 0x17);
+    pager.unpin_all();
+
+    // 7. Quantum rotation in sched_filter_slots (3 candidates x 2 pages, vram_pages = 4, quantum = 2)
+    //    and slot_id anchoring across candidate list changes mid-window.
+    {
+        const int cands[3] = { 0, 1, 2 };
+        uint32_t need[squid::MAX_BATCH_SLOTS]{};
+        need[0] = 2; need[1] = 2; need[2] = 2; need[3] = 2;
+        int sel1[3]{}, sel2[3]{}, sel3[3]{}, sel4[3]{};
+        const int n1 = pager.sched_filter_slots(cands, 3, need, sel1, true);
+        const int n2 = pager.sched_filter_slots(cands, 3, need, sel2, true);
+        const int n3 = pager.sched_filter_slots(cands, 3, need, sel3, true);
+        SQUID_ASSERT(n1 == 2 && n2 == 2 && n3 == 2);
+        SQUID_ASSERT(sel1[0] == 0 && sel1[1] == 1);
+        SQUID_ASSERT(sel2[0] == 0 && sel2[1] == 1); // still within quantum=2
+        SQUID_ASSERT(sel3[0] == 1 && sel3[1] == 2); // rotated after 2 steps (quantum_head_ == slot 1, tick == 1)
+        // Slot 0 finishes and slot 3 arrives mid-window: quantum_head_ anchored on slot 1 must not shift!
+        const int cands_shifted[3] = { 1, 2, 3 };
+        const int n4 = pager.sched_filter_slots(cands_shifted, 3, need, sel4, true);
+        SQUID_ASSERT(n4 == 2 && sel4[0] == 1 && sel4[1] == 2);
+    }
+
+    // 8. Release all slots -> all free counts return to full usable capacity
+    for (int s = 0; s < 4; ++s) pager.release_slot(s);
+    {
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.vram_free == kVramFrames);
+        SQUID_ASSERT(st.ram_free == 2);
+        SQUID_ASSERT(st.nvme_free == 8);
+        SQUID_ASSERT(st.logical_free == 12);
+    }
+
+    // 9. (a) Partial ensure_slot_kv failure at p > 0 followed by release_slot() restoring 100% of free frames
+    {
+        pager.pin_slots(1u << 0);
+        SQUID_ASSERT(pager.ensure_slot_kv(0, 3u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+        SQUID_ASSERT(np[0] == 3);
+        // Only 1 VRAM frame left free, and slot 0 (3 frames) is pinned.
+        // Slot 1 requesting 2 pages allocates p=0 then fails at p=1!
+        SQUID_ASSERT(!pager.ensure_slot_kv(1, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[1], &np[1], &pt_dirty, &promoted));
+        SQUID_ASSERT(np[1] == 1);
+        SQUID_ASSERT(pager.slot_num_pages(1) == 1);
+        pager.unpin_all();
+        pager.release_slot(1);
+        pager.release_slot(0);
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.vram_free == kVramFrames);
+        SQUID_ASSERT(st.ram_free == 2);
+        SQUID_ASSERT(st.nvme_free == 8);
+        SQUID_ASSERT(st.logical_free == 12);
+    }
+
+    // 10. (b) Fill to max admitted capacity (can_fit_across_tiers boundary = 4 VRAM + 1 RAM + 7 NVMe = 12 pages)
+    //     and rotate all 4 slots (3 pages each) with dirty writes, verifying zero swap deadlock.
+    {
+        for (int s = 0; s < 4; ++s) {
+            SQUID_ASSERT(pager.can_fit_across_tiers(s, 3u * static_cast<uint32_t>(squid::KV_PAGE_SIZE)));
+            pager.pin_slots(1u << s);
+            SQUID_ASSERT(pager.ensure_slot_kv(s, 3u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+            SQUID_ASSERT(np[s] == 3);
+            pager.mark_dirty_range(s, 0, 3);
+            for (uint32_t p = 0; p < 3; ++p) {
+                fill_frame(pt[s][p], static_cast<uint8_t>(0xC0 + s * 3 + p));
+            }
+            pager.unpin_all();
+        }
+        // At exact admitted boundary (12/12 pages): requesting a 13th page must be rejected.
+        SQUID_ASSERT(!pager.can_fit_across_tiers(0, 4u * static_cast<uint32_t>(squid::KV_PAGE_SIZE)));
+
+        // Pass 1: swap every slot in at 100% admitted capacity, verify data, dirty & rewrite.
+        for (int s = 0; s < 4; ++s) {
+            pager.pin_slots(1u << s);
+            SQUID_ASSERT(pager.ensure_slot_kv(s, 3u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+            for (uint32_t p = 0; p < 3; ++p) {
+                check_frame(pt[s][p], static_cast<uint8_t>(0xC0 + s * 3 + p));
+            }
+            pager.mark_dirty_range(s, 0, 3);
+            for (uint32_t p = 0; p < 3; ++p) {
+                fill_frame(pt[s][p], static_cast<uint8_t>(0xD0 + s * 3 + p));
+            }
+            pager.unpin_all();
+        }
+        // Pass 2: swap every slot in again and verify rewritten bytes survived without deadlock.
+        for (int s = 0; s < 4; ++s) {
+            pager.pin_slots(1u << s);
+            SQUID_ASSERT(pager.ensure_slot_kv(s, 3u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+            for (uint32_t p = 0; p < 3; ++p) {
+                check_frame(pt[s][p], static_cast<uint8_t>(0xD0 + s * 3 + p));
+            }
+            pager.unpin_all();
+        }
+        for (int s = 0; s < 4; ++s) pager.release_slot(s);
+        const squid::KvPagerStats st = pager.get_stats();
+        SQUID_ASSERT(st.vram_free == kVramFrames);
+        SQUID_ASSERT(st.ram_free == 2);
+        SQUID_ASSERT(st.nvme_free == 8);
+        SQUID_ASSERT(st.logical_free == 12);
+    }
+
+    pager.deinit();
+    SQUID_ASSERT(!pager.is_active());
+    SQUID_ASSERT(::rmdir(tmp_dir) == 0);
+}
+
 int main() {
     test_json_escape_and_rollback();
     test_json_scanner_and_overflow();
@@ -2302,6 +2646,7 @@ int main() {
     test_qbox_sink_local_retention_and_vram_accounting();
     test_qbox_all_nan_clamping_and_balanced_splitk();
     test_utf8_stop_holdback_and_semif_special_isolation();
+    test_kv_pager_three_tier();
     printf("[test_unit] All C++20 unit tests passed!\n");
     return 0;
 }

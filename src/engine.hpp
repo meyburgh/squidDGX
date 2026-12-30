@@ -5,6 +5,7 @@
 #include "config.hpp"
 #include "direct_io_uring.hpp"
 #include "kernels.hpp"
+#include "kv_pager.hpp"
 #include "vision.hpp"
 #include "vram_arena.hpp"
 #include "weights.hpp"
@@ -415,6 +416,7 @@ struct Engine {
     int32_t current_position = 0;
     VisitInfo schedule[NUM_VISITS]{};
     KVPagePool kv_pool{};
+    KvPager kv_pager{};
     bool identity_page_table_ready = false;
 
     VRAMArena arena{};
@@ -627,6 +629,9 @@ struct Engine {
     LoraCtrlHook lora_ctrl_hook(const LoraRowMap* rm, int layer, int first_stream, int n_streams) const;
 
     bool init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFormat kv_fmt, uint32_t batch_slots = 1, uint32_t qbox_topk_in = 0);
+    // Optional 3-tier KV paging (VRAM -> Host RAM -> NVMe) over the initialized global KV pool.
+    bool init_kv_pager(const KvPagerConfig& cfg);
+    bool can_admit_slot_kv(int slot_id, uint32_t needed_tokens) const;
     // Runtime arena bytes init() would allocate for this context/KV/slot configuration.
     static uint64_t runtime_vram_bytes_for(const LoadedModel* loaded, uint32_t max_ctx, KVFormat kv_fmt, uint32_t batch_slots, uint32_t qbox_topk_in = 0);
     // LoRA arena bytes init_lora() would allocate for max_adapters of rank <= max_rank.

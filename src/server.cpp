@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "direct_io_uring.hpp"
 #include "json_constraint.hpp"
 
 #include "tiger.hpp"
@@ -397,27 +398,36 @@ bool parse_json_text(std::string_view data, size_t& pos, char* out_buf, size_t o
         }
         return (v >= 0xD800 && v <= 0xDFFF) ? v : 0;
     };
+    const size_t max_fixed = (out_cap <= (std::numeric_limits<size_t>::max() - 2) / 6)
+                           ? out_cap * 6 + 2
+                           : std::numeric_limits<size_t>::max();
     std::string fixed = "\"";
+    bool had_unpaired = false;
     size_t p = body_start;
     while (p < data.size() && data[p] != '"') {
-        if (data[p] != '\\') { fixed.push_back(data[p++]); continue; }
-        const uint32_t hi = surrogate_at(p);
-        if (hi == 0) {
-            const size_t n = std::min<size_t>(2, data.size() - p);
-            fixed.append(data.data() + p, n);
-            p += n;
-            continue;
-        }
-        const uint32_t lo = (hi < 0xDC00) ? surrogate_at(p + 6) : 0;
-        if (lo >= 0xDC00) {
-            fixed.append(data.data() + p, 12);
-            p += 12;
+        if (data[p] != '\\') {
+            fixed.push_back(data[p++]);
         } else {
-            fixed += "\\uFFFD";
-            p += 6;
+            const uint32_t hi = surrogate_at(p);
+            if (hi == 0) {
+                const size_t n = std::min<size_t>(2, data.size() - p);
+                fixed.append(data.data() + p, n);
+                p += n;
+            } else {
+                const uint32_t lo = (hi < 0xDC00) ? surrogate_at(p + 6) : 0;
+                if (lo >= 0xDC00) {
+                    fixed.append(data.data() + p, 12);
+                    p += 12;
+                } else {
+                    fixed += "\\uFFFD";
+                    had_unpaired = true;
+                    p += 6;
+                }
+            }
         }
+        if (fixed.size() > max_fixed) return false;
     }
-    if (p >= data.size()) return false;
+    if (p >= data.size() || !had_unpaired) return false;
     fixed.push_back('"');
     pos = p + 1;
     size_t fp = 0;
@@ -547,7 +557,10 @@ bool parse_stop_field(std::string_view data, size_t& pos, StopList& stops) {
     if (!raw.empty() && raw[0] == '"') {
         size_t p = 0;
         if (!parse_json_text(raw, p, tmp, sizeof(tmp), &s)) return false;
-        stops.add(s);
+        if (!s.empty()) {
+            if (stops.count >= kStopSequencesMax) return false;
+            stops.add(s);
+        }
     } else if (!raw.empty() && raw[0] == '[') {
         size_t p = 1;
         while (p < raw.size()) {
@@ -556,7 +569,10 @@ bool parse_stop_field(std::string_view data, size_t& pos, StopList& stops) {
             const size_t item = p;
             if (raw[p] == '"') {
                 if (!parse_json_text(raw, p, tmp, sizeof(tmp), &s)) return false;
-                stops.add(s);
+                if (!s.empty()) {
+                    if (stops.count >= kStopSequencesMax) return false;
+                    stops.add(s);
+                }
             } else {
                 skip_json_value(raw, p);
             }
@@ -774,7 +790,7 @@ struct InklingStreamParser {
         ++pos;
 
         char key_buf[128];
-        std::string name_buf;
+        char name_buf[1025];
         std::string_view name_slice;
         std::string_view args_slice = "{}";
         bool closed = false;
@@ -789,8 +805,7 @@ struct InklingStreamParser {
             skip_ws(raw, pos);
 
             if (k == "name") {
-                name_buf.resize(raw.size());
-                if (!parse_json_text(raw, pos, name_buf.data(), name_buf.size(), &name_slice)) return false;
+                if (!parse_json_text(raw, pos, name_buf, sizeof(name_buf), &name_slice)) return false;
             } else if (k == "args" || k == "arguments") {
                 const size_t start = pos;
                 skip_json_value(raw, pos);
@@ -1747,54 +1762,48 @@ inline float safe_logit(float v) {
 
 // Picks a token for which valid(t) holds, from one step's logits: greedy at temperature 0,
 // otherwise sampled among the best valid candidates with temperature/top_p/top_k.
-// `order` is [VOCAB_UNPADDED] scratch. Returns -1 if no token is valid.
+// Returns -1 if no token is valid.
 template <class Valid>
 int32_t pick_valid_token(const float* logits, int32_t* order, float temperature, float top_p, int32_t top_k,
                          uint64_t& rng, Valid&& valid) {
+    (void)order;
     const int32_t V = VOCAB_UNPADDED;
     const int32_t want = (temperature < 1e-4f) ? 1 : (top_k > 0 ? std::min(top_k, 64) : 64);
-    constexpr int32_t kTop = 2048;
-    auto by_logit = [logits](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
-    std::iota(order, order + V, 0);
-    std::nth_element(order, order + kTop, order + V, by_logit);
-    std::sort(order, order + kTop, by_logit);
     int32_t picked[64];
     int32_t n = 0;
-    for (int32_t i = 0; i < kTop && n < want; ++i) {
-        if (valid(order[i])) picked[n++] = order[i];
-    }
-    if (n == 0) {
-        // Rare: nothing the model favours is valid here. Scan the rest of the vocabulary in O(V).
-        if (want == 1) {
-            int32_t best_id = -1;
-            float best_val = -std::numeric_limits<float>::infinity();
-            for (int32_t i = kTop; i < V; ++i) {
-                const int32_t id = order[i];
-                const float v = safe_logit(logits[id]);
-                if ((best_id < 0 || v > best_val) && valid(id)) {
-                    best_id = id;
-                    best_val = v;
-                }
+    if (want == 1) {
+        int32_t best_id = -1;
+        float best_val = -std::numeric_limits<float>::infinity();
+        for (int32_t id = 0; id < V; ++id) {
+            const float v = safe_logit(logits[id]);
+            if ((best_id < 0 || v > best_val) && valid(id)) {
+                best_id = id;
+                best_val = v;
             }
-            if (best_id >= 0) picked[n++] = best_id;
-        } else {
-            // Min-heap of size <= want (smallest logit at picked[0]).
-            auto min_cmp = [logits](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
-            for (int32_t i = kTop; i < V; ++i) {
-                const int32_t id = order[i];
-                if (n < want) {
-                    if (valid(id)) {
-                        picked[n++] = id;
-                        if (n == want) std::make_heap(picked, picked + n, min_cmp);
-                    }
-                } else if (safe_logit(logits[id]) > safe_logit(logits[picked[0]]) && valid(id)) {
-                    std::pop_heap(picked, picked + n, min_cmp);
-                    picked[n - 1] = id;
-                    std::push_heap(picked, picked + n, min_cmp);
-                }
-            }
-            std::sort(picked, picked + n, by_logit);
         }
+        if (best_id >= 0) picked[n++] = best_id;
+    } else {
+        // Min-heap of size <= want (smallest logit at picked[0]).
+        auto by_logit = [logits](int32_t a, int32_t b) { return safe_logit(logits[a]) > safe_logit(logits[b]); };
+        float heap_min = -std::numeric_limits<float>::infinity();
+        for (int32_t id = 0; id < V; ++id) {
+            const float v = safe_logit(logits[id]);
+            if (n < want) {
+                if (valid(id)) {
+                    picked[n++] = id;
+                    if (n == want) {
+                        std::make_heap(picked, picked + n, by_logit);
+                        heap_min = safe_logit(logits[picked[0]]);
+                    }
+                }
+            } else if (v > heap_min && valid(id)) {
+                std::pop_heap(picked, picked + n, by_logit);
+                picked[n - 1] = id;
+                std::push_heap(picked, picked + n, by_logit);
+                heap_min = safe_logit(logits[picked[0]]);
+            }
+        }
+        std::sort(picked, picked + n, by_logit);
     }
     if (n == 0) return -1;
     if (n == 1) return picked[0];
@@ -1942,8 +1951,8 @@ struct ToolSchemas {
             std::string_view fn_obj = tool_obj;
             (void)extract_raw_field(tool_obj, "function", &fn_obj);
             std::string_view tname, tparams;
-            std::string name_buf(fn_obj.size(), '\0');
-            if (extract_string_field(fn_obj, "name", name_buf.data(), name_buf.size(), &tname) && !tname.empty()) {
+            char name_buf[1025];
+            if (extract_string_field(fn_obj, "name", name_buf, sizeof(name_buf), &tname) && !tname.empty()) {
                 const std::string name(tname);
                 if (!extract_raw_field(fn_obj, "parameters", &tparams)) tparams = {};
                 const bool strict = extract_bool_field(fn_obj, "strict");
@@ -2623,73 +2632,12 @@ void handle_detokenize(
 }
 
 void sha256_hex(std::string_view data, char out_hex[65]) {
-    static constexpr uint32_t kK[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-    };
-    uint32_t h[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-    };
-    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
-    auto compress = [&](const uint8_t blk[64]) {
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(blk[i * 4 + 0]) << 24) |
-                   (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
-                   (static_cast<uint32_t>(blk[i * 4 + 2]) << 8)  |
-                   static_cast<uint32_t>(blk[i * 4 + 3]);
-        }
-        for (int i = 16; i < 64; ++i) {
-            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (int i = 0; i < 64; ++i) {
-            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            const uint32_t ch = (e & f) ^ ((~e) & g);
-            const uint32_t t1 = hh + S1 + ch + kK[i] + w[i];
-            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t t2 = S0 + maj;
-            hh = g; g = f; f = e; e = d + t1;
-            d = c; c = b; b = a; a = t1 + t2;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-    };
-
-    const auto* ptr = reinterpret_cast<const uint8_t*>(data.data());
-    const size_t len = data.size();
-    size_t off = 0;
-    while (len - off >= 64) {
-        compress(ptr + off);
-        off += 64;
-    }
-    uint8_t tail[128]{};
-    const size_t rem = len - off;
-    if (rem > 0) std::memcpy(tail, ptr + off, rem);
-    tail[rem] = 0x80u;
-    const size_t pad_len = (rem < 56) ? 64 : 128;
-    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
-    for (int i = 0; i < 8; ++i) {
-        tail[pad_len - 8 + i] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
-    }
-    compress(tail);
-    if (pad_len == 128) compress(tail + 64);
-
+    uint8_t digest[32];
+    sha256_bytes(data.data(), data.size(), digest);
     static constexpr char kHex[] = "0123456789abcdef";
-    for (int i = 0; i < 8; ++i) {
-        for (int j = 0; j < 8; ++j) {
-            out_hex[i * 8 + j] = kHex[(h[i] >> (28 - j * 4)) & 0xFu];
-        }
+    for (int i = 0; i < 32; ++i) {
+        out_hex[i * 2 + 0] = kHex[(digest[i] >> 4) & 0xFu];
+        out_hex[i * 2 + 1] = kHex[digest[i] & 0xFu];
     }
     out_hex[64] = '\0';
 }

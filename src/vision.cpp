@@ -509,7 +509,10 @@ bool preprocess_image_bytes(const uint8_t* data, size_t len, PreprocessedImage& 
     } else {
         if (len > static_cast<size_t>(INT_MAX)) return false;
         if (!stbi_info_from_memory(data, static_cast<int>(len), &width, &height, &orig_comp)) return false;
-        has_alpha = !(orig_comp == 1 || orig_comp == 3);
+        // stbi_info_from_memory does not inspect PNG tRNS chunks or GIF transparency; only
+        // take the RGB-only fast path for JPEG, which has no alpha or tRNS transparency.
+        const bool is_jpeg = (len >= 2 && data[0] == 0xFF && data[1] == 0xD8);
+        has_alpha = !(is_jpeg && (orig_comp == 1 || orig_comp == 3));
     }
     if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim ||
         static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {

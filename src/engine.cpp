@@ -582,6 +582,9 @@ bool Engine::init(const LoadedModel* loaded, uint32_t max_ctx, bool graphs, KVFo
 }
 
 void Engine::deinit() {
+    if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (aux_stream) CUDA_CHECK(cudaStreamSynchronize(aux_stream));
+    if (lora_stream) CUDA_CHECK(cudaStreamSynchronize(lora_stream));
     if (b1_graph_exec) CUDA_CHECK(cudaGraphExecDestroy(b1_graph_exec));
     for (int i = 0; i <= MTP_MAX_DRAFTS; ++i) {
         if (spec_graph_exec[i]) CUDA_CHECK(cudaGraphExecDestroy(spec_graph_exec[i]));
@@ -792,6 +795,10 @@ bool Engine::can_admit_slot_kv(int slot_id, uint32_t needed_tokens) const {
 }
 
 bool Engine::ensure_slot_kv(int slot_id, uint32_t needed_tokens) {
+    return ensure_slot_kv_written(slot_id, needed_tokens, 0u);
+}
+
+bool Engine::ensure_slot_kv_written(int slot_id, uint32_t needed_tokens, uint32_t written_tokens) {
     SQUID_ASSERT(slot_id >= 0 && static_cast<uint32_t>(slot_id) < max_batch_slots);
     if (kv_pager.is_active()) {
         release_live_prefix_cache(true);
@@ -809,9 +816,13 @@ bool Engine::ensure_slot_kv(int slot_id, uint32_t needed_tokens) {
                 cudaMemcpyHostToDevice, stream));
         }
         if (ok && promoted && qbox_topk > 0u) {
+            const uint32_t completed_toks =
+                (written_tokens / static_cast<uint32_t>(KV_PAGE_SIZE)) * static_cast<uint32_t>(KV_PAGE_SIZE);
             const uint32_t qbox_toks = std::min<uint32_t>(
-                needed_tokens, kv_pool.slot_num_pages[slot_id] * static_cast<uint32_t>(KV_PAGE_SIZE));
-            rebuild_qbox_pages(qbox_toks, d_page_table + static_cast<size_t>(slot_id) * MAX_KV_PAGES);
+                completed_toks, kv_pool.slot_num_pages[slot_id] * static_cast<uint32_t>(KV_PAGE_SIZE));
+            if (qbox_toks > 0u) {
+                rebuild_qbox_pages(qbox_toks, d_page_table + static_cast<size_t>(slot_id) * MAX_KV_PAGES);
+            }
         }
         return ok;
     }
@@ -3406,7 +3417,7 @@ void Engine::ensure_adaptive_graphs() {
     const __half* ds_vs_const[MTP_LAYERS] = {ds_v_scale[0], ds_v_scale[1], ds_v_scale[2]};
     const int32_t* ds_pt0 = (kv_pool.total_pages > 0 && ds_kv_cap[1] == static_cast<int>(context_tokens_max)) ? d_page_table : nullptr;
 
-    if (draft_graph_exec && adaptive_graph_threshold != spec_threshold) {
+    if (draft_graph_exec && draft_graph_threshold != spec_threshold) {
         CUDA_CHECK(cudaGraphExecDestroy(draft_graph_exec));
         draft_graph_exec = nullptr;
     }
@@ -3419,6 +3430,7 @@ void Engine::ensure_adaptive_graphs() {
             split_buf, ds_f_ring, ds_ws, d_drafts, d_draft_conf, spec_threshold,
             d_sample_cfg, d_draft_probs, d_draft_q_sel, d_draft_is_delta, stream, ds_pt0);
         draft_graph_exec = end_capture_and_instantiate(stream);
+        draft_graph_threshold = spec_threshold;
     }
 
     if (!verify_b8_graph_exec) {
@@ -3822,7 +3834,10 @@ int32_t Engine::prefill_slot_chunk(
         KvPager* p;
         ~SinglePinGuard() { if (p && p->is_active()) p->unpin_all(); }
     } pin_guard{&kv_pager};
-    const bool ok_kv = ensure_slot_kv(slot_id, std::min<uint32_t>(start_pos + chunk_len + 16u, context_tokens_max));
+    const bool ok_kv = ensure_slot_kv_written(
+        slot_id,
+        std::min<uint32_t>(start_pos + chunk_len + 16u, context_tokens_max),
+        start_pos);
     SQUID_ASSERT(ok_kv);
     if (kv_pager.is_active()) {
         const uint32_t sp = start_pos / static_cast<uint32_t>(KV_PAGE_SIZE);
@@ -3882,7 +3897,9 @@ int32_t Engine::prefill_slot_chunk(
     }
 
     if (!is_final) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));  // h_batch_h2d is reused by the next call
+        if (sub_iter > 0) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));  // h_batch_h2d is reused by the next call
+        }
         return -1;
     }
 
@@ -3944,7 +3961,10 @@ void Engine::prefill_multi_slot_chunk(
 
     for (int ci = 0; ci < num_chunks; ++ci) {
         const auto& c = chunks[ci];
-        const bool ok_kv = ensure_slot_kv(c.slot_id, std::min<uint32_t>(c.start_pos + c.chunk_len + 16u, context_tokens_max));
+        const bool ok_kv = ensure_slot_kv_written(
+            c.slot_id,
+            std::min<uint32_t>(c.start_pos + c.chunk_len + 16u, context_tokens_max),
+            c.start_pos);
         SQUID_ASSERT(ok_kv);
         if (kv_pager.is_active()) {
             const uint32_t sp = c.start_pos / static_cast<uint32_t>(KV_PAGE_SIZE);
@@ -4291,7 +4311,10 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
         KvPager* p;
         ~Slot0PinGuard() { if (p && p->is_active()) p->unpin_all(); }
     } pin_guard{&kv_pager};
-    const bool ok_kv = ensure_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(pos) + MTP_BLOCK_SIZE + 8u, context_tokens_max));
+    const bool ok_kv = ensure_slot_kv_written(
+        0,
+        std::min<uint32_t>(static_cast<uint32_t>(pos) + MTP_BLOCK_SIZE + 8u, context_tokens_max),
+        static_cast<uint32_t>(pos));
     SQUID_ASSERT(ok_kv);
     if (kv_pager.is_active()) {
         const uint32_t sp = static_cast<uint32_t>(pos) / static_cast<uint32_t>(KV_PAGE_SIZE);
@@ -4325,7 +4348,10 @@ SingleAdaptiveStepOut Engine::step_single_adaptive_slot0(
         CUDA_CHECK(cudaEventRecord(done_event, stream));
         const bool next_draft = (max_rem > 1) && (static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE < context_tokens_max);
         // Ensure pages for the speculative next draft won't exceed allocated pages before launching it
-        if (next_draft && ensure_slot_kv(0, std::min<uint32_t>(static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE + 8u, context_tokens_max))) {
+        if (next_draft && ensure_slot_kv_written(
+                0,
+                std::min<uint32_t>(static_cast<uint32_t>(pos) + 2u * MTP_BLOCK_SIZE + 8u, context_tokens_max),
+                static_cast<uint32_t>(pos))) {
             if (kv_pager.is_active()) {
                 const uint32_t sp = static_cast<uint32_t>(pos) / static_cast<uint32_t>(KV_PAGE_SIZE);
                 const uint32_t ep = (static_cast<uint32_t>(pos) + 2u * static_cast<uint32_t>(MTP_BLOCK_SIZE) + static_cast<uint32_t>(KV_PAGE_SIZE) - 1u) / static_cast<uint32_t>(KV_PAGE_SIZE);
@@ -4388,7 +4414,10 @@ void Engine::step_batch_decode(
         const auto& s = slots[si];
         const int32_t w = static_cast<int32_t>(1u + s.drafts_k);
         SQUID_ASSERT(total_B + w <= MTP_BLOCK_SIZE);
-        const bool ok_kv = ensure_slot_kv(s.slot_id, std::min<uint32_t>(static_cast<uint32_t>(s.pos + w) + 8u, context_tokens_max));
+        const bool ok_kv = ensure_slot_kv_written(
+            s.slot_id,
+            std::min<uint32_t>(static_cast<uint32_t>(s.pos + w) + 8u, context_tokens_max),
+            static_cast<uint32_t>(s.pos));
         SQUID_ASSERT(ok_kv);
         if (kv_pager.is_active()) {
             const uint32_t sp = static_cast<uint32_t>(s.pos) / static_cast<uint32_t>(KV_PAGE_SIZE);
@@ -4679,6 +4708,10 @@ bool Engine::init_lora(int max_adapters, int max_rank, std::string* err) {
     for (int s = 0; s < MAX_BATCH_SLOTS; ++s) h_slot_adapter[s] = -1;
     CUDA_CHECK(cudaMemcpy(d_slot_adapter, h_slot_adapter, MAX_BATCH_SLOTS * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaStreamCreateWithFlags(&lora_stream, cudaStreamNonBlocking));
+    for (int a = 0; a < max_adapters; ++a) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&lora_detach_events[a], cudaEventDisableTiming));
+        lora_detach_recorded[a] = false;
+    }
     lora_max = max_adapters;
     lora_rank = R;
     printf("[lora] %d adapter slots, rank <= %d, %.1f MiB\n", max_adapters, R, static_cast<double>(lora_arena_bytes) / (1 << 20));
@@ -4696,6 +4729,11 @@ void Engine::deinit_lora() {
         g = TargetGraphSet{};
     };
     destroy_set(other_graphs);
+    for (int a = 0; a < LORA_MAX_ADAPTERS; ++a) {
+        if (lora_detach_events[a]) CUDA_CHECK(cudaEventDestroy(lora_detach_events[a]));
+        lora_detach_events[a] = nullptr;
+        lora_detach_recorded[a] = false;
+    }
     if (lora_stream) CUDA_CHECK(cudaStreamDestroy(lora_stream));
     if (h_slot_adapter) CUDA_CHECK(cudaFreeHost(h_slot_adapter));
     if (lora_arena) CUDA_CHECK(cudaFree(lora_arena));
@@ -4731,6 +4769,17 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     // lets this thread's async copies on its own stream proceed.
     cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeRelaxed;
     CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&capture_mode));
+    {
+        bool need_wait = false;
+        {
+            std::lock_guard<std::mutex> lk(lora_slots_mutex());
+            need_wait = lora_detach_recorded[slot];
+            lora_detach_recorded[slot] = false;
+        }
+        if (need_wait && lora_detach_events[slot]) {
+            CUDA_CHECK(cudaStreamWaitEvent(lora_stream, lora_detach_events[slot], 0));
+        }
+    }
     const int R = lora_rank;
     const int r = data.rank;
     for_each_lora_module(lora_layers, [&](int, LoraModule& m) {
@@ -4834,10 +4883,16 @@ void Engine::lora_release(int adapter) {
 void Engine::set_slot_adapter(int slot, int adapter) {
     SQUID_ASSERT(slot >= 0 && slot < MAX_BATCH_SLOTS);
     if (lora_max == 0) { SQUID_ASSERT(adapter < 0); return; }
-    if (h_slot_adapter[slot] == adapter) return;
+    const int prev = h_slot_adapter[slot];
+    if (prev == adapter) return;
     h_slot_adapter[slot] = adapter;
     const int32_t v = adapter; // pageable source: staged before the call returns
     CUDA_CHECK(cudaMemcpyAsync(d_slot_adapter + slot, &v, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    if (prev >= 0 && prev < lora_max && lora_detach_events[prev]) {
+        std::lock_guard<std::mutex> lk(lora_slots_mutex());
+        CUDA_CHECK(cudaEventRecord(lora_detach_events[prev], stream));
+        lora_detach_recorded[prev] = true;
+    }
 }
 
 uint64_t Engine::active_adapter_uid(int slot) const {

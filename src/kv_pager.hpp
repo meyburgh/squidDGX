@@ -189,10 +189,13 @@ private:
     void* dma_event_ = nullptr;
     void* last_dma_stream_ = nullptr;
     bool dma_pending_ = false;
+    uint64_t dma_gen_ = 1;
 
     // Logical page descriptors [MAX_BATCH_SLOTS][MAX_KV_PAGES]
     KvPageDesc* descs_ = nullptr;
     uint32_t slot_pages_count_[MAX_BATCH_SLOTS]{};
+    uint32_t slot_vram_pages_[MAX_BATCH_SLOTS]{};
+    uint64_t slot_lru_tick_[MAX_BATCH_SLOTS]{};
 
     // Tier 1 (VRAM) free stack + reverse owner table
     int32_t* free_vram_ = nullptr;
@@ -207,6 +210,7 @@ private:
     int32_t* free_ram_ = nullptr;
     uint32_t free_ram_cnt_ = 0;
     FrameOwner* ram_owner_ = nullptr;
+    uint64_t* ram_dma_gen_ = nullptr;
 
     // Tier 3 (NVMe) backing file + free stack
     int nvme_fd_ = -1;
@@ -246,6 +250,11 @@ private:
     bool evict_one_ram_to_nvme(void* compute_stream);
     bool reclaim_shadow_nvme_slot();
     bool sync_dma_if_pending(void* compute_stream);
+    bool sync_dma_for_ram_frame(int32_t ram_frame, void* compute_stream);
+    uint64_t effective_lru_tick(int slot, const KvPageDesc& d) const {
+        if (d.state != KvPageState::Vram) return d.lru_tick;
+        return (d.lru_tick >= slot_lru_tick_[slot]) ? d.lru_tick : slot_lru_tick_[slot];
+    }
     bool disable_nvme_direct();
     void publish_stats();
     bool dma_page_v2r(int32_t vram_frame, int32_t ram_frame, void* compute_stream, bool* dma_used);

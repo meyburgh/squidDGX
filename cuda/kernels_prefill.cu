@@ -1106,7 +1106,7 @@ __global__ void p_kv_ring_commit_kernel(
 
 // 1-launch 2D-parallel fused local static sconv (read-only on ring!) + Q/R/K clip + V RMSNorm + BF16 KV store!
 // Replaces 2x 4-CTA serial static_sconv_kernel + attn_prep_store_kernel (eliminates 141.5ms + 57.2ms!).
-// Grid = dim3(64, B), Block = 128
+// Grid = dim3(43, B), Block = 128
 __global__ void __launch_bounds__(128)
 p_local_sconv_prep_store_kernel(
     float* __restrict__ qrgs,
@@ -1142,17 +1142,16 @@ p_local_sconv_prep_store_kernel(
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f);
         __syncthreads();
         qp[tid] = val * factor;
-    } else if (kind_id < 48) {
-        if (tid >= D_REL) return;
-        int h = kind_id - 24;
+    } else if (kind_id < 27) {
+        // 8 R-heads packed into 1 CTA (16 threads/head = half-warp, 128/128 threads active).
+        int h = (kind_id - 24) * 8 + (tid >> 4);
+        int d = tid & 15;
         float* rp = qrgs + (size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL;
-        float val = rp[tid] * __bfloat162float(rel_clip_scale[h * D_REL + tid]);
-        float sq = val * val;
-        #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFu, sq, off);
-        rp[tid] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f);
-    } else if (kind_id < 56) {
-        int h = kind_id - 48;
+        float val = rp[d] * __bfloat162float(rel_clip_scale[h * D_REL + d]);
+        float sq = half_warp_sum(val * val);
+        rp[d] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f);
+    } else if (kind_id < 35) {
+        int h = kind_id - 27;
         int c = h * HEAD_DIM + tid;
         float cur = k_proj[(size_t)b * KV_DIM + c];
         float t2 = (b >= 1) ? k_proj[(size_t)(b - 1) * KV_DIM + c] : ((p >= 1) ? k_ring[((p - 1) & 15) * KV_DIM + c] : 0.0f);
@@ -1169,7 +1168,7 @@ p_local_sconv_prep_store_kernel(
         __syncthreads();
         k_cache[(size_t)(p % kv_cap) * KV_DIM + c] = __float2bfloat16(val * factor);
     } else {
-        int h = kind_id - 56;
+        int h = kind_id - 35;
         int c = h * HEAD_DIM + tid;
         float cur = v_proj[(size_t)b * KV_DIM + c];
         float t2 = (b >= 1) ? v_proj[(size_t)(b - 1) * KV_DIM + c] : ((p >= 1) ? v_ring[((p - 1) & 15) * KV_DIM + c] : 0.0f);
@@ -1190,7 +1189,7 @@ p_local_sconv_prep_store_kernel(
 
 // 1-launch 2D-parallel fused global dynamic sconv (read-only on ring!) + Q/R/K clip (log-pos tau) + V RMSNorm + KV store!
 // Eliminates serial 8-CTA p_dynamic_sconv_kv_inplace_kernel (27.8ms -> 0ms!).
-// Grid = dim3(64, B), Block = 128
+// Grid = dim3(43, B), Block = 128
 template <int KV_FMT>
 __global__ void __launch_bounds__(128)
 p_global_attn_prep_store_kernel(
@@ -1234,17 +1233,16 @@ p_global_attn_prep_store_kernel(
         if (tid == 0) factor = fminf(QK_CLIP / (sqrtf(sm[0] + sm[1] + sm[2] + sm[3]) + 1e-6f), 1.0f) * tau;
         __syncthreads();
         qp[tid] = val * factor;
-    } else if (kind_id < 48) {
-        if (tid >= D_REL) return;
-        int h = kind_id - 24;
+    } else if (kind_id < 27) {
+        // 8 R-heads packed into 1 CTA (16 threads/head = half-warp, 128/128 threads active).
+        int h = (kind_id - 24) * 8 + (tid >> 4);
+        int d = tid & 15;
         float* rp = qrgs + (size_t)b * QRGS_STRIDE + Q_DIM + h * D_REL;
-        float val = rp[tid] * __bfloat162float(rel_clip_scale[h * D_REL + tid]);
-        float sq = val * val;
-        #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFu, sq, off);
-        rp[tid] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f) * tau;
-    } else if (kind_id < 56) {
-        int h = kind_id - 48;
+        float val = rp[d] * __bfloat162float(rel_clip_scale[h * D_REL + d]);
+        float sq = half_warp_sum(val * val);
+        rp[d] = val * fminf(REL_CLIP / (sqrtf(sq) + 1e-6f), 1.0f) * tau;
+    } else if (kind_id < 35) {
+        int h = kind_id - 27;
         int c = h * HEAD_DIM + tid;
         float cur = k_proj[(size_t)b * KV_DIM + c];
         float h1 = (b >= 1) ? k_proj[(size_t)(b - 1) * KV_DIM + c] : ((p >= 1) ? k_ring[((p - 1) & 15) * KV_DIM + c] : 0.0f);
@@ -1263,7 +1261,7 @@ p_global_attn_prep_store_kernel(
         __syncthreads();
         store_kv_head_128<KV_FMT>(val * factor, kv_phys_slot(page_table, p, kv_cap), h, tid, k_cache, k_scale, sm);
     } else {
-        int h = kind_id - 56;
+        int h = kind_id - 35;
         int c = h * HEAD_DIM + tid;
         float cur = v_proj[(size_t)b * KV_DIM + c];
         float h1 = (b >= 1) ? v_proj[(size_t)(b - 1) * KV_DIM + c] : ((p >= 1) ? v_ring[((p - 1) & 15) * KV_DIM + c] : 0.0f);
@@ -1731,7 +1729,7 @@ void launch_prefill_local_sconv_prep_store(
     const __nv_bfloat16* q_clip_scale, const __nv_bfloat16* rel_clip_scale,
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
     int kv_cap, int B, const int32_t* d_pos, cudaStream_t stream) {
-    p_local_sconv_prep_store_kernel<<<dim3(64, B), 128, 0, stream>>>(
+    p_local_sconv_prep_store_kernel<<<dim3(43, B), 128, 0, stream>>>(
         qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, k_ring, v_ring,
         q_clip_scale, rel_clip_scale, k_cache, v_cache, kv_cap, d_pos);
     p_kv_ring_commit_kernel<<<dim3((KV_DIM >> 2) / 256, 2), 256, 0, stream>>>(
@@ -1777,9 +1775,9 @@ void launch_prefill_global_sconv_prep_store(
     const LoraRowMap* lora_rm, const LoraModule* lora_kw, const LoraModule* lora_vw,
     KVPageBox* qbox_pages, bool preserve_global_kv) {
     if (preserve_global_kv) {
-        // SWA bounded replay: clip Q and R (kind_id 0..47) while suppressing global KV & QBox writes
+        // SWA bounded replay: clip Q and R (kind_id 0..26) while suppressing global KV & QBox writes
         // to preserve exact cached global KV entries, then commit trailing k_proj/v_proj into sconv rings.
-        p_global_attn_prep_store_kernel<0><<<dim3(48, B), 128, 0, stream>>>(
+        p_global_attn_prep_store_kernel<0><<<dim3(27, B), 128, 0, stream>>>(
             qrgs, k_proj, v_proj, k_sconv_w, v_sconv_w, nullptr, nullptr, k_ring, v_ring,
             q_clip_scale, rel_clip_scale, k_cache, v_cache, k_scale, v_scale, kv_cap, d_pos, page_table);
         p_kv_ring_commit_kernel<<<dim3((KV_DIM >> 2) / 256, 2), 256, 0, stream>>>(
@@ -1803,7 +1801,7 @@ void launch_prefill_global_sconv_prep_store(
     }
 
     // 2. 1-launch 2D-parallel fused dynamic sconv + Q/R/K clip (log-pos tau) + V RMSNorm + quantized KV store!
-    dim3 grid(64, B);
+    dim3 grid(43, B);
     const int max_touched_pages = (B + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 1;
     if (kv_fmt == KVFormat::FP8) {
         p_global_attn_prep_store_kernel<1><<<grid, 128, 0, stream>>>(

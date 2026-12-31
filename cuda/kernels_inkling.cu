@@ -30,6 +30,22 @@ __device__ __forceinline__ T sel3(const T (&a)[3], int s) {
     return (s == 0) ? a[0] : ((s == 1) ? a[1] : a[2]);
 }
 
+__device__ __forceinline__ float f4_dot(float4 a, float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+__device__ __forceinline__ void store_f4_and_h4(float4 v, float* dst_f, __half* dst_h) {
+    if (dst_f) *reinterpret_cast<float4*>(dst_f) = v;
+    if (dst_h) {
+        __half2 h0 = __floats2half2_rn(v.x, v.y);
+        __half2 h1 = __floats2half2_rn(v.z, v.w);
+        uint2 packed;
+        packed.x = *reinterpret_cast<uint32_t*>(&h0);
+        packed.y = *reinterpret_cast<uint32_t*>(&h1);
+        *reinterpret_cast<uint2*>(dst_h) = packed;
+    }
+}
+
 // Embed lookup + RMSNorm(embed_norm)
 __global__ void embed_norm_kernel(
     const __nv_bfloat16* __restrict__ embed,
@@ -104,8 +120,9 @@ __global__ void rmsnorm_kernel(
 }
 
 // FUSED: partial = rmsnorm(hidden, null) + depth_attn(blocks, partial, queries[s]) + optional rmsnorm(norms[s])!
-// Grid: dim3(B, n_out), Block: 256 threads.
-__global__ void __launch_bounds__(256)
+// 576-thread (18-warp) vectorized float4 register-cached: loads hidden and blocks[] ONCE into registers.
+// Grid: B, Block: 576 threads.
+__global__ void __launch_bounds__(576)
 fused_depth_norm_kernel(
     const float* __restrict__ hidden,
     float* __restrict__ partial_out,
@@ -114,142 +131,138 @@ fused_depth_norm_kernel(
     const float* __restrict__ queries,
     BF16Ptr3 norms,
     MutPtr3 outs,
-    HalfPtr3 outs_h) {
+    HalfPtr3 outs_h,
+    int n_out) {
     int b = blockIdx.x;
-    int s = blockIdx.y;
-    int tid = threadIdx.x;
+    int tid = threadIdx.x; // 0..575
     int lane = tid & 31;
-    int warp = tid >> 5;
+    int warp = tid >> 5;   // 0..17
+    int c4 = tid << 2;     // 0, 4, ..., 2300
 
-    static_assert(HIDDEN == 9 * 256, "fused_depth_norm_kernel assumes HIDDEN == 9 * 256");
-    __shared__ float sm[8];
+    static_assert(HIDDEN == 576 * 4, "fused_depth_norm_kernel assumes HIDDEN == 576 * 4");
+    __shared__ float sm[18];
+    __shared__ float partials[18][8];
+    __shared__ float weights[8];
+    __shared__ float inv_rms;
 
-    const float* hb = hidden + (size_t)b * HIDDEN;
-    float r_partial[9];
-    float sum_sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        int d = tid + i * 256;
-        float v = hb[d];
-        r_partial[i] = v;
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    sum_sq = warp_sum(sum_sq);
+    float4 hv = *reinterpret_cast<const float4*>(hidden + (size_t)b * HIDDEN + c4);
+    float sum_sq = warp_sum(f4_dot(hv, hv));
     if (lane == 0) sm[warp] = sum_sq;
     __syncthreads();
-    __shared__ float inv_rms;
-    if (tid == 0) {
-        float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += sm[i];
-        inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+    if (warp == 0) {
+        float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
+        if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
     }
     __syncthreads();
 
     float ir = inv_rms;
-    float* po = (s == 0 && partial_out) ? (partial_out + (size_t)b * HIDDEN) : nullptr;
-    #pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        int d = tid + i * 256;
-        float pv = r_partial[i] * ir;
-        r_partial[i] = pv;
-        if (po) po[d] = pv;
+    float4 r_part = make_float4(hv.x * ir, hv.y * ir, hv.z * ir, hv.w * ir);
+    if (partial_out) {
+        *reinterpret_cast<float4*>(partial_out + (size_t)b * HIDDEN + c4) = r_part;
     }
 
-    __half* oh_base = sel3(outs_h.p, s);
-    __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN) : nullptr;
-    const __nv_bfloat16* nw = sel3(norms.p, s);
-    float* ob_base = sel3(outs.p, s);
-    float* ob = ob_base ? (ob_base + (size_t)b * HIDDEN) : nullptr;
     if (queries) {
-        const float* q = queries + (size_t)s * HIDDEN;
         const float* blk_b = blocks + (size_t)b * 4 * HIDDEN;
         int n_cand = n_blocks + 1;
-        __shared__ float partials[8][8];
-        __shared__ float weights[8];
-
-        for (int c = 0; c < n_cand; ++c) {
-            float acc = 0.0f;
-            if (c < n_blocks) {
-                const float* src = blk_b + (size_t)c * HIDDEN;
-                #pragma unroll
-                for (int i = 0; i < 9; ++i) {
-                    int d = tid + i * 256;
-                    acc = fmaf(q[d], src[d], acc);
-                }
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 9; ++i) {
-                    int d = tid + i * 256;
-                    acc = fmaf(q[d], r_partial[i], acc);
-                }
-            }
-            acc = warp_sum(acc);
-            if (lane == 0) partials[warp][c] = acc;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            float mx = -1e30f;
-            for (int c = 0; c < n_cand; ++c) {
-                float dot = 0.0f;
-                for (int w = 0; w < 8; ++w) dot += partials[w][c];
-                float lg = dot * INV_SQRT_HIDDEN;
-                weights[c] = lg;
-                mx = fmaxf(mx, lg);
-            }
-            float den = 0.0f;
-            for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
-            float inv_d = 1.0f / den;
-            for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
-        }
-        __syncthreads();
-
-        float r_val[9];
-        float n_sq = 0.0f;
+        float4 r_blk[4];
         #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int d = tid + i * 256;
-            float v = weights[n_blocks] * r_partial[i];
-            for (int c = 0; c < n_blocks; ++c) {
-                v = fmaf(weights[c], blk_b[(size_t)c * HIDDEN + d], v);
+        for (int c = 0; c < 4; ++c) {
+            if (c < n_blocks) {
+                r_blk[c] = *reinterpret_cast<const float4*>(blk_b + (size_t)c * HIDDEN + c4);
             }
-            r_val[i] = v;
-            n_sq = fmaf(v, v, n_sq);
         }
-        if (nw) {
-            n_sq = warp_sum(n_sq);
-            if (lane == 0) sm[warp] = n_sq;
-            __syncthreads();
-            if (tid == 0) {
-                float tot = 0.0f;
-                for (int i = 0; i < 8; ++i) tot += sm[i];
-                inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
-            }
-            __syncthreads();
-            float s2 = inv_rms;
+
+        #pragma unroll 1
+        for (int s = 0; s < n_out; ++s) {
+            float4 qv = *reinterpret_cast<const float4*>(queries + (size_t)s * HIDDEN + c4);
             #pragma unroll
-            for (int i = 0; i < 9; ++i) {
-                int d = tid + i * 256;
-                float v = r_val[i] * s2 * __bfloat162float(nw[d]);
-                if (ob) ob[d] = v;
-                if (oh) oh[d] = __float2half(v);
+            for (int c = 0; c < 4; ++c) {
+                if (c < n_blocks) {
+                    float d = warp_sum(f4_dot(qv, r_blk[c]));
+                    if (lane == 0) partials[warp][c] = d;
+                }
             }
-        } else {
+            {
+                float d = warp_sum(f4_dot(qv, r_part));
+                if (lane == 0) partials[warp][n_blocks] = d;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                float mx = -1e30f;
+                for (int c = 0; c < n_cand; ++c) {
+                    float dot = warp_sum((lane < 18) ? partials[lane][c] : 0.0f);
+                    if (lane == 0) {
+                        float lg = dot * INV_SQRT_HIDDEN;
+                        weights[c] = lg;
+                        mx = fmaxf(mx, lg);
+                    }
+                }
+                if (lane == 0) {
+                    float den = 0.0f;
+                    for (int c = 0; c < n_cand; ++c) { weights[c] = expf(weights[c] - mx); den += weights[c]; }
+                    float inv_d = 1.0f / den;
+                    for (int c = 0; c < n_cand; ++c) weights[c] *= inv_d;
+                }
+            }
+            __syncthreads();
+
+            float wp = weights[n_blocks];
+            float4 v = make_float4(wp * r_part.x, wp * r_part.y, wp * r_part.z, wp * r_part.w);
             #pragma unroll
-            for (int i = 0; i < 9; ++i) {
-                int d = tid + i * 256;
-                float v = r_val[i];
-                if (ob) ob[d] = v;
-                if (oh) oh[d] = __float2half(v);
+            for (int c = 0; c < 4; ++c) {
+                if (c < n_blocks) {
+                    float wc = weights[c];
+                    v.x = fmaf(wc, r_blk[c].x, v.x);
+                    v.y = fmaf(wc, r_blk[c].y, v.y);
+                    v.z = fmaf(wc, r_blk[c].z, v.z);
+                    v.w = fmaf(wc, r_blk[c].w, v.w);
+                }
             }
+
+            const __nv_bfloat16* nw = sel3(norms.p, s);
+            if (nw) {
+                float n_sq = warp_sum(f4_dot(v, v));
+                if (lane == 0) sm[warp] = n_sq;
+                __syncthreads();
+                if (warp == 0) {
+                    float tot = warp_sum((lane < 18) ? sm[lane] : 0.0f);
+                    if (lane == 0) inv_rms = rsqrtf(tot / float(HIDDEN) + RMS_EPS);
+                }
+                __syncthreads();
+                float s2 = inv_rms;
+                uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(nw + c4));
+                const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
+                float2 nf0 = __bfloat1622float2(nb[0]), nf1 = __bfloat1622float2(nb[1]);
+                v.x = v.x * s2 * nf0.x;
+                v.y = v.y * s2 * nf0.y;
+                v.z = v.z * s2 * nf1.x;
+                v.w = v.w * s2 * nf1.y;
+            }
+            float* ob_base = sel3(outs.p, s);
+            float* ob = ob_base ? (ob_base + (size_t)b * HIDDEN + c4) : nullptr;
+            __half* oh_base = sel3(outs_h.p, s);
+            __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN + c4) : nullptr;
+            store_f4_and_h4(v, ob, oh);
         }
     } else {
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int d = tid + i * 256;
-            float v = r_partial[i];
-            if (nw) v = round_bf16(v) * __bfloat162float(nw[d]);
-            if (ob) ob[d] = v;
-            if (oh) oh[d] = __float2half(v);
+        #pragma unroll 1
+        for (int s = 0; s < n_out; ++s) {
+            float4 v = r_part;
+            const __nv_bfloat16* nw = sel3(norms.p, s);
+            if (nw) {
+                uint2 nw4 = __ldg(reinterpret_cast<const uint2*>(nw + c4));
+                const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw4);
+                float2 nf0 = __bfloat1622float2(nb[0]), nf1 = __bfloat1622float2(nb[1]);
+                v.x = round_bf16(v.x) * nf0.x;
+                v.y = round_bf16(v.y) * nf0.y;
+                v.z = round_bf16(v.z) * nf1.x;
+                v.w = round_bf16(v.w) * nf1.y;
+            }
+            float* ob_base = sel3(outs.p, s);
+            float* ob = ob_base ? (ob_base + (size_t)b * HIDDEN + c4) : nullptr;
+            __half* oh_base = sel3(outs_h.p, s);
+            __half* oh = oh_base ? (oh_base + (size_t)b * HIDDEN + c4) : nullptr;
+            store_f4_and_h4(v, ob, oh);
         }
     }
 }
@@ -447,22 +460,6 @@ ctrl_up_merge_batched_kernel(
             float mv = msg[((size_t)s * B + b) * HIDDEN + row];
             o_s[(size_t)b * HIDDEN + row] = (1.0f - fast_tanh(af)) * xv + fast_tanh(ag) * mv;
         }
-    }
-}
-
-__device__ __forceinline__ float f4_dot(float4 a, float4 b) {
-    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
-}
-
-__device__ __forceinline__ void store_f4_and_h4(float4 v, float* dst_f, __half* dst_h) {
-    *reinterpret_cast<float4*>(dst_f) = v;
-    if (dst_h) {
-        __half2 h0 = __floats2half2_rn(v.x, v.y);
-        __half2 h1 = __floats2half2_rn(v.z, v.w);
-        uint2 packed;
-        packed.x = *reinterpret_cast<uint32_t*>(&h0);
-        packed.y = *reinterpret_cast<uint32_t*>(&h1);
-        *reinterpret_cast<uint2*>(dst_h) = packed;
     }
 }
 
@@ -3154,8 +3151,8 @@ void launch_fused_depth_norm(
     BF16Ptr3 np{{norm0, norm1, norm2}};
     MutPtr3 op{{out0, out1, out2}};
     HalfPtr3 ohp{{out_h0, out_h1, out_h2}};
-    fused_depth_norm_kernel<<<dim3(B, n_out), 256, 0, stream>>>(
-        hidden, partial_out, blocks, n_blocks, queries, np, op, ohp);
+    fused_depth_norm_kernel<<<B, 576, 0, stream>>>(
+        hidden, partial_out, blocks, n_blocks, queries, np, op, ohp, n_out);
 }
 
 void launch_controller_merge_batched(
@@ -3349,6 +3346,11 @@ void launch_relative_attention_gated_batched(
     const int32_t* d_page_table, cudaStream_t stream, int ctx_bucket,
     const KVPageBox* qbox_pages, int32_t* qbox_sel_pages, int32_t* qbox_sel_counts,
     int qbox_topk, int qbox_sel_stride) {
+    if (B > MAX_VERIFY_B || max_seq_width > MAX_VERIFY_B) {
+        fprintf(stderr, "Unsupported batch size B=%d or max_seq_width=%d (MAX_VERIFY_B=%d) in launch_relative_attention_gated_batched\n",
+                B, max_seq_width, MAX_VERIFY_B);
+        std::abort();
+    }
     if (kv_fmt == KVFormat::FP8) {
         dispatch_relative_attention_batched_fmt<1>(qrgs, rel_proj, k_cache, v_cache, k_scale, v_scale, split_buf, out_gated, out_gated_h, kv_cap, window, B, num_seqs, max_seq_width, d_seq_meta, d_tok_meta, d_page_table, ctx_bucket, qbox_pages, qbox_sel_pages, qbox_sel_counts, qbox_topk, qbox_sel_stride, stream);
     } else if (kv_fmt == KVFormat::Q4) {

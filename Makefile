@@ -84,7 +84,7 @@ $(BUILD_DIR)/test_json_schema: $(BUILD_DIR)/cpp_json_constraint.o
 $(BUILD_DIR)/test_tokenizer_unicode: $(BUILD_DIR)/cpp_tokenizer.o
 $(BUILD_DIR)/test_io: $(BUILD_DIR)/cpp_direct_io_uring.o
 $(BUILD_DIR)/test_vision: $(BUILD_DIR)/cpp_vision.o
-$(BUILD_DIR)/test_server: $(BUILD_DIR)/test_engine_stub.o $(BUILD_DIR)/cpp_server.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o $(BUILD_DIR)/cpp_kv_pager.o
+$(BUILD_DIR)/test_server: $(BUILD_DIR)/test_engine_stub.o $(BUILD_DIR)/cpp_server.o $(BUILD_DIR)/cpp_tokenizer.o $(BUILD_DIR)/cpp_json_constraint.o $(BUILD_DIR)/cpp_direct_io_uring.o $(BUILD_DIR)/cpp_kv_pager.o
 $(BUILD_DIR)/test_vision: TEST_LIBS := -lwebp -lcurl
 
 $(BUILD_DIR)/test_server.o $(BUILD_DIR)/test_engine_stub.o: $(wildcard tests/server_stub/*.hpp)

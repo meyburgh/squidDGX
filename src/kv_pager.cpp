@@ -228,7 +228,8 @@ bool KvPager::init(const KvPagerConfig& cfg,
         ram_slabs_ = static_cast<RamSlab*>(std::calloc(ram_slab_cap_, sizeof(RamSlab)));
         free_ram_ = static_cast<int32_t*>(std::calloc(ram_pages_, sizeof(int32_t)));
         ram_owner_ = static_cast<FrameOwner*>(std::calloc(ram_pages_, sizeof(FrameOwner)));
-        if (!ram_slabs_ || !free_ram_ || !ram_owner_) {
+        ram_dma_gen_ = static_cast<uint64_t*>(std::calloc(ram_pages_, sizeof(uint64_t)));
+        if (!ram_slabs_ || !free_ram_ || !ram_owner_ || !ram_dma_gen_) {
             deinit();
             return false;
         }
@@ -291,12 +292,13 @@ void KvPager::deinit() {
         (void)ops_.stream_destroy(dma_stream_);
         dma_stream_ = nullptr;
     }
-    std::free(descs_);      descs_ = nullptr;
-    std::free(free_vram_);  free_vram_ = nullptr;
-    std::free(vram_owner_); vram_owner_ = nullptr;
-    std::free(free_ram_);   free_ram_ = nullptr;
-    std::free(ram_owner_);  ram_owner_ = nullptr;
-    std::free(free_nvme_);  free_nvme_ = nullptr;
+    std::free(descs_);       descs_ = nullptr;
+    std::free(free_vram_);   free_vram_ = nullptr;
+    std::free(vram_owner_);  vram_owner_ = nullptr;
+    std::free(free_ram_);    free_ram_ = nullptr;
+    std::free(ram_owner_);   ram_owner_ = nullptr;
+    std::free(ram_dma_gen_); ram_dma_gen_ = nullptr;
+    std::free(free_nvme_);   free_nvme_ = nullptr;
 
     active_ = false;
     vram_pages_ = 0;
@@ -313,7 +315,12 @@ void KvPager::deinit() {
     nvme_direct_ = false;
     num_slices_ = 0;
     frame_bytes_ = 0;
-    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) slot_pages_count_[s] = 0;
+    dma_gen_ = 1;
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        slot_pages_count_[s] = 0;
+        slot_vram_pages_[s] = 0;
+        slot_lru_tick_[s] = 0;
+    }
     evict_v2r_ = 0;
     evict_r2n_ = 0;
     promo_r2v_ = 0;
@@ -344,8 +351,11 @@ KvPager& KvPager::operator=(KvPager&& other) noexcept {
     dma_event_ = other.dma_event_;
     last_dma_stream_ = other.last_dma_stream_;
     dma_pending_ = other.dma_pending_;
+    dma_gen_ = other.dma_gen_;
     descs_ = other.descs_;
     std::memcpy(slot_pages_count_, other.slot_pages_count_, sizeof(slot_pages_count_));
+    std::memcpy(slot_vram_pages_, other.slot_vram_pages_, sizeof(slot_vram_pages_));
+    std::memcpy(slot_lru_tick_, other.slot_lru_tick_, sizeof(slot_lru_tick_));
     free_vram_ = other.free_vram_;
     free_vram_cnt_ = other.free_vram_cnt_;
     vram_owner_ = other.vram_owner_;
@@ -356,6 +366,7 @@ KvPager& KvPager::operator=(KvPager&& other) noexcept {
     free_ram_ = other.free_ram_;
     free_ram_cnt_ = other.free_ram_cnt_;
     ram_owner_ = other.ram_owner_;
+    ram_dma_gen_ = other.ram_dma_gen_;
     nvme_fd_ = other.nvme_fd_;
     nvme_direct_ = other.nvme_direct_;
     nvme_path_ = std::move(other.nvme_path_);
@@ -381,12 +392,14 @@ KvPager& KvPager::operator=(KvPager&& other) noexcept {
     other.dma_event_ = nullptr;
     other.last_dma_stream_ = nullptr;
     other.dma_pending_ = false;
+    other.dma_gen_ = 1;
     other.descs_ = nullptr;
     other.free_vram_ = nullptr;
     other.vram_owner_ = nullptr;
     other.ram_slabs_ = nullptr;
     other.free_ram_ = nullptr;
     other.ram_owner_ = nullptr;
+    other.ram_dma_gen_ = nullptr;
     other.nvme_fd_ = -1;
     other.nvme_path_.clear();
     other.free_nvme_ = nullptr;
@@ -403,7 +416,11 @@ KvPager& KvPager::operator=(KvPager&& other) noexcept {
     other.promo_r2v_ = 0;
     other.promo_n2r_ = 0;
     other.clean_drops_ = 0;
-    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) other.slot_pages_count_[s] = 0;
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        other.slot_pages_count_[s] = 0;
+        other.slot_vram_pages_[s] = 0;
+        other.slot_lru_tick_[s] = 0;
+    }
     publish_stats();
     other.publish_stats();
     return *this;
@@ -423,7 +440,15 @@ void KvPager::reset_all() {
     for (size_t i = 0; i < total_descs; ++i) {
         descs_[i] = KvPageDesc{};
     }
-    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) slot_pages_count_[s] = 0;
+    for (int s = 0; s < MAX_BATCH_SLOTS; ++s) {
+        slot_pages_count_[s] = 0;
+        slot_vram_pages_[s] = 0;
+        slot_lru_tick_[s] = 0;
+    }
+    dma_gen_ = 1;
+    if (ram_dma_gen_ && ram_pages_ > 0) {
+        std::memset(ram_dma_gen_, 0, static_cast<size_t>(ram_pages_) * sizeof(uint64_t));
+    }
 
     free_vram_cnt_ = vram_pages_;
     for (uint32_t i = 0; i < vram_pages_; ++i) {
@@ -498,7 +523,17 @@ bool KvPager::sync_dma_if_pending(void* compute_stream) {
     }
     dma_pending_ = false;
     last_dma_stream_ = nullptr;
+    ++dma_gen_;
     return true;
+}
+
+bool KvPager::sync_dma_for_ram_frame(int32_t ram_frame, void* compute_stream) {
+    if (!dma_pending_) return true;
+    if (ram_frame >= 0 && static_cast<uint32_t>(ram_frame) < ram_pages_ &&
+        ram_dma_gen_ && ram_dma_gen_[ram_frame] < dma_gen_) {
+        return true;
+    }
+    return sync_dma_if_pending(compute_stream);
 }
 
 bool KvPager::disable_nvme_direct() {
@@ -612,6 +647,9 @@ bool KvPager::dma_page_v2r(int32_t vram_frame, int32_t ram_frame, void* compute_
     *dma_used = true;
     dma_pending_ = true;
     last_dma_stream_ = xfer_stream;
+    if (ram_dma_gen_ && ram_frame >= 0 && static_cast<uint32_t>(ram_frame) < ram_pages_) {
+        ram_dma_gen_[ram_frame] = dma_gen_;
+    }
     for (uint32_t i = 0; i < num_slices_; ++i) {
         const auto& sl = slices_[i];
         const uint8_t* dev_src = static_cast<const uint8_t*>(sl.dev_base) +
@@ -635,6 +673,9 @@ bool KvPager::dma_page_r2v(int32_t ram_frame, int32_t vram_frame, void* compute_
     *dma_used = true;
     dma_pending_ = true;
     last_dma_stream_ = xfer_stream;
+    if (ram_dma_gen_ && ram_frame >= 0 && static_cast<uint32_t>(ram_frame) < ram_pages_) {
+        ram_dma_gen_[ram_frame] = dma_gen_;
+    }
     for (uint32_t i = 0; i < num_slices_; ++i) {
         const auto& sl = slices_[i];
         uint8_t* dev_dst = static_cast<uint8_t*>(sl.dev_base) +
@@ -659,13 +700,14 @@ bool KvPager::reclaim_shadow_nvme_slot() {
             const KvPageDesc& d = desc(static_cast<int>(s), p);
             if (d.nvme_slot < 0 || d.state == KvPageState::Nvme) continue;
             const bool stale = (d.vram_dirty != 0 || d.ram_dirty != 0);
+            const uint64_t tick = effective_lru_tick(static_cast<int>(s), d);
             if (best_s < 0 ||
                 (stale && !best_stale) ||
-                (stale == best_stale && d.lru_tick < best_tick)) {
+                (stale == best_stale && tick < best_tick)) {
                 best_s = static_cast<int>(s);
                 best_p = p;
                 best_stale = stale;
-                best_tick = d.lru_tick;
+                best_tick = tick;
             }
         }
     }
@@ -699,8 +741,9 @@ bool KvPager::evict_one_ram_to_nvme(void* compute_stream) {
             if (ow.slot < 0) continue;
             const KvPageDesc& d = desc(ow.slot, static_cast<uint32_t>(ow.page));
             if (d.state != KvPageState::Vram && d.nvme_slot < 0 && (nvme_pages_ == 0 || free_nvme_cnt_ == 0)) continue;
-            if (d.lru_tick < best_tick) {
-                best_tick = d.lru_tick;
+            const uint64_t tick = effective_lru_tick(ow.slot, d);
+            if (tick < best_tick) {
+                best_tick = tick;
                 best_rf = static_cast<int32_t>(rf);
             }
         }
@@ -728,8 +771,8 @@ bool KvPager::evict_one_ram_to_nvme(void* compute_stream) {
     }
 
     if (d.ram_dirty || d.nvme_slot < 0) {
-        // Ensure any in-flight async DMA has completed before CPU pwrite reads this RAM frame.
-        if (!sync_dma_if_pending(compute_stream)) return false;
+        // Ensure any in-flight async DMA on this RAM frame has completed before CPU pwrite reads it.
+        if (!sync_dma_for_ram_frame(victim_rf, compute_stream)) return false;
 
         int32_t nslot = d.nvme_slot;
         const bool alloc_new = (nslot < 0);
@@ -762,11 +805,12 @@ bool KvPager::evict_one_vram_to_ram(void* compute_stream, bool* dma_used) {
         if (pinned_mask_ & (1u << ow.slot)) continue;
         const KvPageDesc& d = desc(ow.slot, static_cast<uint32_t>(ow.page));
         const bool clean = (!d.vram_dirty && (d.ram_frame >= 0 || d.nvme_slot >= 0));
+        const uint64_t tick = effective_lru_tick(ow.slot, d);
         if (victim_vf < 0 ||
             (clean && !best_is_clean) ||
-            (clean == best_is_clean && d.lru_tick < best_tick)) {
+            (clean == best_is_clean && tick < best_tick)) {
             victim_vf = static_cast<int32_t>(vf);
-            best_tick = d.lru_tick;
+            best_tick = tick;
             best_is_clean = clean;
         }
     }
@@ -777,8 +821,10 @@ bool KvPager::evict_one_vram_to_ram(void* compute_stream, bool* dma_used) {
 
     if (!d.vram_dirty && (d.ram_frame >= 0 || d.nvme_slot >= 0)) {
         // Clean-drop: O(1), zero D2H traffic!
+        d.lru_tick = effective_lru_tick(ow.slot, d);
         d.vram_frame = -1;
         d.state = (d.ram_frame >= 0) ? KvPageState::Ram : KvPageState::Nvme;
+        --slot_vram_pages_[ow.slot];
         free_vram_frame(victim_vf);
         ++clean_drops_;
         return true;
@@ -796,11 +842,13 @@ bool KvPager::evict_one_vram_to_ram(void* compute_stream, bool* dma_used) {
         return false;
     }
 
+    d.lru_tick = effective_lru_tick(ow.slot, d);
     d.vram_frame = -1;
     d.ram_frame = rf;
     d.vram_dirty = 0;
     d.ram_dirty = 1;
     d.state = KvPageState::Ram;
+    --slot_vram_pages_[ow.slot];
     ram_owner_[rf] = ow;
     free_vram_frame(victim_vf);
     ++evict_v2r_;
@@ -853,6 +901,13 @@ bool KvPager::ensure_slot_kv(int slot,
     if (need_n_u64 > static_cast<uint64_t>(vram_pages_)) return false;
     const uint32_t need_n = static_cast<uint32_t>(need_n_u64);
 
+    // O(1) steady-state decode fast path: all pages of this slot are already resident in VRAM.
+    if (need_n <= slot_pages_count_[slot] && slot_vram_pages_[slot] == slot_pages_count_[slot]) {
+        slot_lru_tick_[slot] = ++lru_clock_;
+        if (slot_num_pages_out) *slot_num_pages_out = slot_pages_count_[slot];
+        return true;
+    }
+
     // Temporarily ensure this slot is pinned while we bring its pages into VRAM.
     const uint32_t saved_pin = pinned_mask_;
     pinned_mask_ |= (1u << slot);
@@ -884,6 +939,7 @@ bool KvPager::ensure_slot_kv(int slot,
             d.state = KvPageState::Vram;
             d.vram_frame = vf;
             d.vram_dirty = 1;
+            ++slot_vram_pages_[slot];
             vram_owner_[vf] = {static_cast<int16_t>(slot), static_cast<int16_t>(p)};
             slot_pages_out[p] = vf;
             if (p + 1u > slot_pages_count_[slot]) {
@@ -905,7 +961,7 @@ bool KvPager::ensure_slot_kv(int slot,
                 }
             }
             // Ensure any in-flight async DMA on this RAM frame finishes before CPU pread overwrites it.
-            if (!sync_dma_if_pending(compute_stream)) {
+            if (!sync_dma_for_ram_frame(rf, compute_stream)) {
                 if (new_rf) free_ram_frame(rf);
                 ok = false;
                 break;
@@ -939,6 +995,7 @@ bool KvPager::ensure_slot_kv(int slot,
             d.vram_frame = vf;
             d.vram_dirty = 0; // clean vs RAM shadow copy until written!
             d.state = KvPageState::Vram;
+            ++slot_vram_pages_[slot];
             vram_owner_[vf] = {static_cast<int16_t>(slot), static_cast<int16_t>(p)};
             slot_pages_out[p] = vf;
             pt_dirty = true;
@@ -986,6 +1043,7 @@ void KvPager::release_slot(int slot) {
         }
         dma_pending_ = false;
         last_dma_stream_ = nullptr;
+        ++dma_gen_;
     }
     for (uint32_t p = 0; p < n; ++p) {
         KvPageDesc& d = desc(slot, p);
@@ -995,6 +1053,8 @@ void KvPager::release_slot(int slot) {
         d = KvPageDesc{};
     }
     slot_pages_count_[slot] = 0;
+    slot_vram_pages_[slot] = 0;
+    slot_lru_tick_[slot] = 0;
     pinned_mask_ &= ~(1u << slot);
     publish_stats();
 }

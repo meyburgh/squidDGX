@@ -2279,13 +2279,14 @@ void test_utf8_stop_holdback_and_semif_special_isolation() {
 static void test_kv_pager_three_tier() {
     // Mock GPU/DMA ops backed by plain host memory so all 3 tiers run deterministically under Valgrind.
     struct MockGpu {
+        static uint64_t& sync_count() { static uint64_t n = 0; return n; }
         static int memcpy_async(void* dst, const void* src, size_t bytes, int /*kind*/, void* /*stream*/) {
             std::memcpy(dst, src, bytes);
             return 0;
         }
         static int stream_create(void** out) { *out = reinterpret_cast<void*>(0x1001); return 0; }
         static int stream_destroy(void* /*s*/) { return 0; }
-        static int stream_sync(void* /*s*/) { return 0; }
+        static int stream_sync(void* /*s*/) { ++sync_count(); return 0; }
         static int event_create(void** out) { *out = reinterpret_cast<void*>(0x2002); return 0; }
         static int event_destroy(void* /*e*/) { return 0; }
         static int event_record(void* /*e*/, void* /*s*/) { return 0; }
@@ -2293,6 +2294,7 @@ static void test_kv_pager_three_tier() {
         static int host_register(void* /*p*/, size_t /*b*/) { return 0; }
         static int host_unregister(void* /*p*/) { return 0; }
     };
+    MockGpu::sync_count() = 0;
 
     squid::KvPagerOps ops{};
     ops.memcpy_async = &MockGpu::memcpy_async;
@@ -2612,6 +2614,64 @@ static void test_kv_pager_three_tier() {
         SQUID_ASSERT(st.ram_free == 2);
         SQUID_ASSERT(st.nvme_free == 8);
         SQUID_ASSERT(st.logical_free == 12);
+    }
+
+    // 11. O(1) resident fast path + LRU accuracy + per-RAM-frame DMA sync avoidance:
+    //     Fill VRAM with slot 0 (older) and slot 1 (newer), then hit slot 0 on the O(1) fast path.
+    //     Allocating slot 2 must evict slot 1 (LRU), keeping slot 0 resident in VRAM.
+    {
+        for (int s = 0; s < 2; ++s) {
+            pager.pin_slots(1u << s);
+            SQUID_ASSERT(pager.ensure_slot_kv(s, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[s], &np[s], &pt_dirty, &promoted));
+            pager.mark_dirty_range(s, 0, 2);
+            fill_frame(pt[s][0], static_cast<uint8_t>(0xE0 + s * 2));
+            fill_frame(pt[s][1], static_cast<uint8_t>(0xE1 + s * 2));
+            pager.unpin_all();
+        }
+        // Hit slot 0 on the O(1) resident fast path -> must bump slot 0's LRU tick past slot 1!
+        pager.pin_slots(1u << 0);
+        SQUID_ASSERT(pager.ensure_slot_kv(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+        SQUID_ASSERT(!pt_dirty);
+        SQUID_ASSERT(!promoted);
+        SQUID_ASSERT(np[0] == 2);
+        pager.unpin_all();
+
+        // Allocate slot 2 (2 pages) -> must evict slot 1 (LRU), leaving slot 0 resident in VRAM.
+        pager.pin_slots(1u << 2);
+        SQUID_ASSERT(pager.ensure_slot_kv(2, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[2], &np[2], &pt_dirty, &promoted));
+        pager.mark_dirty_range(2, 0, 2);
+        fill_frame(pt[2][0], 0xE4);
+        fill_frame(pt[2][1], 0xE5);
+        pager.unpin_all();
+
+        // Slot 0 must still hit the O(1) resident fast path (not evicted!).
+        pager.pin_slots(1u << 0);
+        SQUID_ASSERT(pager.ensure_slot_kv(0, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[0], &np[0], &pt_dirty, &promoted));
+        SQUID_ASSERT(!pt_dirty);
+        SQUID_ASSERT(!promoted);
+        check_frame(pt[0][0], 0xE0);
+        check_frame(pt[0][1], 0xE1);
+        pager.unpin_all();
+
+        // Push slot 1 to NVMe by allocating slot 3 (dirty), then release slot 2 & 3 so 2 clean RAM frames are free.
+        pager.pin_slots(1u << 3);
+        SQUID_ASSERT(pager.ensure_slot_kv(3, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[3], &np[3], &pt_dirty, &promoted));
+        pager.mark_dirty_range(3, 0, 2);
+        pager.unpin_all();
+        pager.release_slot(2);
+        pager.release_slot(3);
+        // Slot 1 is now in NVMe, 2 clean RAM frames and 2 VRAM frames are free (and dma_gen_ advanced on release_slot).
+        // Promoting both pages of slot 1 from NVMe into the 2 clean RAM frames must NOT force a mid-loop stream_sync!
+        const uint64_t syncs_before = MockGpu::sync_count();
+        pager.pin_slots(1u << 1);
+        SQUID_ASSERT(pager.ensure_slot_kv(1, 2u * static_cast<uint32_t>(squid::KV_PAGE_SIZE), nullptr, pt[1], &np[1], &pt_dirty, &promoted));
+        SQUID_ASSERT(promoted);
+        SQUID_ASSERT(MockGpu::sync_count() == syncs_before);
+        check_frame(pt[1][0], 0xE2);
+        check_frame(pt[1][1], 0xE3);
+        pager.unpin_all();
+
+        for (int s = 0; s < 4; ++s) pager.release_slot(s);
     }
 
     pager.deinit();

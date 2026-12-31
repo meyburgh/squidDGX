@@ -133,15 +133,16 @@ __global__ void vis_layernorm_kernel(
     }
     sum = warp_sum(sum);
     __shared__ float sm[8];
+    __shared__ float s_mean, s_inv_std;
     if (lane == 0) sm[warp] = sum;
     __syncthreads();
     if (warp == 0) {
         float t = (lane < 8) ? sm[lane] : 0.0f;
         t = warp_sum(t);
-        if (lane == 0) sm[0] = t * (1.0f / static_cast<float>(VIS_HIDDEN));
+        if (lane == 0) s_mean = t * (1.0f / static_cast<float>(VIS_HIDDEN));
     }
     __syncthreads();
-    const float mean = sm[0];
+    const float mean = s_mean;
 
     float var_sum = 0.0f;
     #pragma unroll
@@ -156,10 +157,10 @@ __global__ void vis_layernorm_kernel(
     if (warp == 0) {
         float t = (lane < 8) ? sm[lane] : 0.0f;
         t = warp_sum(t);
-        if (lane == 0) sm[0] = rsqrtf(t * (1.0f / static_cast<float>(VIS_HIDDEN)) + VIS_LN_EPS);
+        if (lane == 0) s_inv_std = rsqrtf(t * (1.0f / static_cast<float>(VIS_HIDDEN)) + VIS_LN_EPS);
     }
     __syncthreads();
-    const float inv_std = sm[0];
+    const float inv_std = s_inv_std;
 
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -206,26 +207,30 @@ __global__ void vis_add_bias_rope_qkv_kernel(
     float sn, cs;
     __sincosf(angle, &sn, &cs);
 
-    const int d0 = 2 * p;
-    const int d1 = 2 * p + 1;
-    const int c0 = h * VIS_HEAD_DIM + d0;
-    const int c1 = h * VIS_HEAD_DIM + d1;
-    const __nv_bfloat16* row_in = qkv_in + (size_t)s * (3 * VIS_HIDDEN);
+    const int pair_idx = h * (VIS_HEAD_DIM / 2) + p;
+    constexpr int HIDDEN_PAIRS = VIS_HIDDEN / 2;
+    const __nv_bfloat162* row_in2 = reinterpret_cast<const __nv_bfloat162*>(qkv_in + (size_t)s * (3 * VIS_HIDDEN));
+    const __nv_bfloat162* qkv_b2  = reinterpret_cast<const __nv_bfloat162*>(qkv_b);
 
-    float q0 = __bfloat162float(row_in[c0]) + __bfloat162float(qkv_b[c0]);
-    float q1 = __bfloat162float(row_in[c1]) + __bfloat162float(qkv_b[c1]);
-    float k0 = __bfloat162float(row_in[VIS_HIDDEN + c0]) + __bfloat162float(qkv_b[VIS_HIDDEN + c0]);
-    float k1 = __bfloat162float(row_in[VIS_HIDDEN + c1]) + __bfloat162float(qkv_b[VIS_HIDDEN + c1]);
-    float v0 = __bfloat162float(row_in[2 * VIS_HIDDEN + c0]) + __bfloat162float(qkv_b[2 * VIS_HIDDEN + c0]);
-    float v1 = __bfloat162float(row_in[2 * VIS_HIDDEN + c1]) + __bfloat162float(qkv_b[2 * VIS_HIDDEN + c1]);
+    float2 qi = __bfloat1622float2(row_in2[pair_idx]);
+    float2 qb = __bfloat1622float2(__ldg(&qkv_b2[pair_idx]));
+    float q0 = qi.x + qb.x;
+    float q1 = qi.y + qb.y;
 
-    const size_t dst_off = ((size_t)h * S + s) * VIS_HEAD_DIM;
-    q_out[dst_off + d0] = __float2bfloat16(q0 * cs - q1 * sn);
-    q_out[dst_off + d1] = __float2bfloat16(q1 * cs + q0 * sn);
-    k_out[dst_off + d0] = __float2bfloat16(k0 * cs - k1 * sn);
-    k_out[dst_off + d1] = __float2bfloat16(k1 * cs + k0 * sn);
-    v_out[dst_off + d0] = __float2bfloat16(v0);
-    v_out[dst_off + d1] = __float2bfloat16(v1);
+    float2 ki = __bfloat1622float2(row_in2[HIDDEN_PAIRS + pair_idx]);
+    float2 kb = __bfloat1622float2(__ldg(&qkv_b2[HIDDEN_PAIRS + pair_idx]));
+    float k0 = ki.x + kb.x;
+    float k1 = ki.y + kb.y;
+
+    float2 vi = __bfloat1622float2(row_in2[2 * HIDDEN_PAIRS + pair_idx]);
+    float2 vb = __bfloat1622float2(__ldg(&qkv_b2[2 * HIDDEN_PAIRS + pair_idx]));
+    float v0 = vi.x + vb.x;
+    float v1 = vi.y + vb.y;
+
+    const size_t dst_pair = ((size_t)h * S + s) * (VIS_HEAD_DIM / 2) + p;
+    reinterpret_cast<__nv_bfloat162*>(q_out)[dst_pair] = __floats2bfloat162_rn(q0 * cs - q1 * sn, q1 * cs + q0 * sn);
+    reinterpret_cast<__nv_bfloat162*>(k_out)[dst_pair] = __floats2bfloat162_rn(k0 * cs - k1 * sn, k1 * cs + k0 * sn);
+    reinterpret_cast<__nv_bfloat162*>(v_out)[dst_pair] = __floats2bfloat162_rn(v0, v1);
 }
 
 // Bidirectional tensor-core FlashAttention for VIS_HEAD_DIM=64 (O(S) memory, online softmax).

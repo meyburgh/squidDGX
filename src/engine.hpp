@@ -432,6 +432,7 @@ struct Engine {
     cudaGraphExec_t draft_graph_exec = nullptr;
     cudaGraphExec_t verify_b8_graph_exec = nullptr;
     AdaptiveGraph* adaptive_graph = nullptr;
+    float draft_graph_threshold = -1.0f;
     float adaptive_graph_threshold = -1.0f;
     float spec_threshold = 0.75f;
     bool use_prompt_lookup = true;
@@ -601,6 +602,8 @@ struct Engine {
     float* d_lora_f = nullptr;         // [3][MTP_BLOCK_SIZE][HIDDEN] decode controller forget deltas
     float* d_lora_g = nullptr;         // [3][MTP_BLOCK_SIZE][HIDDEN]
     cudaStream_t lora_stream = nullptr;
+    cudaEvent_t lora_detach_events[LORA_MAX_ADAPTERS]{};
+    bool lora_detach_recorded[LORA_MAX_ADAPTERS]{};
     bool graph_lora = false;           // target forwards recorded now include LoRA launches
     TargetGraphSet other_graphs{};     // the graph set of the other variant
 
@@ -729,6 +732,7 @@ private:
     void copy_global_kv_shield(uint32_t token_count, bool save_d2h);
     void rebuild_qbox_pages(uint32_t token_count);
     void rebuild_qbox_pages(uint32_t token_count, const int32_t* page_table);
+    bool ensure_slot_kv_written(int slot_id, uint32_t needed_tokens, uint32_t written_tokens);
     void copy_local_state(int slot_id, uint8_t* buf, bool save_d2h, bool with_dspark);
     void copy_slot_global_kv(int slot_id, uint8_t* buf, uint32_t layout_tokens, uint32_t token_count, bool save_d2h, bool with_dspark, uint32_t from_token = 0);
     bool load_parked_session_to_ram(uint32_t slot);

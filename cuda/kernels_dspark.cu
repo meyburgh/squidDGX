@@ -478,9 +478,9 @@ markov_rnn_proj_kernel(
 
     int warp = tid >> 5;
     int lane = tid & 31;
-    int base_r = blockIdx.x * 32 + warp * 8;
+    int base_r = blockIdx.x * 8 + warp * 2;
     #pragma unroll
-    for (int rr = 0; rr < 8; ++rr) {
+    for (int rr = 0; rr < 2; ++rr) {
         int r = base_r + rr;
         const uint4* wr = reinterpret_cast<const uint4*>(rnn_w_sp + (size_t)r * 512);
         float acc = 0.0f;
@@ -1168,11 +1168,11 @@ void launch_dspark_draft(
         launch_linear(dw.unembed_draft, normed, base_logits, num_drafts, false, stream);
     }
 
-    // 6. Run num_drafts sequential Markov steps (24-block coalesced RNN + half-warp fused argmax + exact confidence!)
+    // 6. Run num_drafts sequential Markov steps (96-block coalesced RNN + half-warp fused argmax + exact confidence!)
     const float* fb_arg = fold_b_in_base ? nullptr : dw.fold_b;
     for (int i = 0; i < num_drafts; ++i) {
         const int32_t* prev_ptr = (i == 0) ? d_anchor_token : (out_draft_tokens + i - 1);
-        markov_rnn_proj_kernel<<<24, 128, 0, stream>>>(
+        markov_rnn_proj_kernel<<<96, 128, 0, stream>>>(
             dw.rnn_w_sp, dw.rnn_bias, dw.markov_w1,
             c_h + i * (3 * MTP_MARKOV_RANK), c_f, prev_ptr, state, raw_rnn,
             out_draft_conf, threshold, i);
@@ -1357,7 +1357,7 @@ void launch_dspark_draft_batched(
         for (int i = 0; i < sl.num_drafts; ++i) {
             const int g_idx = draft_off[di] + i;
             const int32_t* prev_ptr = (i == 0) ? sl.d_anchor_token : (sl.out_draft_tokens + i - 1);
-            markov_rnn_proj_kernel<<<24, 128, 0, stream>>>(
+            markov_rnn_proj_kernel<<<96, 128, 0, stream>>>(
                 dw.rnn_w_sp, dw.rnn_bias, dw.markov_w1,
                 c_h + g_idx * (3 * MTP_MARKOV_RANK), c_f, prev_ptr, state, raw_rnn,
                 nullptr, 0.0f, i);
